@@ -397,12 +397,46 @@ fn a_timeout_above_the_ceiling_is_rejected_at_construction() {
     );
 }
 
-/// A header with no colon used to be dropped without a diagnostic.
+// SCENE:   operator passes -H with no colon (a bare header name)
+// SEAM:    real binary `-H X-Bare` -> CLI parse -> process exit and stderr
+//          (the binary is the seam that survives ticket 12 moving `cli`
+//          out of the library; once into_config returns Result<_, CliError>
+//          an in-process Err assertion belongs beside this pin — see the
+//          1D baseline expand steps)
+// ASSERTS: the malformed header is a hard usage error: exit exactly 2,
+//          no run starts, and the diagnostic names the header problem.
+//          This replaces the 0.1.2 pin that characterised the silent
+//          empty-value behaviour ticket 13 overturns.
+// MUTANT:  keep split_once(':').unwrap_or((h, "")) in into_config; the
+//          bare header silently becomes X-Bare: "", the run starts and
+//          exits 0 against the dead target (F-14)
 #[test]
-fn a_header_without_a_colon_reaches_the_config_instead_of_vanishing() {
-    let cli = Cli::parse_from(["rustress", "-u", "http://127.0.0.1:9/x", "-H", "X-Bare"]);
-    let cfg = cli.into_config();
-    assert_eq!(cfg.headers.get("X-Bare").map(String::as_str), Some(""));
+fn a_header_without_a_colon_is_rejected_with_exit_2() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "-H",
+            "X-Bare",
+            "--duration",
+            "1",
+            "--quiet",
+        ])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a header without a colon must exit 2 before any run: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("header") || stderr.contains("x-bare"),
+        "the diagnostic must name the malformed header: {stderr}"
+    );
 }
 
 /// Both spellings of the quiet flag are accepted.

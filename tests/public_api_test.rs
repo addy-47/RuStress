@@ -98,6 +98,57 @@ fn config_file_shape_deserializes_from_toml() {
     assert!(cfg.validate().is_ok(), "a well-formed file must validate");
 }
 
+// SCENE:   library embedder imports the engine from the crate root
+// SEAM:    `rustress::{Config, Mode, ExperimentResult, StatsSnapshot,
+//          LoadEngine}` re-exports in src/lib.rs
+// ASSERTS: every root re-export resolves and is the same type the
+//          subsystems use: a root Config in Users mode constructs a
+//          root LoadEngine, and root snapshot/result values carry their
+//          documented fields. This pin must keep compiling through
+//          ticket 12's facade narrowing (cli leaves lib.rs, typed
+//          errors arrive); it is the compile-today half of that ticket
+//          — see test-baseline-1d.md for the named expand step.
+// MUTANT:  drop a root re-export (or shadow it with a different type)
+//          while narrowing lib.rs; this file stops compiling and the
+//          embedder facade is broken (F-18, F-21 API half)
+#[test]
+fn the_crate_root_reexports_the_embedder_facade() {
+    use rustress::core::constants::STATS_CHANNEL_CAPACITY;
+    use tokio::sync::mpsc;
+
+    let cfg: rustress::Config = rustress::Config {
+        url: "http://127.0.0.1:9/x".into(),
+        mode: rustress::Mode::Users,
+        num_users: 3,
+        steady_dur_secs: 1,
+        ..Default::default()
+    };
+    let (tx, _rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    let engine: rustress::LoadEngine =
+        rustress::LoadEngine::new(cfg, tx).expect("a root Config must construct the engine");
+    drop(engine);
+
+    let snap: rustress::StatsSnapshot = rustress::StatsSnapshot::default();
+    assert!(snap.measurement_valid, "an empty snapshot is valid");
+    assert_eq!(snap.requests, 0);
+
+    let result: rustress::ExperimentResult = rustress::ExperimentResult {
+        timestamp: chrono::Utc::now(),
+        latency: std::time::Duration::from_millis(3),
+        service_time: std::time::Duration::from_millis(2),
+        queue_wait: std::time::Duration::from_millis(1),
+        status: 200,
+        success: true,
+        bytes: 11,
+        user_id: "user-1".into(),
+        query: "custom".into(),
+        error: None,
+        response_body: None,
+    };
+    assert_eq!(result.status, 200);
+    assert!(result.success);
+}
+
 #[test]
 fn default_config_is_valid_enough_to_run() {
     let cfg = Config {

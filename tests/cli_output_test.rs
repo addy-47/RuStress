@@ -92,6 +92,15 @@ async fn quiet_emits_the_summary_without_preamble_or_ansi() {
     );
 }
 
+// SCENE:   CI operator pipes headless stdout to a log without --quiet
+// SEAM:    real binary -> stdout/stderr separation on a pipe
+// ASSERTS: a piped run carries no ANSI escape and no preamble on stdout;
+//          the plain-text preamble survives on stderr. Rewritten from the
+//          0.1.2 control that pinned "URL:" on stdout (ticket 13 moves
+//          the preamble to stderr; see test-baseline-1d.md).
+// MUTANT:  keep the preamble on println!; "URL:" stays on stdout and no
+//          preamble reaches stderr, so a log consumer cannot separate
+//          results from diagnostics (F-16)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_suppresses_the_ansi_banner_even_without_quiet() {
     let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
@@ -112,9 +121,14 @@ async fn a_pipe_suppresses_the_ansi_banner_even_without_quiet() {
     );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.contains("URL:"),
-        "the control case keeps the preamble"
+        !stdout.contains("URL:"),
+        "the preamble must not enter the piped stdout log: {stdout}"
+    );
+    assert!(
+        stderr.contains("URL:"),
+        "the preamble belongs on stderr: {stderr}"
     );
     assert!(
         !stdout.contains('\u{1b}'),
