@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::cache::FileCache;
 use super::context::TemplateContext;
+use crate::core::constants::MAX_COMPILED_TEMPLATES;
 
 /// Pre-parsed template ready for execution.
 pub type ParsedTemplate = Arc<String>;
@@ -72,6 +73,19 @@ impl TemplateEngine {
             return Ok(name.clone());
         }
 
+        // Hold the compiled write lock across registration so concurrent
+        // first-compiles cannot both pass the cap check and overshoot it.
+        let mut compiled = self.compiled.write();
+        if let Some(name) = compiled.get(source) {
+            return Ok(name.clone());
+        }
+        if compiled.len() >= MAX_COMPILED_TEMPLATES {
+            anyhow::bail!(
+                "compiled template registry is full ({MAX_COMPILED_TEMPLATES} templates); \
+                 refusing a new distinct template"
+            );
+        }
+
         // The environment is `Environment<'static>`, so both the name and the
         // source must be owned -- a borrowed `&str` cannot be stored in it.
         let name = format!(
@@ -84,9 +98,7 @@ impl TemplateEngine {
             .add_template_owned(name.clone(), source.to_string())
             .map_err(|e| anyhow::anyhow!("failed to parse template: {e}"))?;
 
-        self.compiled
-            .write()
-            .insert(source.to_string(), name.clone());
+        compiled.insert(source.to_string(), name.clone());
 
         Ok(name)
     }
@@ -109,15 +121,24 @@ impl TemplateEngine {
         // Preprocess: convert Go-style syntax to minijinja function calls.
         let processed = Self::preprocess(text);
 
+        // Hold the templates write lock across registration so the cap
+        // check, the environment entry, and the map entry stay in step.
+        // Replacing an existing name is not a new entry and stays allowed.
+        let mut templates = self.templates.write();
+        if !templates.contains_key(name) && templates.len() >= MAX_COMPILED_TEMPLATES {
+            anyhow::bail!(
+                "parsed template registry is full ({MAX_COMPILED_TEMPLATES} templates); \
+                 refusing '{name}'"
+            );
+        }
+
         self.env
             .write()
             .add_template_owned(name.to_string(), processed.clone())
             .map_err(|e| anyhow::anyhow!("failed to parse template '{name}': {e}"))?;
 
         let tpl = Arc::new(processed);
-        self.templates
-            .write()
-            .insert(name.to_string(), Arc::clone(&tpl));
+        templates.insert(name.to_string(), Arc::clone(&tpl));
         Ok(tpl)
     }
 
@@ -201,7 +222,7 @@ impl TemplateEngine {
         let fc2 = Arc::clone(&file_cache);
         env.add_function(
             "read_file",
-            move |path: String| -> Result<String, minijinja::Error> {
+            move |path: String| -> Result<Arc<str>, minijinja::Error> {
                 fc2.get_raw(&path).map_err(template_file_error)
             },
         );
