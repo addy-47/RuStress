@@ -32,7 +32,7 @@ pub struct ExperimentResult {
     /// Virtual user ID.
     pub user_id: String,
 
-    /// Query label (for JMeter CSV compatibility).
+    /// Query label (CSV `label` column).
     #[serde(default = "default_query")]
     pub query: String,
 
