@@ -1,0 +1,584 @@
+//! Layer-2 eval harness entry point (`cargo bench --bench eval`).
+//!
+//! Usage: eval --tier smoke|full|compare [--baseline PATH]
+//!             [--current PATH] [--competitors oha,vegeta,wrk2,k6]
+//!             [--trials N] [--out-dir PATH]
+//!
+//! Defaults: baseline `/tmp/opencode/r012/bin/rustress` when it exists
+//! (otherwise the baseline side is skipped with a note), current
+//! `target/release/rustress`. Sequential runs only, alternating side
+//! order per trial, one discarded warmup per scenario/side, every trial
+//! bounded by a timeout. Amplification guard: refuses to run under
+//! debug_assertions (meaningless timings) like the other benches.
+
+mod adapters;
+mod grader;
+mod metrics;
+mod report;
+mod scenarios;
+mod target;
+
+use adapters::{
+    LoadToolAdapter, RunCtx, k6::K6Adapter, oha::OhaAdapter, rustress::RustressAdapter,
+    vegeta::VegetaAdapter, wrk2::Wrk2Adapter,
+};
+use report::{ReportMeta, TrialRecord};
+use scenarios::{Scenario, Tier};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const DEFAULT_BASELINE: &str = "/tmp/opencode/r012/bin/rustress";
+const DEFAULT_CURRENT: &str = "target/release/rustress";
+const DEFAULT_COMPETITORS: &[&str] = &["oha", "vegeta", "wrk2", "k6"];
+
+#[derive(Debug, Clone)]
+enum SideKind {
+    Rustress { path: PathBuf },
+    Competitor { tool: &'static str },
+}
+
+#[derive(Debug, Clone)]
+struct Side {
+    label: String,
+    kind: SideKind,
+}
+
+struct Cli {
+    tier: Tier,
+    baseline: Option<PathBuf>,
+    baseline_explicit: bool,
+    current: PathBuf,
+    competitors: Vec<&'static str>,
+    trials: usize,
+    out_dir: Option<PathBuf>,
+}
+
+fn parse_cli() -> anyhow::Result<Cli> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut tier = Tier::Smoke;
+    let mut baseline = PathBuf::from(DEFAULT_BASELINE);
+    let mut baseline_explicit = false;
+    let mut current = PathBuf::from(DEFAULT_CURRENT);
+    let mut competitors: Vec<&'static str> = Vec::new();
+    let mut trials: Option<usize> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let next = |i: &mut usize| -> anyhow::Result<String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("flag {} needs a value", args[*i - 1]))
+        };
+        match args[i].as_str() {
+            "--tier" => {
+                let v = next(&mut i)?;
+                tier = Tier::parse(&v)
+                    .ok_or_else(|| anyhow::anyhow!("unknown tier '{v}' (smoke|full|compare)"))?;
+            }
+            "--baseline" => {
+                baseline = PathBuf::from(next(&mut i)?);
+                baseline_explicit = true;
+            }
+            "--current" => {
+                current = PathBuf::from(next(&mut i)?);
+            }
+            "--competitors" => {
+                let v = next(&mut i)?;
+                for name in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let known = DEFAULT_COMPETITORS
+                        .iter()
+                        .find(|c| **c == name)
+                        .ok_or_else(|| anyhow::anyhow!("unknown competitor '{name}'"))?;
+                    competitors.push(known);
+                }
+            }
+            "--trials" => {
+                trials = Some(next(&mut i)?.parse::<usize>()?);
+            }
+            "--out-dir" => {
+                out_dir = Some(PathBuf::from(next(&mut i)?));
+            }
+            // cargo injects `--bench` after our args when run via cargo.
+            "--bench" | "--test" => {}
+            other => anyhow::bail!("unexpected argument '{other}'"),
+        }
+        i += 1;
+    }
+    if tier == Tier::Compare && competitors.is_empty() {
+        competitors = DEFAULT_COMPETITORS.to_vec();
+    }
+    Ok(Cli {
+        tier,
+        baseline: Some(baseline),
+        baseline_explicit,
+        current,
+        competitors,
+        trials: trials.unwrap_or_else(|| tier.default_trials()),
+        out_dir,
+    })
+}
+
+fn adapter_for(kind: &SideKind) -> Box<dyn LoadToolAdapter + Send> {
+    match kind {
+        SideKind::Rustress { .. } => Box::new(RustressAdapter),
+        SideKind::Competitor { tool } => match *tool {
+            "oha" => Box::new(OhaAdapter),
+            "vegeta" => Box::new(VegetaAdapter),
+            "wrk2" => Box::new(Wrk2Adapter),
+            "k6" => Box::new(K6Adapter),
+            other => panic!("unknown competitor adapter: {other}"),
+        },
+    }
+}
+
+fn locate_side(kind: &SideKind) -> Option<PathBuf> {
+    match kind {
+        SideKind::Rustress { path, .. } => path.is_file().then(|| path.clone()),
+        SideKind::Competitor { tool } => metrics::which(tool),
+    }
+}
+
+fn pin_cpu() -> Option<usize> {
+    if metrics::taskset_available() {
+        std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get().saturating_sub(1))
+    } else {
+        None
+    }
+}
+
+fn trial_timeout(scenario: &Scenario) -> Duration {
+    // Natural duration plus drain/startup grace; signal scenarios are
+    // bounded by signal time plus the same grace.
+    let base = if scenario.signal_after_secs.is_some() && !scenario.pty {
+        scenario.signal_after_secs.unwrap_or(1) + 10
+    } else {
+        scenario.duration_secs + 15
+    };
+    Duration::from_secs(base.max(20))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one(
+    scenario: &'static Scenario,
+    side: &Side,
+    binary: &Path,
+    version: Option<String>,
+    body_file: Option<PathBuf>,
+    out_dir: &Path,
+    trial_label: &str,
+    pin: Option<usize>,
+) -> TrialRecord {
+    let server = match target::OracleServer::start().await {
+        Ok(s) => s,
+        Err(e) => {
+            let ctx = make_ctx(
+                scenario,
+                side,
+                binary,
+                version,
+                String::new(),
+                body_file,
+                out_dir,
+                trial_label,
+                pin,
+            );
+            let mut result = adapters::TrialResult::skipped(
+                &ctx,
+                "skipped-unverified",
+                &format!("oracle start failed: {e}"),
+            );
+            result.status = "spawn-failed".to_string();
+            return TrialRecord {
+                result,
+                oracle: Default::default(),
+                grades: vec![],
+            };
+        }
+    };
+    let full_url = format!("{}{}", server.base_url, scenario.path);
+    let ctx = make_ctx(
+        scenario,
+        side,
+        binary,
+        version,
+        full_url,
+        body_file,
+        out_dir,
+        trial_label,
+        pin,
+    );
+    let adapter = adapter_for(&side.kind);
+    debug_assert_eq!(adapter.tool_name(), ctx.tool);
+    let ctx_inner = ctx.clone();
+    let result = tokio::task::spawn_blocking(move || adapter.run(&ctx_inner))
+        .await
+        .unwrap_or_else(|e| {
+            let mut r = adapters::TrialResult::new(&ctx);
+            r.status = "spawn-failed".to_string();
+            r.notes.push(format!("adapter task panicked: {e}"));
+            r
+        });
+    let oracle = server.snapshot().await;
+    server.shutdown();
+    let grades = grader::grade(scenario, &result, &oracle);
+    TrialRecord {
+        result,
+        oracle,
+        grades,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_ctx(
+    scenario: &Scenario,
+    side: &Side,
+    binary: &Path,
+    version: Option<String>,
+    url: String,
+    body_file: Option<PathBuf>,
+    out_dir: &Path,
+    trial_label: &str,
+    pin: Option<usize>,
+) -> RunCtx {
+    RunCtx {
+        scenario_id: scenario.id.to_string(),
+        pillar: scenario.pillar,
+        side: side.label.clone(),
+        tool: match &side.kind {
+            SideKind::Rustress { .. } => "rustress".to_string(),
+            SideKind::Competitor { tool } => tool.to_string(),
+        },
+        binary: binary.to_path_buf(),
+        version,
+        url,
+        rate: scenario.rate,
+        users: scenario.users,
+        duration_secs: scenario.duration_secs,
+        body_file,
+        max_concurrency: scenario.max_concurrency,
+        request_timeout_secs: scenario.request_timeout_secs,
+        trial_timeout: trial_timeout(scenario),
+        signal_after: scenario.signal_after_secs.map(Duration::from_secs),
+        pty: scenario.pty,
+        out_dir: out_dir.to_path_buf(),
+        trial_label: trial_label.to_string(),
+        pin_cpu: pin,
+    }
+}
+
+fn body_file_for(scenario: &Scenario, out_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    match scenario.body_bytes {
+        Some(n) => {
+            let path = out_dir.join(format!("body_{}b.bin", scenario.id));
+            if !path.exists() {
+                std::fs::write(&path, vec![b'x'; n])?;
+            }
+            Ok(Some(path))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    if cfg!(debug_assertions) {
+        // Declining (exit 0) is what keeps `cargo test --all-targets`
+        // correct: it includes bench targets, and with harness = false
+        // this main is the test entry point. See hot_path_bench.
+        eprintln!("eval harness is release-only. Run `cargo bench --bench eval -- --tier smoke`.");
+        return Ok(());
+    }
+    let cli = parse_cli()?;
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let out_root = cli
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| manifest.join("target/eval"));
+    let out_dir = out_root.join(&ts);
+    std::fs::create_dir_all(&out_dir)?;
+    let jsonl_path = out_dir.join("trials.jsonl");
+    let pin = pin_cpu();
+
+    let mut notes: Vec<String> = Vec::new();
+    let mut sides: Vec<Side> = Vec::new();
+    let current_abs = if cli.current.is_absolute() {
+        cli.current.clone()
+    } else {
+        manifest.join(&cli.current)
+    };
+    let mut baseline_version = None;
+    let mut baseline_path_used: Option<String> = None;
+
+    let include_baseline = cli.tier != Tier::Compare || cli.baseline_explicit;
+    if include_baseline && let Some(bp) = &cli.baseline {
+        if bp.is_file() {
+            let adapter = RustressAdapter;
+            baseline_version = adapter.version(bp);
+            baseline_path_used = Some(bp.display().to_string());
+            sides.push(Side {
+                label: "baseline".to_string(),
+                kind: SideKind::Rustress { path: bp.clone() },
+            });
+        } else {
+            notes.push(format!(
+                "baseline binary not found at {} — baseline side skipped",
+                bp.display()
+            ));
+        }
+    }
+    let current_version = RustressAdapter.version(&current_abs);
+    sides.push(Side {
+        label: "current".to_string(),
+        kind: SideKind::Rustress {
+            path: current_abs.clone(),
+        },
+    });
+
+    let mut competitor_versions: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if cli.tier == Tier::Compare {
+        for tool in &cli.competitors {
+            let adapter = adapter_for(&SideKind::Competitor { tool });
+            let located = adapter.locate();
+            let version = located.as_ref().and_then(|p| adapter.version(p));
+            competitor_versions.insert(tool.to_string(), version.clone());
+            if located.is_none() {
+                notes.push(format!(
+                    "competitor {tool} not installed — recorded skipped-not-installed"
+                ));
+            }
+            sides.push(Side {
+                label: tool.to_string(),
+                kind: SideKind::Competitor { tool },
+            });
+        }
+    }
+
+    // PTY and TLS scenarios are rustress-only / unverified respectively.
+    let scenarios: Vec<&'static Scenario> = scenarios::SCENARIOS
+        .iter()
+        .filter(|s| s.in_tier(cli.tier))
+        .collect();
+    if scenarios.iter().any(|s| s.pty) {
+        notes.push("S06 PTY probe is headless rustress under script(1) with SIGINT to the binary pid; TUI-form PTY runs are covered by tests/tui_test.rs".to_string());
+    }
+
+    // Resolve binaries/versions once per side.
+    let resolved: Vec<(Side, Option<PathBuf>, Option<String>)> = sides
+        .iter()
+        .map(|side| {
+            let binary = locate_side(&side.kind);
+            let version = binary.as_ref().and_then(|p| {
+                let a = adapter_for(&side.kind);
+                a.version(p)
+            });
+            (side.clone(), binary, version)
+        })
+        .collect();
+
+    let mut records: Vec<TrialRecord> = Vec::new();
+    for scenario in &scenarios {
+        let body_file = body_file_for(scenario, &out_dir)?;
+        // Warmup: one untimed run per side, discarded.
+        for (side, binary, version) in &resolved {
+            let applicable = applicable(scenario, side);
+            if !applicable {
+                continue;
+            }
+            let Some(binary) = binary else { continue };
+            let warmup = run_one(
+                scenario,
+                side,
+                binary,
+                version.clone(),
+                body_file.clone(),
+                &out_dir,
+                &format!("{}_warmup_{}", scenario.id, side.label),
+                pin,
+            )
+            .await;
+            println!(
+                "warmup discarded: {} {} (req={:?} status={})",
+                scenario.id, side.label, warmup.result.requests, warmup.result.status
+            );
+        }
+
+        for trial in 0..cli.trials {
+            // Alternating side order per trial.
+            let mut order: Vec<&(Side, Option<PathBuf>, Option<String>)> =
+                resolved.iter().collect();
+            if trial % 2 == 1 {
+                order.reverse();
+            }
+            for (side, binary, version) in order {
+                let label = format!("{}_{}_t{}", scenario.id, side.label, trial);
+                if scenario.https {
+                    let record = skipped_record(
+                        scenario,
+                        side,
+                        "skipped-unverified",
+                        "no TLS oracle in harness (S18 https ceiling unverified)",
+                        binary.clone(),
+                        version.clone(),
+                        &out_dir,
+                        &label,
+                        pin,
+                    );
+                    report::append_jsonl(&jsonl_path, &record)?;
+                    records.push(record);
+                    continue;
+                }
+                if !applicable(scenario, side) {
+                    let record = skipped_record(
+                        scenario,
+                        side,
+                        "skipped-not-applicable",
+                        "scenario is rustress-only (PTY probe)",
+                        binary.clone(),
+                        version.clone(),
+                        &out_dir,
+                        &label,
+                        pin,
+                    );
+                    report::append_jsonl(&jsonl_path, &record)?;
+                    records.push(record);
+                    continue;
+                }
+                let Some(binary) = binary else {
+                    let record = skipped_record(
+                        scenario,
+                        side,
+                        "skipped-not-installed",
+                        "binary not found via PATH/tool dirs",
+                        None,
+                        None,
+                        &out_dir,
+                        &label,
+                        pin,
+                    );
+                    report::append_jsonl(&jsonl_path, &record)?;
+                    records.push(record);
+                    println!("{label}: skipped-not-installed");
+                    continue;
+                };
+                let record = run_one(
+                    scenario,
+                    side,
+                    binary,
+                    version.clone(),
+                    body_file.clone(),
+                    &out_dir,
+                    &label,
+                    pin,
+                )
+                .await;
+                println!(
+                    "{}: status={} req={:?} p50={:?} p99={:?} dropped={:?} exit={:?} wall={:.1}s grades={}",
+                    label,
+                    record.result.status,
+                    record.result.requests,
+                    record.result.p50_ms.map(|v| (v * 10.0).round() / 10.0),
+                    record.result.p99_ms.map(|v| (v * 10.0).round() / 10.0),
+                    record.result.dropped,
+                    record.result.exit_code,
+                    record.result.wall_secs,
+                    record
+                        .grades
+                        .iter()
+                        .map(|g| if g.pass { "P" } else { "F" })
+                        .collect::<String>()
+                );
+                report::append_jsonl(&jsonl_path, &record)?;
+                records.push(record);
+            }
+        }
+    }
+
+    let kernel = std::process::Command::new("uname")
+        .arg("-sr")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let meta = ReportMeta {
+        tier: cli.tier.name().to_string(),
+        trials: cli.trials,
+        host: format!("- Kernel detail: {kernel}; CPUs (available_parallelism): {cpu_count}\n"),
+        kernel,
+        cpu_count,
+        generator_pinned: pin.is_some(),
+        baseline_path: baseline_path_used,
+        baseline_version,
+        current_path: current_abs.display().to_string(),
+        current_version,
+        competitor_versions,
+        notes,
+        jsonl_path: jsonl_path.display().to_string(),
+    };
+    let report_path = manifest.join("docs/eval/report.md");
+    report::write_report(&records, &scenarios, &meta, &report_path)?;
+    println!("wrote {} ({} trials)", report_path.display(), records.len());
+    println!("raw JSONL: {}", jsonl_path.display());
+    Ok(())
+}
+
+fn applicable(scenario: &Scenario, side: &Side) -> bool {
+    // The PTY probe drives rustress under script(1); competitors have no
+    // equivalent terminal-restore surface here.
+    if scenario.pty {
+        matches!(side.kind, SideKind::Rustress { .. })
+    } else {
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn skipped_record(
+    scenario: &Scenario,
+    side: &Side,
+    status: &str,
+    note: &str,
+    binary: Option<PathBuf>,
+    version: Option<String>,
+    out_dir: &Path,
+    label: &str,
+    pin: Option<usize>,
+) -> TrialRecord {
+    let ctx = RunCtx {
+        scenario_id: scenario.id.to_string(),
+        pillar: scenario.pillar,
+        side: side.label.clone(),
+        tool: match &side.kind {
+            SideKind::Rustress { .. } => "rustress".to_string(),
+            SideKind::Competitor { tool } => tool.to_string(),
+        },
+        binary: binary.unwrap_or_default(),
+        version,
+        url: String::new(),
+        rate: scenario.rate,
+        users: scenario.users,
+        duration_secs: scenario.duration_secs,
+        body_file: None,
+        max_concurrency: scenario.max_concurrency,
+        request_timeout_secs: scenario.request_timeout_secs,
+        trial_timeout: trial_timeout(scenario),
+        signal_after: scenario.signal_after_secs.map(Duration::from_secs),
+        pty: scenario.pty,
+        out_dir: out_dir.to_path_buf(),
+        trial_label: label.to_string(),
+        pin_cpu: pin,
+    };
+    TrialRecord {
+        result: adapters::TrialResult::skipped(&ctx, status, note),
+        oracle: Default::default(),
+        grades: vec![],
+    }
+}

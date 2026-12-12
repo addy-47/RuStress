@@ -74,6 +74,11 @@ name = "aggregation_bench"
 harness = false
 test = false
 
+[[bench]]
+name = "eval"
+harness = false
+test = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

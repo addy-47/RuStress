@@ -1,0 +1,234 @@
+//! Canonical trial result and the adapter trait. Every tool — rustress
+//! baseline, rustress HEAD, oha, vegeta, wrk2, k6 — is normalised into
+//! `TrialResult`. Fields a tool does not report stay `None`; nothing is
+//! invented. A missing competitor binary is recorded by the caller as a
+//! `skipped-not-installed` result, never fabricated numbers.
+
+pub mod k6;
+pub mod oha;
+pub mod rustress;
+pub mod vegeta;
+pub mod wrk2;
+
+use crate::metrics;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf, process::Command, time::Duration};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrialResult {
+    pub scenario_id: String,
+    pub pillar: u8,
+    /// Side label: "baseline", "current", or the competitor tool name.
+    pub side: String,
+    pub tool: String,
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    /// ok | skipped-not-installed | skipped-not-applicable |
+    /// skipped-unverified | timeout | spawn-failed | parse-failed
+    pub status: String,
+    pub requests: Option<u64>,
+    pub success: Option<u64>,
+    pub failures: Option<u64>,
+    pub dropped: Option<u64>,
+    pub bytes: Option<u64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub avg_queue_wait_ms: Option<f64>,
+    pub peak_rss_kb: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+    pub max_fds: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub wall_secs: f64,
+    pub pinned: bool,
+    pub signalled: bool,
+    pub timed_out: bool,
+    pub measurement_valid: Option<bool>,
+    pub error_counts: BTreeMap<String, u64>,
+    /// PTY scenarios: canonical+echo restored per `stty -a` tokens.
+    pub terminal_restored: Option<bool>,
+    /// Adapter internal consistency (e.g. summary totals == stdout totals).
+    pub report_consistent: Option<bool>,
+    pub artifacts: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl TrialResult {
+    pub fn new(ctx: &RunCtx) -> Self {
+        Self {
+            scenario_id: ctx.scenario_id.clone(),
+            pillar: ctx.pillar,
+            side: ctx.side.clone(),
+            tool: ctx.tool.clone(),
+            binary: Some(ctx.binary.display().to_string()),
+            version: ctx.version.clone(),
+            status: "ok".to_string(),
+            requests: None,
+            success: None,
+            failures: None,
+            dropped: None,
+            bytes: None,
+            p50_ms: None,
+            p95_ms: None,
+            p99_ms: None,
+            avg_queue_wait_ms: None,
+            peak_rss_kb: None,
+            cpu_seconds: None,
+            max_fds: None,
+            exit_code: None,
+            wall_secs: 0.0,
+            pinned: false,
+            signalled: false,
+            timed_out: false,
+            measurement_valid: None,
+            error_counts: BTreeMap::new(),
+            terminal_restored: None,
+            report_consistent: None,
+            artifacts: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn skipped(ctx: &RunCtx, status: &str, note: &str) -> Self {
+        let mut r = Self::new(ctx);
+        r.status = status.to_string();
+        r.notes.push(note.to_string());
+        r
+    }
+
+    pub fn apply_monitored(&mut self, run: &metrics::MonitoredRun) {
+        self.wall_secs = run.wall_secs;
+        self.exit_code = run.exit_code;
+        self.peak_rss_kb = run.peak_rss_kb;
+        self.cpu_seconds = run.cpu_seconds;
+        self.max_fds = run.max_fds;
+        self.pinned = run.pinned;
+        self.signalled = run.signalled;
+        self.timed_out = run.timed_out;
+        if run.timed_out {
+            self.status = "timeout".to_string();
+        }
+        if let Some(e) = &run.spawn_error {
+            self.status = "spawn-failed".to_string();
+            self.notes.push(e.clone());
+        }
+        if run.output_truncated {
+            self.notes
+                .push("tool stdout/stderr truncated at capture cap".to_string());
+        }
+        if !run.pinned {
+            self.notes
+                .push("generator unpinned (taskset unavailable or disabled)".to_string());
+        }
+        self.notes
+            .push(format!("cpu ticks assumed USER_HZ={}", metrics::USER_HZ));
+    }
+
+    pub fn cpu_micros_per_request(&self) -> Option<f64> {
+        match (self.cpu_seconds, self.requests) {
+            (Some(cpu), Some(req)) if req > 0 => Some(cpu * 1_000_000.0 / req as f64),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunCtx {
+    pub scenario_id: String,
+    pub pillar: u8,
+    pub side: String,
+    pub tool: String,
+    pub binary: PathBuf,
+    pub version: Option<String>,
+    pub url: String,
+    pub rate: Option<u64>,
+    pub users: Option<u64>,
+    pub duration_secs: u64,
+    pub body_file: Option<PathBuf>,
+    pub max_concurrency: Option<u64>,
+    pub request_timeout_secs: Option<u64>,
+    /// Kill the trial (SIGKILL) after this many seconds regardless.
+    pub trial_timeout: Duration,
+    /// Send SIGINT to the generator after this delay (signal scenarios).
+    pub signal_after: Option<Duration>,
+    /// Run under a script(1) PTY and probe termios (PTY scenario).
+    pub pty: bool,
+    pub out_dir: PathBuf,
+    pub trial_label: String,
+    pub pin_cpu: Option<usize>,
+}
+
+pub trait LoadToolAdapter {
+    fn tool_name(&self) -> &'static str;
+    fn locate(&self) -> Option<PathBuf>;
+    fn version(&self, binary: &std::path::Path) -> Option<String>;
+    fn run(&self, ctx: &RunCtx) -> TrialResult;
+}
+
+/// First line of `<binary> --version` (vegeta: `-version`).
+pub fn tool_version(binary: &std::path::Path, version_args: &[&str]) -> Option<String> {
+    let out = Command::new(binary).args(version_args).output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.to_string())
+}
+
+pub fn json_f64(v: &serde_json::Value, path: &[&str]) -> Option<f64> {
+    let mut cur = v;
+    for key in path {
+        cur = cur.get(key)?;
+    }
+    cur.as_f64()
+}
+
+pub fn json_u64(v: &serde_json::Value, path: &[&str]) -> Option<u64> {
+    let mut cur = v;
+    for key in path {
+        cur = cur.get(key)?;
+    }
+    cur.as_u64().or_else(|| cur.as_f64().map(|f| f as u64))
+}
+
+/// Parse the first `<number>` after `label` in a line, e.g. "P50 ...: 12.3ms".
+pub fn number_after(text: &str, label: &str) -> Option<f64> {
+    for line in text.lines() {
+        if let Some(pos) = line.find(label) {
+            let rest = &line[pos + label.len()..];
+            let token: String = rest
+                .trim_start_matches([' ', ':', '\t'])
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            if let Ok(n) = token.parse::<f64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub fn u64_after(text: &str, label: &str) -> Option<u64> {
+    number_after(text, label).map(|n| n as u64)
+}
+
+/// Parse a duration token like `28.96ms`, `1.2s`, `450us` to milliseconds.
+pub fn duration_token_ms(token: &str) -> Option<f64> {
+    let t = token.trim();
+    if let Some(v) = t.strip_suffix("ms") {
+        v.parse().ok()
+    } else if let Some(v) = t.strip_suffix('s') {
+        v.parse::<f64>().ok().map(|s| s * 1000.0)
+    } else if let Some(v) = t.strip_suffix("us") {
+        v.parse::<f64>().ok().map(|us| us / 1000.0)
+    } else if let Some(v) = t.strip_suffix("µs") {
+        v.parse::<f64>().ok().map(|us| us / 1000.0)
+    } else {
+        t.parse().ok()
+    }
+}

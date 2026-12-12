@@ -1,0 +1,144 @@
+//! vegeta adapter (verified against the installed vegeta `--help` and a
+//! live run): `vegeta attack -rate=R/1s -duration=Ds -targets=<file>
+//! -output=<results.gob>`, then `vegeta report -type=json <gob>`.
+//! Latencies in the JSON report are nanoseconds; converted to ms here.
+//! Users mode maps to `-workers`/`-max-workers` with an unbounded rate.
+
+use super::{LoadToolAdapter, RunCtx, TrialResult, tool_version};
+use crate::metrics;
+use std::{path::Path, process::Command};
+
+pub struct VegetaAdapter;
+
+impl LoadToolAdapter for VegetaAdapter {
+    fn tool_name(&self) -> &'static str {
+        "vegeta"
+    }
+    fn locate(&self) -> Option<std::path::PathBuf> {
+        metrics::which("vegeta")
+    }
+    fn version(&self, binary: &Path) -> Option<String> {
+        // vegeta prints its version block for `-version`, nothing on stdout
+        // for a `version` subcommand (verified live).
+        tool_version(binary, &["-version"])
+    }
+    fn run(&self, ctx: &RunCtx) -> TrialResult {
+        let mut result = TrialResult::new(ctx);
+        let targets = ctx
+            .out_dir
+            .join(format!("vegeta_{}_targets.txt", ctx.trial_label));
+        let gob = ctx.out_dir.join(format!("vegeta_{}.gob", ctx.trial_label));
+        let method = if ctx.body_file.is_some() {
+            "POST"
+        } else {
+            "GET"
+        };
+        if std::fs::write(&targets, format!("{method} {}\n", ctx.url)).is_err() {
+            result.status = "spawn-failed".to_string();
+            result
+                .notes
+                .push("could not write vegeta targets file".to_string());
+            return result;
+        }
+        let mut args: Vec<String> = vec![
+            "attack".to_string(),
+            format!("-duration={}s", ctx.duration_secs),
+            format!("-targets={}", targets.display()),
+            format!("-output={}", gob.display()),
+            "-max-body=0".to_string(),
+        ];
+        match (ctx.rate, ctx.users) {
+            (Some(rate), _) => args.push(format!("-rate={rate}/1s")),
+            (None, Some(users)) => {
+                args.push("-rate=0".to_string());
+                args.push(format!("-workers={users}"));
+                args.push(format!("-max-workers={users}"));
+            }
+            (None, None) => args.push("-rate=50/1s".to_string()),
+        }
+        if let Some(t) = ctx.request_timeout_secs {
+            args.push(format!("-timeout={t}s"));
+        }
+        if let Some(body) = &ctx.body_file {
+            args.push(format!("-body={}", body.display()));
+        }
+
+        let run = metrics::run_monitored(
+            &ctx.binary.display().to_string(),
+            &args,
+            ctx.trial_timeout,
+            ctx.pin_cpu,
+            ctx.signal_after,
+        );
+        result.apply_monitored(&run);
+        result.artifacts.push(gob.display().to_string());
+
+        // Report generation is not a measured trial; plain blocking call.
+        let report = Command::new(&ctx.binary)
+            .args(["report", "-type=json", &gob.display().to_string()])
+            .output();
+        match report {
+            Ok(out) if out.status.success() => {
+                result.report_consistent = Some(true);
+                parse(&mut result, &String::from_utf8_lossy(&out.stdout));
+            }
+            Ok(out) => {
+                result.status = "parse-failed".to_string();
+                result.notes.push(format!(
+                    "vegeta report exited {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Err(e) => {
+                result.status = "parse-failed".to_string();
+                result
+                    .notes
+                    .push(format!("vegeta report spawn failed: {e}"));
+            }
+        }
+        result
+    }
+}
+
+fn ns_ms(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64().map(|ns| ns / 1_000_000.0)
+}
+
+fn parse(r: &mut TrialResult, text: &str) {
+    let v: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            r.status = "parse-failed".to_string();
+            r.notes
+                .push(format!("vegeta report JSON parse failed: {e}"));
+            return;
+        }
+    };
+    let lat = v.get("latencies");
+    r.p50_ms = lat.and_then(|l| l.get("50th")).and_then(ns_ms);
+    r.p95_ms = lat.and_then(|l| l.get("95th")).and_then(ns_ms);
+    r.p99_ms = lat.and_then(|l| l.get("99th")).and_then(ns_ms);
+    r.bytes = v
+        .get("bytes_in")
+        .and_then(|b| b.get("total"))
+        .and_then(|b| b.as_u64());
+    r.requests = v.get("requests").and_then(|x| x.as_u64());
+    if let (Some(req), Some(ratio)) = (r.requests, v.get("success").and_then(|x| x.as_f64())) {
+        r.success = Some((ratio * req as f64).round() as u64);
+        r.failures = Some(req - r.success.unwrap_or(0));
+    }
+    if let Some(errors) = v.get("errors").and_then(|e| e.as_array()) {
+        for e in errors {
+            if let Some(s) = e.as_str() {
+                *r.error_counts.entry(s.to_string()).or_insert(0) += 1;
+            }
+        }
+        if !errors.is_empty() {
+            r.notes
+                .push("vegeta error_counts are per-result samples, not totals".to_string());
+        }
+    }
+    r.notes
+        .push("vegeta: avg_queue_wait and dropped not reported".to_string());
+}

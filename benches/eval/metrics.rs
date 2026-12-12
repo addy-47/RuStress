@@ -1,0 +1,344 @@
+//! Per-trial process observation for the spawned load generator.
+//!
+//! Peak RSS is the kernel `VmHWM` (exact peak resident set) sampled from
+//! `/proc/<pid>/status` every ~50 ms while the child runs; the last sample
+//! before exit is retained. Because sampling is periodic, a very short
+//! trial can miss a transient peak — `VmHWM` itself is a kernel high-water
+//! mark, so every sample reads the true peak up to that instant.
+//! CPU seconds are utime+stime clock ticks from `/proc/<pid>/stat`
+//! (USER_HZ = 100 on Linux x86_64; recorded as an assumption in notes).
+//! Open FDs are counted from `/proc/<pid>/fd` each sample.
+
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub const USER_HZ: f64 = 100.0;
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const OUTPUT_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone)]
+pub struct MonitoredRun {
+    pub exit_code: Option<i32>,
+    pub wall_secs: f64,
+    pub peak_rss_kb: Option<u64>,
+    pub last_rss_kb: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+    pub max_fds: Option<u64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub output_truncated: bool,
+    pub timed_out: bool,
+    pub signalled: bool,
+    pub pinned: bool,
+    pub spawn_error: Option<String>,
+}
+
+struct Pump {
+    handle: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>,
+}
+
+fn spawn_pump(mut pipe: impl Read + Send + 'static) -> Pump {
+    let handle = std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() + n <= OUTPUT_CAP_BYTES {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        (buf, truncated)
+    });
+    Pump {
+        handle: Some(handle),
+    }
+}
+
+pub fn taskset_available() -> bool {
+    which("taskset").is_some()
+}
+
+/// Which-like lookup over PATH plus the usual tool install dirs.
+pub fn which(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return p.is_file().then_some(p);
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cargo/bin"));
+        dirs.push(home.join("go/bin"));
+    }
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Run a command, sample /proc while it runs, bound it by `timeout`.
+/// `pin_cpu` prefixes `taskset -c <cpu>` when taskset exists.
+/// `signal_after` sends SIGINT to the child once, after that delay.
+pub fn run_monitored(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    pin_cpu: Option<usize>,
+    signal_after: Option<Duration>,
+) -> MonitoredRun {
+    let mut run = MonitoredRun::default();
+    let pinned = pin_cpu.is_some() && taskset_available();
+    run.pinned = pinned;
+
+    let mut cmd = if pinned {
+        let mut c = Command::new("taskset");
+        c.arg("-c")
+            .arg(pin_cpu.unwrap_or(0).to_string())
+            .arg(program);
+        c.args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child: Child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            run.spawn_error = Some(format!("spawn {program}: {e}"));
+            return run;
+        }
+    };
+    let pid = child.id();
+    // When taskset wraps the child, /proc sampled is the taskset pid;
+    // taskset execs the target, so the pid stays the target's.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut out_pump = stdout_pipe.map(spawn_pump);
+    let mut err_pump = stderr_pipe.map(spawn_pump);
+
+    let start = Instant::now();
+    let mut signal_sent = false;
+    let mut status = None;
+    loop {
+        sample(pid, &mut run);
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        let elapsed = start.elapsed();
+        if let Some(after) = signal_after
+            && !signal_sent
+            && elapsed >= after
+        {
+            send_signal(pid, "INT");
+            signal_sent = true;
+            run.signalled = true;
+        }
+        if elapsed >= timeout {
+            run.timed_out = true;
+            if let Err(e) = child.kill() {
+                eprintln!("kill timed-out child {}: {e}", child.id());
+            }
+            if let Ok(s) = child.wait() {
+                status = Some(s);
+            }
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    run.wall_secs = start.elapsed().as_secs_f64();
+    if let Some(s) = status {
+        run.exit_code = s.code();
+    }
+    if let Some(p) = out_pump.take().and_then(|p| p.handle)
+        && let Ok((bytes, truncated)) = p.join()
+    {
+        run.stdout = String::from_utf8_lossy(&bytes).into_owned();
+        run.output_truncated |= truncated;
+    }
+    if let Some(p) = err_pump.take().and_then(|p| p.handle)
+        && let Ok((bytes, truncated)) = p.join()
+    {
+        run.stderr = String::from_utf8_lossy(&bytes).into_owned();
+        run.output_truncated |= truncated;
+    }
+    run
+}
+
+fn send_signal(pid: u32, sig: &str) {
+    let sent = Command::new("kill")
+        .arg(format!("-{sig}"))
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Err(e) = sent {
+        eprintln!("kill -{sig} {pid}: {e}");
+    }
+}
+
+fn sample(pid: u32, run: &mut MonitoredRun) {
+    let base = Path::new("/proc").join(pid.to_string());
+    if let Ok(status) = std::fs::read_to_string(base.join("status")) {
+        for line in status.lines() {
+            if let Some(v) = line.strip_prefix("VmRSS:")
+                && let Some(kb) = parse_kb(v)
+            {
+                run.last_rss_kb = Some(kb);
+            } else if let Some(v) = line.strip_prefix("VmHWM:")
+                && let Some(kb) = parse_kb(v)
+            {
+                run.peak_rss_kb = Some(match run.peak_rss_kb {
+                    Some(prev) => prev.max(kb),
+                    None => kb,
+                });
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(base.join("fd")) {
+        let n = entries.count() as u64;
+        run.max_fds = Some(match run.max_fds {
+            Some(prev) => prev.max(n),
+            None => n,
+        });
+    }
+    if let Ok(stat) = std::fs::read_to_string(base.join("stat")) {
+        // Fields after the parenthesised comm: field3 is token 0 here,
+        // so utime (14) is token 11 and stime (15) is token 12.
+        if let Some(close) = stat.rfind(')') {
+            let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+            if rest.len() > 12 {
+                let ticks: u64 = rest[11].parse().unwrap_or(0) + rest[12].parse().unwrap_or(0);
+                run.cpu_seconds = Some(ticks as f64 / USER_HZ);
+            }
+        }
+    }
+}
+
+fn parse_kb(v: &str) -> Option<u64> {
+    v.split_whitespace().next().and_then(|t| t.parse().ok())
+}
+
+/// PTY signal probe: run `program args` under script(1) so the child owns
+/// a real pseudo-terminal, SIGINT the child pid (recorded by the wrapper
+/// shell before `wait`, which keeps the pid stable), then check the exit
+/// marker and that `stty -a` on the same PTY shows canonical+echo restored
+/// (tokens `icanon`/`echo`, not `-icanon`/`-echo`).
+pub fn pty_signal_run(
+    program: &str,
+    args: &[String],
+    pidfile: &Path,
+    signal_after: Duration,
+    timeout: Duration,
+) -> MonitoredRun {
+    let mut run = MonitoredRun::default();
+    let inner = format!(
+        "stty rows 40 cols 120; {cmd} & bp=$!; echo $bp > {pid}; wait $bp; ec=$?; \
+         echo RUSTRESS_EXIT=$ec; stty -a",
+        cmd = shell_line(program, args),
+        pid = shell_quote(&pidfile.display().to_string()),
+    );
+    let mut child = match Command::new("script")
+        .args(["-qec", &inner, "/dev/null"])
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            run.spawn_error = Some(format!("spawn script: {e}"));
+            return run;
+        }
+    };
+    let mut out_pump = child.stdout.take().map(spawn_pump);
+    let mut err_pump = child.stderr.take().map(spawn_pump);
+    let start = Instant::now();
+    let mut sent = false;
+    let mut exit_status = None;
+    loop {
+        if !sent
+            && start.elapsed() >= signal_after
+            && let Ok(text) = std::fs::read_to_string(pidfile)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            send_signal(pid, "INT");
+            sent = true;
+            run.signalled = true;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                exit_status = Some(s);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if start.elapsed() >= timeout {
+            run.timed_out = true;
+            if let Err(e) = child.kill() {
+                eprintln!("kill timed-out child {}: {e}", child.id());
+            }
+            if let Ok(s) = child.wait() {
+                exit_status = Some(s);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    run.wall_secs = start.elapsed().as_secs_f64();
+    if let Some(p) = out_pump.take().and_then(|p| p.handle)
+        && let Ok((bytes, truncated)) = p.join()
+    {
+        run.stdout = String::from_utf8_lossy(&bytes).into_owned();
+        run.output_truncated |= truncated;
+    }
+    if let Some(p) = err_pump.take().and_then(|p| p.handle)
+        && let Ok((bytes, truncated)) = p.join()
+    {
+        run.stderr = String::from_utf8_lossy(&bytes).into_owned();
+        run.output_truncated |= truncated;
+    }
+    // script -e is not used; the wrapper echo marker carries the real code.
+    run.exit_code = run
+        .stdout
+        .rsplit("RUSTRESS_EXIT=")
+        .next()
+        .and_then(|tail| tail.lines().next())
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .or_else(|| exit_status.and_then(|s| s.code()));
+    run
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn shell_line(program: &str, args: &[String]) -> String {
+    let mut parts = vec![shell_quote(program)];
+    parts.extend(args.iter().map(|a| shell_quote(a)));
+    parts.join(" ")
+}
