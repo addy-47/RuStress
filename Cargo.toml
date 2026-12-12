@@ -1,13 +1,12 @@
 [package]
 name = "rustress"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 description = "High-performance load testing engine with an interactive terminal dashboard. Open-loop (RPS) and closed-loop (virtual users) load models with live p50/p90/p95/p99 latency telemetry."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/addy-47/RuStress"
-homepage = "https://github.com/addy-47/RuStress"
 documentation = "https://docs.rs/rustress"
 keywords = ["load-testing", "benchmark", "tui", "performance", "http"]
 categories = ["command-line-utilities", "development-tools::profiling"]
@@ -27,7 +26,6 @@ axum = "0.7"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
-clap_complete = "4.5"
 crossterm = { version = "0.28", features = ["event-stream"] }
 csv = "1.3"
 hdrhistogram = "7.5"
@@ -49,7 +47,6 @@ tower = "0.5"
 # reference target distorts the very numbers it exists to help measure.
 #
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tui-input = { version = "0.11", features = ["crossterm"] }
 uuid = { version = "1.13", features = ["v4", "serde"] }
 
