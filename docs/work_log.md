@@ -87,3 +87,28 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Added `LICENSE`** (MIT, matching `Cargo.toml` `license = "MIT"`; none existed) and **`CONTRIBUTING.md`** (setup, `safe-cargo.sh` gates, zero-mock testing, commit and contract-change rules; none existed).
 - **Verification:** docs/assets batch; `git diff --check` clean. Cargo gates run at code batches. README exit-code table describes current 0.1.2 behaviour and is synced to the Phase 1 codes in ticket 16.
 - **Open blockers:** ticket files are drafted in `.scratch/phase1-hardening/issues/` (uncommitted scratch, per `create-tickets`); commit with Step 3.
+
+## 2026-12-12 — Phase 1 Batch 1A (tickets 06, 04, 03, 02, 01) + review fixes
+
+- **Baseline:** Test Engineer `26aea37` — 13 red seam tests (signals ×3, low-RPS cancel, drain cap ×2, template bounds ×3, constants/help/think-time ×4), 196 pre-existing green.
+- **06** `d5f6dd7`: dead constants deleted (`MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `DEFAULT_THINK_TIME_MS`, later `APP_NAME`); Phase 1 bounds added (`MAX_TEMPLATE_CACHE_TOTAL_BYTES` 64 MiB, `MAX_COMPILED_TEMPLATES` 256, `MAX_DURATION_SECS`, `MAX_THINK_TIME_MS`, `MAX_SAMPLE_CHARS`); bound `--help` now states default/maximum/memory consequence and the pool claim corrected.
+- **04** `f4d2b65`: single `CacheInner` with shared 256-entry + 64 MiB aggregate caps, `Arc<Vec<String>>`/`Arc<str>` reads, reads outside locks, compiled-template caps (reject past 256).
+- **03** `a75b207`: `MAX_DRAINED_BODY_BYTES` enforced in `read_response` (stop, record drain-cap failure, drop socket); truncated 2xx/3xx captures retained with marker.
+- **02** `ab4e514`: `run_rps` sleeps select on cancellation (no low-RPS hang).
+- **01** `81b65a2`: one shared `shutdown_signal()` in `runner/controller.rs`; TUI + headless race it; drain then exit 130; helper-location justified by dependency direction.
+- **Reviewer verdict: BLOCK** (2 P0, 2 P1). Fixes `b5b9209`: honest lines charge (String overhead + slack, `shrink_to_fit`), reserve-before-read + serialized miss path, many-short-lines regression test; second-signal force-quit during drain; eager `ShutdownSignals::new()` before terminal takeover/engine spawn; Ctrl+C-key = signal exit 130; `run_users` JoinError logged; help completed for rate/users/durations. Sweep: 212 passed, only ticket-05 think_time red.
+- **Environment note (all batches):** `systemd-run --user` bus unreachable as root in container; gates ran via wrapper fallback/shim at 2 jobs. Re-run plain gates natively before release (ticket 16).
+
+## 2026-12-12 — Phase 1 Batch 1B (tickets 05, 08, 07, 09) + review fixes
+
+- **Baseline:** Test Engineer `5189c0c` — 17 new/rewritten reds (config bounds ×8, script capture ×3 + identity, snapshot authority ×4 via serde form, shed exit 1 rewrite). Mirrored shed-exit-0 assertion rewritten to the exit-1 contract.
+- **05** `599191e`: `deny_unknown_fields`, saturating `total_duration()`, per-stage + total `MAX_DURATION_SECS`, `think_time` cap, `MAX_REQUEST_HEADERS`=128, method tchar check, blank-command rejection, non-empty-host check. All 8 config reds + think_time green.
+- **08** `baec7f7`: `measurement_valid` on `StatsSnapshot`; collector owns run counters; `snapshot()` pub(crate), one-lock percentiles (`snapshot_percentiles_ms`); defensive success derivation; no nested locks; core `MAX_SAMPLE_CHARS` + marker. Fallouts: `b7552b4` test move to unit seam; `f5bb688` bench routed via `RunStats` (ceilings raised for harness construction — known-weakened guard, ticket 11 must rework, see reviewer P2-5).
+- **07** `b9d0acb`: script `expect()` → `io::Error` propagation, child reaped before join-error propagation, single byte-capped truncation with marker, one `finished` instant per request (`latency == queue_wait + service_time`).
+- **09** `2bd4349`: `MeasurementInvalid` marker → exit 1 (signal 130 precedence kept); monitor breaks on engine finish; stats-ticker join logged; headless labels `Service Time`; summary reads snapshot `measurement_valid`. Sweep: **233 passed, 0 failed, 2 ignored**.
+- **Reviewer verdict: approve with fixes** (0 P0, 2 P1). Fixes `95b9e97`: engine JoinError propagated to exit 1 after summary (no tracing_subscriber init exists — recorded, not added); port-only/whitespace/backslash authorities rejected (13 rejected + 8 accepted unit cases); TUI invalid run exits 1; main searches error chain for both markers. P2s mapped forward: RPS detached-task panics + script grandchild pipe hazard → tickets 10/11; eviction double-counter + marker duplication → ticket 11; bench ceiling → ticket 11.
+
+## 2026-12-12 — Phase 1 Batch 1C test baseline (tickets 10–11)
+
+- **Baseline:** Test Engineer `ef11255` — 241 passed, 11 red (eager templates ×10: startup rejections, spaced aliases, empty-`@file` no-Content-Type; retention totals ×1), clippy clean (`ptr_arg` fixed in `template_bounds_test.rs`). Expand steps recorded in `.scratch/phase1-hardening/test-baseline-1c.md`.
+- **Open blockers:** ticket 10 backend (eager compile + Arc/Bytes), ticket 11 backend (optional ResultLog, atomic status array, sharded histograms, bench rework with construction-baseline subtraction).
