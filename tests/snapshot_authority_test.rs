@@ -15,6 +15,8 @@
 //!
 //! measurement_valid is read through the snapshot's public serde form, as
 //! originally pinned in test-baseline-1b.md; that form is kept unchanged.
+//! The typed `snap.measurement_valid` field is also asserted directly
+//! beside each serde assertion (Batch 1B reviewer nit, ticket 11 batch).
 //!
 //! The former direct-StatsCollector tests (success-plus-error derivation
 //! and the truncated-sample marker) were removed when StatsCollector became
@@ -68,6 +70,10 @@ fn assert_paths_agree(authoritative: &StatsSnapshot, frame: &StatsSnapshot) {
         "dropped_results differs by path"
     );
     assert_eq!(
+        frame.measurement_valid, authoritative.measurement_valid,
+        "typed measurement_valid differs by path"
+    );
+    assert_eq!(
         measurement_valid_of(frame),
         measurement_valid_of(authoritative),
         "measurement_valid differs by path"
@@ -97,6 +103,10 @@ async fn a_valid_run_snapshot_is_measurement_valid_on_every_path() {
         serde_json::Value::Bool(true),
         "a run with no shed requests is measurement-valid and the snapshot \
          must say so itself: {snap:?}"
+    );
+    assert!(
+        snap.measurement_valid,
+        "the typed measurement_valid field must agree with the serde form: {snap:?}"
     );
 
     let frame = last_published_frame(&mut harness);
@@ -130,6 +140,10 @@ async fn a_shed_run_snapshot_is_measurement_invalid_on_every_path() {
         serde_json::Value::Bool(false),
         "a shed run is measurement-invalid and the snapshot must say so \
          itself: {snap:?}"
+    );
+    assert!(
+        !snap.measurement_valid,
+        "the typed measurement_valid field must agree with the serde form: {snap:?}"
     );
 
     let frame = last_published_frame(&mut harness);

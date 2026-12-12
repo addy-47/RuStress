@@ -35,7 +35,7 @@ use rustress::core::snapshot::StatsSnapshot;
 use rustress::export::{export_csv, export_json, export_summary};
 use rustress::runner::RunStats;
 
-use common::{Harness, TestServer, dummy_server, serve};
+use common::{Harness, TestServer, cfg_for, dummy_server, serve};
 
 /// Requests in the fixed workload: enough to prove counting, few enough to
 /// stay exact under cancellation (one virtual user, 50 ms think time gives
@@ -82,7 +82,10 @@ async fn run_until_server_count(
         out_prefix,
         ..Default::default()
     };
-    let harness = Harness::new(cfg).expect("engine");
+    // Production-default harness: retention follows `out_prefix` exactly as
+    // `LoadEngine::new` does in production, so this helper pins that wiring
+    // (Some retains, None does not) rather than deriving it test-side.
+    let harness = Harness::new_production_default(cfg).expect("engine");
     let stats = Arc::clone(harness.stats());
     let cancel = harness.cancel_token();
 
@@ -182,11 +185,13 @@ async fn totals_are_identical_with_and_without_export_retention() {
 // SEAM:    LoadEngine run -> RunStats::get_results()
 // ASSERTS: no per-request results are retained (the ring is not allocated
 //          when exporting is not requested), while totals still count
-// MUTANT:  allocate ResultLog unconditionally (0.1.2 behaviour); the
-//          retained length is TARGET_REQUESTS, not 0, and this goes red
-//          (F-23, ticket 11). Expand note: if the backend chooses an
-//          explicit retention constructor instead of wiring
-//          Config::out_prefix, this test moves to that seam (see 1c report).
+// MUTANT:  allocate ResultLog unconditionally (0.1.2 behaviour), or drop
+//          the `out_prefix` wiring in `LoadEngine::new`; the retained
+//          length is TARGET_REQUESTS, not 0, and this goes red
+//          (F-23, ticket 11). The helper enters through
+//          `Harness::new_production_default` (= `LoadEngine::new`), so
+//          this pins the production wiring; the explicit
+//          `new_with_retention` seam is pinned separately below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_are_not_retained_without_an_export_prefix() {
     let counter = Arc::new(AtomicU64::new(0));
@@ -261,6 +266,39 @@ async fn exported_reports_are_complete_when_retention_is_requested() {
     assert_eq!(summary["results_retained"], TARGET_REQUESTS);
     assert_eq!(summary["dropped_scheduled"], 0);
     assert_eq!(summary["measurement_valid"], true);
+}
+
+// SCENE:   library embedder requests retained samples explicitly, with no
+//          export prefix on the config (the ticket 11 seam the harness
+//          `results()` contract now uses)
+// SEAM:    Harness::new_with_retention -> LoadEngine::new_with_retention
+//          -> RunStats::record -> results() / snapshot()
+// ASSERTS: retain=true holds the recorded result, retain=false holds
+//          nothing, and both count the request in the snapshot totals
+// MUTANT:  ignore the flag (always retain, or never retain) in
+//          `new_with_retention`; one arm's retained length goes red
+//          (ticket 11 expand step, test-baseline-1c §11)
+#[test]
+fn explicit_retention_flag_controls_what_results_holds() {
+    let retaining =
+        Harness::new_with_retention(cfg_for("http://127.0.0.1:9/x"), true).expect("engine");
+    retaining.stats().record(sample_result(200, true, None));
+
+    let plain =
+        Harness::new_with_retention(cfg_for("http://127.0.0.1:9/x"), false).expect("engine");
+    plain.stats().record(sample_result(200, true, None));
+
+    assert_eq!(
+        retaining.results().len(),
+        1,
+        "retain=true must hold the recorded result for results()"
+    );
+    assert!(
+        plain.results().is_empty(),
+        "retain=false must hold nothing while totals still count"
+    );
+    assert_eq!(retaining.snapshot().requests, 1);
+    assert_eq!(plain.snapshot().requests, 1);
 }
 
 fn sample_result(status: u16, success: bool, error: Option<&str>) -> ExperimentResult {

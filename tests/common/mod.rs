@@ -84,11 +84,45 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// Build an engine through the real production constructor.
+    /// Build an engine that retains per-request results for `results()`.
+    ///
+    /// Retention goes through the explicit production seam
+    /// (`LoadEngine::new_with_retention(.., true)`), not through a fake
+    /// `cfg.out_prefix`: the config under test stays faithful to the scene
+    /// (most scenes set no export prefix), and the opt-in is visible at the
+    /// harness boundary instead of being encoded in an unrelated field.
+    /// Since ticket 11, production `LoadEngine::new` retains only when
+    /// `out_prefix` is set, so the legacy harness contract (results are
+    /// observable after a run) needs this explicit opt-in.
     ///
     /// Errors propagate rather than panicking so the config-validation tests
     /// can assert on the rejection instead of on a panic message.
     pub fn new(cfg: Config) -> anyhow::Result<Self> {
+        Self::new_with_retention(cfg, true)
+    }
+
+    /// Build an engine with explicit per-request retention (or none).
+    ///
+    /// `retain_results: false` is the explicit non-retaining variant: totals
+    /// still count, but `results()` stays empty. Errors propagate as in
+    /// [`Harness::new`].
+    pub fn new_with_retention(cfg: Config, retain_results: bool) -> anyhow::Result<Self> {
+        let (tx, updates) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+        let engine = LoadEngine::new_with_retention(cfg, tx, retain_results)?;
+        Ok(Self {
+            engine,
+            updates,
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    /// Build an engine through the production-default constructor.
+    ///
+    /// Retention follows `cfg.out_prefix` exactly as in production
+    /// (`LoadEngine::new`): Some retains, None does not. Reserved for tests
+    /// that pin that production wiring itself; every other harness user
+    /// wants the explicit-retention variants above.
+    pub fn new_production_default(cfg: Config) -> anyhow::Result<Self> {
         let (tx, updates) = mpsc::channel(STATS_CHANNEL_CAPACITY);
         let engine = LoadEngine::new(cfg, tx)?;
         Ok(Self {

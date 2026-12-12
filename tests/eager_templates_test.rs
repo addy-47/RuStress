@@ -74,17 +74,21 @@ fn is_uuid_v4(value: &str) -> bool {
             .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
-/// Build one request through the production PreparedRequest path and return it.
-fn build_request(cfg: &Config, user_id: &str) -> reqwest::Request {
+/// Try to build one request through the production PreparedRequest path.
+fn try_build_request(cfg: &Config, user_id: &str) -> Result<reqwest::Request, String> {
     let engine = TemplateEngine::new();
     let prepared = PreparedRequest::new(cfg, &engine).expect("request plan decomposes");
     let client = reqwest::Client::new();
     let ctx = TemplateContext::new(user_id.to_string());
     prepared
-        .build(&client, &engine, &ctx)
-        .expect("build must succeed")
+        .build(&client, &engine, &ctx)?
         .build()
-        .expect("request must assemble")
+        .map_err(|e| e.to_string())
+}
+
+/// Build one request through the production PreparedRequest path and return it.
+fn build_request(cfg: &Config, user_id: &str) -> reqwest::Request {
+    try_build_request(cfg, user_id).expect("build must succeed")
 }
 
 // SCENE:   operator configures a body drawing random_int with equal bounds
@@ -245,6 +249,62 @@ fn spaced_request_id_alias_renders_a_fresh_uuid() {
     assert!(
         is_uuid_v4(value),
         "the spaced requestID alias must render a UUID v4, got {value:?}"
+    );
+}
+
+// SCENE:   operator draws a random line from an empty file in the URL
+// SEAM:    PreparedRequest::new (compiles) -> build (render) -> Err
+// ASSERTS: `random_line` on a file with no non-blank lines is an explicit
+//          render error naming random_line, never a silently empty render
+// MUTANT:  return "" when the file has no lines (0.1.2 silent fallback);
+//          build succeeds with an empty segment and this test goes red.
+//          Deferred from ticket 10 (test-baseline-1c §10 Expand 3): the
+//          backend rejects at render, not startup, because the path may
+//          be built per request.
+#[test]
+fn random_line_on_an_empty_file_is_a_render_error_not_an_empty_render() {
+    let empty = tempfile::NamedTempFile::new().expect("empty fixture");
+    let mut cfg = base_cfg();
+    cfg.url = format!(
+        "http://127.0.0.1:9/lines/{{{{ random_line('{}') }}}}",
+        empty.path().display()
+    );
+    let err = try_build_request(&cfg, "user-42")
+        .expect_err("random_line on an empty file must be a render error, not \"\"");
+    assert!(
+        err.contains("random_line"),
+        "the render error must name the failing directive: {err}"
+    );
+}
+
+// SCENE:   operator draws a random line from a file that has lines
+// SEAM:    PreparedRequest::new -> build -> rendered request URL
+// ASSERTS: the rendered segment is exactly one of the file's non-blank
+//          lines; this is the positive control proving the capture above
+//          can distinguish a real line from an empty render
+// MUTANT:  error on every random_line call (or render ""); the segment
+//          assertion goes red and the empty-file test above would be
+//          vacuous
+#[test]
+fn random_line_on_a_nonempty_file_renders_a_line_from_that_file() {
+    use std::io::Write;
+    let mut fixture = tempfile::NamedTempFile::new().expect("lines fixture");
+    writeln!(fixture, "alpha").expect("write fixture line");
+    writeln!(fixture, "beta").expect("write fixture line");
+    let mut cfg = base_cfg();
+    cfg.url = format!(
+        "http://127.0.0.1:9/lines/{{{{ random_line('{}') }}}}",
+        fixture.path().display()
+    );
+    let request = build_request(&cfg, "user-42");
+    let segment = request
+        .url()
+        .as_str()
+        .strip_prefix("http://127.0.0.1:9/lines/")
+        .expect("rendered url keeps its static prefix");
+    assert!(
+        segment == "alpha" || segment == "beta",
+        "random_line must render a line from the file, got {segment:?}"
     );
 }
 
