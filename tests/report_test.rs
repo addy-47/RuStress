@@ -18,8 +18,6 @@
 mod common;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use common::{Harness, binary, binary_output, cfg_for, dummy_server, exported_file};
 use rustress::core::snapshot::StatsSnapshot;

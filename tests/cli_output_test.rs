@@ -16,8 +16,6 @@
 
 mod common;
 
-use std::time::Duration;
-
 use axum::Router;
 use axum::routing::get;
 use common::{binary, binary_output, serve, serve_capture};
