@@ -192,6 +192,10 @@ pub struct RunnerView {
     pub width: u16,
     pub height: u16,
     pub errors: std::collections::HashMap<FormField, String>,
+    pub timeout_secs: u64,
+    pub max_concurrency: u32,
+    pub pool_max_idle_per_host: u32,
+    pub pool_idle_timeout_secs: u64,
 }
 
 impl RunnerView {
@@ -246,6 +250,10 @@ impl RunnerView {
             width: 80,
             height: 24,
             errors: std::collections::HashMap::new(),
+            timeout_secs: initial.timeout_secs,
+            max_concurrency: initial.max_concurrency,
+            pool_max_idle_per_host: initial.pool_max_idle_per_host,
+            pool_idle_timeout_secs: initial.pool_idle_timeout_secs,
         }
     }
 
@@ -473,15 +481,15 @@ impl RunnerView {
             steady_dur_secs: duration,
             ramp_up_secs: ramp_up,
             ramp_down_secs: ramp_down,
-            timeout_secs: 30,
+            timeout_secs: self.timeout_secs,
             mode,
             num_users,
             think_time_ms: think_time,
             command: None,
             out_prefix: None,
-            max_concurrency: 1000,
-            pool_max_idle_per_host: 64,
-            pool_idle_timeout_secs: 15,
+            max_concurrency: self.max_concurrency,
+            pool_max_idle_per_host: self.pool_max_idle_per_host,
+            pool_idle_timeout_secs: self.pool_idle_timeout_secs,
         })
     }
 

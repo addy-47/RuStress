@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::EventLoop;
 use super::TerminalGuard;
 use super::Theme;
-use crate::core::config::Config;
+use crate::core::config::{Config, Mode};
 use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::RunController;
@@ -41,11 +41,15 @@ impl App {
     pub fn new(cfg: Config) -> Self {
         let theme = Theme::default();
         let runner_view = RunnerView::new(cfg.clone());
+        let dash_target = match cfg.mode {
+            Mode::Users => cfg.num_users,
+            Mode::Rps => cfg.target_rps,
+        };
         let dash_view = DashboardView::new(
             cfg.ramp_up_secs,
             cfg.steady_dur_secs,
             cfg.ramp_down_secs,
-            cfg.target_rps,
+            dash_target,
             format!("{:?}", cfg.mode).to_lowercase(),
         );
         Self {
@@ -78,15 +82,6 @@ impl App {
                 self.stop_run();
                 return false;
             }
-            // Tab switching
-            (_, KeyCode::Char('1')) => {
-                self.view = AppView::Runner;
-                return false;
-            }
-            (_, KeyCode::Char('2')) => {
-                self.view = AppView::Dashboard;
-                return false;
-            }
             (_, KeyCode::Tab) if self.view == AppView::Dashboard => {
                 self.view = AppView::Runner;
                 return false;
@@ -106,51 +101,40 @@ impl App {
             _ => {}
         }
 
+        // Ctrl+R starts (or restarts) a real run from either view. The
+        // config comes from the runner form, so a bad value there is
+        // reported in the status line rather than taking the process
+        // down mid-render.
+        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.try_start_run();
+            return false;
+        }
+
         match self.view {
-            AppView::Runner => {
-                // Ctrl+R starts a real run. The config comes from the runner
-                // form, so a bad value there is reported in the status line
-                // rather than taking the process down mid-render.
-                if let (KeyModifiers::CONTROL, KeyCode::Char('r')) = (key.modifiers, key.code) {
-                    let config = match self.runner_view.get_config() {
-                        Ok(cfg) => cfg,
-                        Err(errors) => {
-                            self.status_msg =
-                                Some(format!("cannot start: {}", errors.messages().join("; ")));
-                            return false;
-                        }
-                    };
-                    match self.controller.start(config) {
-                        Ok(()) => {
-                            self.run_active = true;
-                            self.draining = false;
-                            self.dash_view.status = "RUNNING".to_string();
-                            self.dash_view.start_time = std::time::Instant::now();
-                            self.status_msg = None;
-                            self.view = AppView::Dashboard;
-                        }
-                        Err(errors) => {
-                            self.status_msg = Some(format!("cannot start: {errors}"));
-                        }
-                    }
-                    return false;
-                }
-                // All other keys go to input handler
-                self.runner_view.handle_input(key)
+            AppView::Runner => self.runner_view.handle_input(key),
+            AppView::Dashboard => matches!(key.code, KeyCode::Esc),
+        }
+    }
+
+    fn try_start_run(&mut self) {
+        let config = match self.runner_view.get_config() {
+            Ok(cfg) => cfg,
+            Err(errors) => {
+                self.status_msg = Some(format!("cannot start: {}", errors.messages().join("; ")));
+                return;
             }
-            AppView::Dashboard => {
-                // +/- Real-time adjustment (Draft logic, will integrate with engine next)
-                match key.code {
-                    KeyCode::Char('+') | KeyCode::Char('=') => {
-                        self.dash_view.target_value += 10.0;
-                        false
-                    }
-                    KeyCode::Char('-') | KeyCode::Char('_') => {
-                        self.dash_view.target_value = (self.dash_view.target_value - 10.0).max(0.0);
-                        false
-                    }
-                    _ => false,
-                }
+        };
+        let refresh = config.clone();
+        match self.controller.start(config) {
+            Ok(()) => {
+                self.run_active = true;
+                self.draining = false;
+                self.dash_view.refresh_from_config(&refresh);
+                self.status_msg = None;
+                self.view = AppView::Dashboard;
+            }
+            Err(errors) => {
+                self.status_msg = Some(format!("cannot start: {errors}"));
             }
         }
     }
@@ -264,7 +248,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
         .collect();
 
     let left = Span::styled(
-        " STEADYQ ",
+        " RUSTRESS ",
         Style::default()
             .fg(theme.primary)
             .add_modifier(Modifier::BOLD),
@@ -283,18 +267,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
 fn render_help_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &str) {
     let bindings: Vec<(&str, &str)> = if active_tab == "Config" {
         vec![
+            ("Esc/Ctrl+C/Ctrl+Q", "Quit"),
             ("Tab", "Next"),
             ("Space", "Mode"),
             ("Shift+Arrow", "Tab"),
             ("Ctrl+R", "Run"),
-            ("Esc", "Exit"),
         ]
     } else {
         vec![
-            ("Shift+Arrow", "Tab"),
+            ("Esc/Ctrl+C/Ctrl+Q", "Quit"),
             ("Ctrl+S", "Stop"),
-            ("+/-", "Adj."),
-            ("Esc", "Exit"),
+            ("Ctrl+R", "Run"),
+            ("Shift+Arrow", "Tab"),
         ]
     };
 
@@ -424,6 +408,9 @@ pub async fn run_tui(
                 }
                 Some(crossterm::event::Event::Mouse(mouse)) => {
                     app.handle_mouse(mouse);
+                    dirty = true;
+                }
+                Some(crossterm::event::Event::Resize(..)) => {
                     dirty = true;
                 }
                 Some(_) => {}

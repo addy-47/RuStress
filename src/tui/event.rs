@@ -59,10 +59,12 @@ impl EventLoop {
                 if crossterm::event::poll(poll_timeout).unwrap_or(false) {
                     match crossterm::event::read() {
                         Ok(event) => {
-                            // A full channel drops an input event rather than
-                            // blocking teardown; 64 buffered keystrokes is ample.
-                            if tx.try_send(event).is_err() {
-                                break;
+                            // A full channel drops this one event rather than
+                            // blocking teardown; a closed channel ends input.
+                            match tx.try_send(event) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
                             }
                         }
                         Err(_) => break,

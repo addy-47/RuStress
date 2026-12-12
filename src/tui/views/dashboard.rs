@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
 
 use super::helpers::{horizontal_chunks, render_metric_card, status_badge_text, vertical_chunks};
+use crate::core::config::{Config, Mode};
 use crate::core::snapshot::StatsSnapshot;
 use crate::tui::theme::Theme;
 use std::time::{Duration, Instant};
@@ -119,11 +120,30 @@ impl DashboardView {
             ramp_down,
             target_value: target_rps as f64,
             mode,
-            status: "RUNNING".to_string(),
+            status: "IDLE".to_string(),
             latency_history: LatencyHistory::new(60),
             width: 80,
             height: 24,
         }
+    }
+
+    /// Reset every run-scoped field from the config that just started.
+    pub fn refresh_from_config(&mut self, cfg: &Config) {
+        self.ramp_up = cfg.ramp_up_secs;
+        self.steady = cfg.steady_dur_secs;
+        self.ramp_down = cfg.ramp_down_secs;
+        self.duration = cfg.total_duration();
+        self.target_value = if cfg.mode == Mode::Users {
+            cfg.num_users as f64
+        } else {
+            cfg.target_rps as f64
+        };
+        self.mode = format!("{:?}", cfg.mode).to_lowercase();
+        self.stats = StatsSnapshot::default();
+        self.latency_history = LatencyHistory::new(60);
+        self.last_sample_time = Instant::now();
+        self.start_time = Instant::now();
+        self.status = "RUNNING".to_string();
     }
 
     pub fn update_stats(&mut self, snap: StatsSnapshot) {
@@ -283,7 +303,7 @@ impl DashboardView {
             theme,
         );
         render_status_codes(frame, bottom_chunks[1], s, theme);
-        render_shed_notice(frame, frame.area(), s, theme);
+        render_shed_notice(frame, area, s, theme);
     }
 }
 
@@ -308,7 +328,7 @@ fn render_shed_notice(frame: &mut Frame<'_>, area: Rect, s: &StatsSnapshot, them
 
     let strip = Rect {
         x: area.x,
-        y: area.y,
+        y: area.y + area.height.saturating_sub(1),
         width,
         height: 1,
     };
