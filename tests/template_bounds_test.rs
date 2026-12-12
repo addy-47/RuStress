@@ -21,7 +21,7 @@
 //! assertion belongs in the expand step once the signatures land.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustress::templates::{FileCache, TemplateContext, TemplateEngine};
 
@@ -35,7 +35,7 @@ fn sparse_file(dir: &std::path::Path, name: &str, len: u64) -> PathBuf {
     path
 }
 
-fn path_str(path: &PathBuf) -> &str {
+fn path_str(path: &Path) -> &str {
     path.to_str().expect("utf8 fixture path")
 }
 
