@@ -2,7 +2,7 @@ use crate::core::config::Config;
 use crate::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::LoadEngine;
-use crate::runner::controller::{ShutdownSignals, SignalShutdown};
+use crate::runner::controller::{MeasurementInvalid, ShutdownSignals, SignalShutdown};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -106,11 +106,11 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
         };
         pb.set_position(pct as u64);
         pb.set_message(format!(
-            "  Req: {} | RPS: {:.0} | P99: {:.0}ms | Err: {}",
+            "  Req: {} | RPS: {:.0} | P99 Service: {:.0}ms | Err: {}",
             last_snap.requests, avg_rps, last_snap.p99_service_ms, last_snap.fail,
         ));
 
-        if elapsed >= total_dur {
+        if elapsed >= total_dur || engine_handle.is_finished() {
             break;
         }
 
@@ -160,6 +160,13 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
         return Err(SignalShutdown.into());
     }
 
+    // A shed run is a completed run with numbers that do not describe the
+    // target. Report the typed marker (not a plain error) so the entry point
+    // maps it to exit 1 without printing an `Error:` line after the summary.
+    if !final_snap.measurement_valid {
+        return Err(MeasurementInvalid.into());
+    }
+
     Ok(())
 }
 
@@ -181,17 +188,18 @@ fn print_summary(snap: &StatsSnapshot) {
             success as f64 / total as f64 * 100.0
         );
     }
-    println!("  P50 Latency:    {:.1}ms", snap.p50_service_ms);
-    println!("  P90 Latency:    {:.1}ms", snap.p90_service_ms);
-    println!("  P95 Latency:    {:.1}ms", snap.p95_service_ms);
-    println!("  P99 Latency:    {:.1}ms", snap.p99_service_ms);
-    println!("  Max Latency:    {:.1}ms", snap.max_service_ms);
+    println!("  P50 Service Time: {:.1}ms", snap.p50_service_ms);
+    println!("  P90 Service Time: {:.1}ms", snap.p90_service_ms);
+    println!("  P95 Service Time: {:.1}ms", snap.p95_service_ms);
+    println!("  P99 Service Time: {:.1}ms", snap.p99_service_ms);
+    println!("  Max Service Time: {:.1}ms", snap.max_service_ms);
     println!("  Avg Queue Wait: {:.1}ms", snap.avg_queue_wait_ms);
 
     // A non-zero drop count means the generator, not the target, was the
-    // bottleneck. The latency figures above do not describe the target, so this
-    // must not be buried in a report file.
-    if snap.dropped_scheduled > 0 {
+    // bottleneck. The service-time figures above do not describe the target,
+    // so this must not be buried in a report file. Validity is read from the
+    // snapshot field; nobody recomputes it here.
+    if !snap.measurement_valid {
         let scheduled = total + snap.dropped_scheduled;
         println!();
         println!("  ⚠ MEASUREMENT INVALID");

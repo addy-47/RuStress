@@ -85,6 +85,11 @@ impl LoadEngine {
         // this the dashboard can end on a stale, undercounting snapshot.
         self.stats.publish_snapshot();
         ticker.abort();
+        if let Err(e) = ticker.await
+            && !e.is_cancelled()
+        {
+            tracing::error!("stats ticker task failed: {e}");
+        }
     }
 
     /// Emit a stats snapshot on a fixed cadence for the lifetime of the run.

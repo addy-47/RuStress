@@ -48,6 +48,24 @@ impl std::fmt::Display for SignalShutdown {
 
 impl std::error::Error for SignalShutdown {}
 
+/// Marker that a completed run's measurement is invalid.
+///
+/// Set when the final snapshot reports `measurement_valid == false` (the
+/// generator shed scheduled work, so the percentiles do not describe the
+/// target). The headless path prints its summary first, then returns this
+/// marker so the binary entry point exits `1` without printing an `Error:`
+/// line after the summary. Library callers recover it with `downcast_ref`.
+#[derive(Debug)]
+pub struct MeasurementInvalid;
+
+impl std::fmt::Display for MeasurementInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("measurement invalid: generator shed scheduled requests")
+    }
+}
+
+impl std::error::Error for MeasurementInvalid {}
+
 /// Process-signal registration, created eagerly and synchronously.
 ///
 /// One shared owner for the TUI loop and the headless monitor loop: a
@@ -132,7 +150,6 @@ impl ShutdownSignals {
                     std::future::pending::<()>().await;
                 }
             }
-            return;
         }
         #[cfg(not(unix))]
         {
@@ -272,10 +289,10 @@ impl RunController {
     /// the engine cannot race the `TerminalGuard`.
     pub async fn shutdown(&mut self) {
         self.stop();
-        if let Some(handle) = self.handle.take() {
-            if let Err(e) = handle.await {
-                tracing::error!("load run task failed during shutdown: {e}");
-            }
+        if let Some(handle) = self.handle.take()
+            && let Err(e) = handle.await
+        {
+            tracing::error!("load run task failed during shutdown: {e}");
         }
         self.cancel = None;
         self.stats_rx = None;

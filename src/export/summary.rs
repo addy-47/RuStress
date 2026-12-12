@@ -16,7 +16,7 @@ pub fn export_summary(results_len: usize, snap: &StatsSnapshot, path: &str) -> a
         "dropped_scheduled": snap.dropped_scheduled,
         "results_retained": results_len,
         "results_evicted_from_ring": snap.dropped_results,
-        "measurement_valid": snap.dropped_scheduled == 0,
+        "measurement_valid": snap.measurement_valid,
         "p50_us": (snap.p50_service_ms * 1000.0) as u64,
         "p90_us": (snap.p90_service_ms * 1000.0) as u64,
         "p95_us": (snap.p95_service_ms * 1000.0) as u64,
@@ -68,6 +68,7 @@ mod tests {
         let snap = StatsSnapshot {
             requests: 100,
             dropped_scheduled: 42,
+            measurement_valid: false,
             ..Default::default()
         };
         export_summary(100, &snap, path.to_str().unwrap()).unwrap();

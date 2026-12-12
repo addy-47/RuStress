@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use rustress::cli::args::{Cli, Commands};
 use rustress::cli::commands;
-use rustress::runner::controller::SignalShutdown;
+use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -26,11 +26,19 @@ async fn main() -> Result<()> {
     // Exit 130 is reserved for a run that a process signal ended after its
     // drain completed. The marker arrives only on that path, and by then the
     // terminal is restored and any partial summary is flushed, so exiting
-    // here cannot skip a Drop guard. Every other error keeps the default
-    // anyhow exit (1); ticket 09 owns the invalid-run mapping, not this one.
+    // here cannot skip a Drop guard.
+    //
+    // A completed run whose measurement is invalid (the generator shed
+    // scheduled work) exits 1 by the same marker mechanism, so no `Error:`
+    // line is printed after the summary a pipeline just consumed. A valid
+    // run returns `Ok` and exits 0. Every other error keeps the default
+    // anyhow exit (1) with its diagnostic.
     match result {
         Err(e) if e.downcast_ref::<SignalShutdown>().is_some() => {
             std::process::exit(130);
+        }
+        Err(e) if e.downcast_ref::<MeasurementInvalid>().is_some() => {
+            std::process::exit(1);
         }
         other => other,
     }
