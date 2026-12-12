@@ -134,6 +134,8 @@ impl App {
             Ok(()) => {
                 self.run_active = true;
                 self.draining = false;
+                // A previous run's failure must not poison this run's exit.
+                self.run_failure = None;
                 self.dash_view.refresh_from_config(&refresh);
                 self.status_msg = None;
                 self.view = AppView::Dashboard;
@@ -199,6 +201,7 @@ impl App {
             } else {
                 self.dash_view.status = String::from("FINISHED");
                 self.status_msg = Some("Test completed.".to_string());
+                self.run_failure = None;
             }
             true
         } else {
