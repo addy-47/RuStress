@@ -167,6 +167,7 @@ impl LoadEngine {
     /// Spawn one looping virtual user.
     pub(crate) fn spawn_virtual_user(
         &self,
+        vu_index: u32,
         cancel: CancellationToken,
         start: Instant,
         total_duration: Duration,
@@ -177,27 +178,26 @@ impl LoadEngine {
         let stats = Arc::clone(&self.stats);
         let prepared = Arc::clone(&self.prepared);
         let script_template = self.script_template.clone();
-        // A static request renders nothing, so it must not pay for a UUID
-        // or a context allocation per iteration.
+        // A static request renders nothing, so it must not pay for a UUID.
+        // It still needs a thread name for reports: one short stable id per
+        // VU lifetime replaces the old default-empty context.
         let needs_ctx = prepared.is_templated() || command_is_templated(&cfg);
         let user_id = if needs_ctx {
             Uuid::new_v4().to_string()
         } else {
-            String::new()
+            format!("vu-{vu_index}")
         };
 
         tokio::spawn(async move {
+            // One context per VU, reused every iteration: executors only
+            // read it, and the id was already stable across iterations.
+            let ctx = TemplateContext::new(user_id);
             loop {
                 if cancel.is_cancelled() || start.elapsed() > total_duration {
                     break;
                 }
 
                 let scheduled = Instant::now();
-                let ctx = if needs_ctx {
-                    TemplateContext::new(user_id.clone())
-                } else {
-                    TemplateContext::default()
-                };
                 let _admitted = InflightGuard::admit(&stats);
 
                 if cfg.command.is_some() {

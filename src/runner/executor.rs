@@ -158,10 +158,12 @@ async fn read_response(mut response: Response) -> HttpOutcome {
     // at EOF it returns the drained connection to the pool for reuse.
     drop(response);
 
-    // Errors keep their diagnostic body as before. A truncated capture below
-    // 400 (F-26) is also retained, with the marker, so a cut 2xx/3xx body is
-    // never mistaken for a complete one; an untruncated success body stays `None`.
-    let captured_body = if !captured.is_empty() && (status >= 400 || truncated) {
+    // Errors keep their diagnostic body. A clean response below 400 never
+    // materialises a capture: the collector ignores a success body, so
+    // retaining a truncated 2xx/3xx body was a wasted 2 KB allocation on
+    // every oversized clean response. Retention happens only for an error
+    // status or a mid-body stream failure (which includes the drain cap).
+    let captured_body = if !captured.is_empty() && (status >= 400 || stream_error.is_some()) {
         let mut text = String::from_utf8_lossy(&captured).into_owned();
         if truncated {
             text.push_str(TRUNCATION_MARKER);
@@ -568,7 +570,7 @@ mod tests {
     // MUTANT: remove the drain-cap check in read_response; the over-cap case
     // becomes a success with the full body counted and this test goes red.
     #[tokio::test]
-    async fn read_response_caps_draining_and_marks_truncated_success_capture() {
+    async fn read_response_caps_draining_and_retains_only_error_captures() {
         use axum::{Router, http::StatusCode, routing::get};
 
         async fn at_cap() -> (StatusCode, Vec<u8>) {
@@ -603,25 +605,10 @@ mod tests {
             "exactly at the cap is not over it: {:?}",
             outcome.error
         );
-        let body = outcome
-            .captured_body
-            .expect("a truncated 2xx capture must be retained (F-26)");
         assert!(
-            body.ends_with(TRUNCATION_MARKER),
-            "a truncated 2xx capture must carry the marker, got {body:?}"
-        );
-        // Chunking-independent: the retained prefix must be body bytes only,
-        // within the capture cap, whatever boundaries the chunks arrived on.
-        let retained = body
-            .strip_suffix(TRUNCATION_MARKER)
-            .expect("marker checked above");
-        assert!(
-            !retained.is_empty()
-                && retained.len() <= MAX_CAPTURED_BODY_BYTES
-                && retained.bytes().all(|b| b == b'x'),
-            "retained capture must be a non-empty prefix of the body within \
-             the capture cap, got {} bytes",
-            retained.len()
+            outcome.captured_body.is_none(),
+            "a clean 200 over the capture cap must retain no body, got {:?}",
+            outcome.captured_body.as_ref().map(|b| b.len())
         );
 
         let response = client

@@ -36,7 +36,7 @@ impl LoadEngine {
                     _ = cancel.cancelled() => break,
                 }
             }
-            handles.push(self.spawn_virtual_user(cancel.clone(), start, total_duration));
+            handles.push(self.spawn_virtual_user(index, cancel.clone(), start, total_duration));
         }
 
         for handle in handles {
