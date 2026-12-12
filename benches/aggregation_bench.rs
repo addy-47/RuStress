@@ -15,7 +15,7 @@
 //! # Why this path is benchmarked
 //!
 //! `RunStats::record` (→ collector fold) runs once per request, on every request, and touches
-//! three mutex-guarded maps plus a histogram. The retention ring runs once per
+//! atomic counters, a lock-free status array, and a sharded histogram. The retention ring runs once per
 //! request too. Neither shows up in an end-to-end number: a regression there is
 //! hidden inside the wire time, which the target dominates. A load generator
 //! that cannot fold its own metrics quickly cannot saturate anything.
@@ -74,19 +74,25 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// A plain success fold through the production `RunStats::record` seam.
-/// The harness constructs a fresh result per fold (production moves one),
-/// so the ceiling includes that construction; ticket 11 reworks this bench.
-const CEILING_PLAIN_FOLD_ALLOCS: f64 = 4.0;
+/// Fold ceilings are asserted on the *delta* over a construction-only
+/// baseline measured in-harness with the same iteration count: the harness
+/// must build a fresh `ExperimentResult` per fold (production moves one in),
+/// and that construction is not fold cost. Subtracting it keeps the ceiling
+/// about what `record` itself allocates, so a ceiling can never be raised to
+/// accommodate harness construction again.
+///
+/// A plain success fold allocates nothing beyond construction: atomic
+/// counters, a lock-free status slot, and one sharded histogram record.
+const CEILING_PLAIN_FOLD_DELTA_ALLOCS: f64 = 1.0;
 
-/// An error fold. Includes harness result construction plus bounded-error-key
-/// cloning; ticket 11 reworks this bench around the post-optimisation seam.
-const CEILING_ERROR_FOLD_ALLOCS: f64 = 6.0;
+/// An error fold may spend at most one extra allocation (a first-time key
+/// insert or overflow-bucket creation); the steady state allocates none.
+const CEILING_ERROR_FOLD_DELTA_ALLOCS: f64 = 2.0;
 
 /// `ResultLog::push` past capacity. Eviction removes one entry before the push,
 /// so the deque never needs to grow: a reallocation per request is the shape of
 /// the original unbounded-growth bug.
-const CEILING_RING_PUSH_ALLOCS: f64 = 1.0;
+const CEILING_RING_PUSH_DELTA_ALLOCS: f64 = 1.0;
 
 /// A 32x larger captured body must not cost measurably more to fold.
 ///
@@ -156,11 +162,29 @@ fn run_stats() -> (RunStats, mpsc::Receiver<StatsSnapshot>) {
     (RunStats::new(tx), rx)
 }
 
+/// Report a fold's allocation delta over its construction-only baseline and
+/// assert it against the delta ceiling.
+fn report_delta(stage: &str, ns: f64, allocs: f64, baseline_allocs: f64, ceiling_delta: f64) {
+    let delta = allocs - baseline_allocs;
+    println!(
+        "{stage:<44} {ns:>12.1} {allocs:>12.2} {baseline_allocs:>12.2} {delta:>10.2} {ceiling_delta:>10.0}"
+    );
+    assert!(
+        delta.is_finite() && delta <= ceiling_delta,
+        "{stage}: fold delta {delta:.2} allocs/op (raw {allocs:.2}, construction baseline \
+         {baseline_allocs:.2}) exceeds the ceiling of {ceiling_delta:.0}. A per-request \
+         allocation has appeared on a path that runs once per request."
+    );
+}
+
 fn report(stage: &str, ns: f64, allocs: f64, ceiling: Option<f64>) {
     let ceiling_cell = ceiling
         .map(|c| format!("{c:.0}"))
         .unwrap_or_else(|| "-".to_string());
-    println!("{stage:<44} {ns:>12.1} {allocs:>12.2} {ceiling_cell:>10}");
+    println!(
+        "{stage:<44} {ns:>12.1} {allocs:>12.2} {:>12} {:>10} {ceiling_cell:>10}",
+        "-", "-"
+    );
     if let Some(ceiling) = ceiling {
         assert!(
             allocs.is_finite() && allocs <= ceiling,
@@ -212,19 +236,23 @@ fn main() {
     println!("ring pushes        : {ring_pushes}");
     println!("exported results   : {export_n}\n");
     println!(
-        "{:<44} {:>12} {:>12} {:>10}",
-        "stage", "ns/op", "allocs/op", "ceiling"
+        "{:<44} {:>12} {:>12} {:>12} {:>10} {:>10}",
+        "stage", "ns/op", "allocs/op", "baseline", "delta", "ceiling"
     );
-    println!("{}", "-".repeat(80));
+    println!("{}", "-".repeat(96));
 
     // --- fold a plain success -------------------------------------------------
+    // Baseline: construct the same result and drop it, touching no collector.
+    let (_, plain_baseline_allocs, _) =
+        measure(folds, || std::hint::black_box(result(200, true, None)));
     let (collector, _rx) = run_stats();
     let (_, plain_allocs, plain_ns) = measure(folds, || collector.record(result(200, true, None)));
-    report(
+    report_delta(
         "RunStats::record (200)",
         plain_ns,
         plain_allocs,
-        Some(CEILING_PLAIN_FOLD_ALLOCS),
+        plain_baseline_allocs,
+        CEILING_PLAIN_FOLD_DELTA_ALLOCS,
     );
     assert_eq!(
         collector.snapshot().requests,
@@ -233,14 +261,18 @@ fn main() {
     );
 
     // --- fold a repeated error, inside the key budget -------------------------
+    let (_, err_baseline_allocs, _) = measure(folds, || {
+        std::hint::black_box(result(0, false, Some("connection refused")))
+    });
     let (_, err_allocs, err_ns) = measure(folds, || {
         collector.record(result(0, false, Some("connection refused")))
     });
-    report(
+    report_delta(
         "RunStats::record (known error key)",
         err_ns,
         err_allocs,
-        Some(CEILING_ERROR_FOLD_ALLOCS),
+        err_baseline_allocs,
+        CEILING_ERROR_FOLD_DELTA_ALLOCS,
     );
 
     // --- fold past the key budget, into the overflow bucket --------------------
@@ -248,14 +280,18 @@ fn main() {
     for i in 0..MAX_TRACKED_ERROR_KEYS {
         budgeted.record(result(0, false, Some(&format!("seeded-error-{i}"))));
     }
+    let (_, over_baseline_allocs, _) = measure(folds, || {
+        std::hint::black_box(result(0, false, Some("a-fresh-unique-error-every-time")))
+    });
     let (_, over_allocs, over_ns) = measure(folds, || {
         budgeted.record(result(0, false, Some("a-fresh-unique-error-every-time")))
     });
-    report(
+    report_delta(
         "RunStats::record (key budget spent)",
         over_ns,
         over_allocs,
-        Some(CEILING_ERROR_FOLD_ALLOCS),
+        over_baseline_allocs,
+        CEILING_ERROR_FOLD_DELTA_ALLOCS,
     );
     assert_eq!(
         budgeted.snapshot().error_counts.len(),
@@ -270,6 +306,7 @@ fn main() {
     let (small_collector, _rx3) = run_stats();
     let (large_collector, _rx4) = run_stats();
     let (_, _, small_body_ns) = measure(folds, || small_collector.record(small.clone()));
+    let (_, large_baseline_allocs, _) = measure(folds, || std::hint::black_box(large.clone()));
     let (_, large_body_allocs, large_body_ns) =
         measure(folds, || large_collector.record(large.clone()));
     report(
@@ -278,11 +315,12 @@ fn main() {
         f64::NAN,
         None,
     );
-    report(
+    report_delta(
         "RunStats::record (2 KB captured body)",
         large_body_ns,
         large_body_allocs,
-        Some(CEILING_ERROR_FOLD_ALLOCS),
+        large_baseline_allocs,
+        CEILING_ERROR_FOLD_DELTA_ALLOCS,
     );
     assert!(
         large_body_ns < small_body_ns * MAX_BODY_SIZE_COST_RATIO,
@@ -300,21 +338,28 @@ fn main() {
     for _ in 0..1_024 {
         log.push(result(200, true, None));
     }
+    let (_, push_baseline_allocs, _) = measure(ring_pushes, || {
+        std::hint::black_box(result(200, true, None))
+    });
     let (_, push_allocs, push_ns) = measure(ring_pushes, || log.push(result(200, true, None)));
-    report(
+    report_delta(
         "ResultLog::push (evicting)",
         push_ns,
         push_allocs,
-        Some(CEILING_RING_PUSH_ALLOCS),
+        push_baseline_allocs,
+        CEILING_RING_PUSH_DELTA_ALLOCS,
     );
     assert_eq!(
         log.len(),
         1_024,
         "the ring must hold exactly its capacity, never more"
     );
+    // `measure` also runs a warm-up pass of ring_pushes/10 pushes, each of
+    // which evicts once the ring is full; both passes count.
+    let warmup_pushes = (ring_pushes / 10).max(1);
     assert_eq!(
         log.dropped_from_front(),
-        ring_pushes as u64,
+        (ring_pushes + warmup_pushes) as u64,
         "every eviction must be counted, so the run can state that its report is a \
          partial view of the traffic it generated"
     );

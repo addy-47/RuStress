@@ -9,20 +9,33 @@ use crate::runner::result_log::ResultLog;
 
 /// Shared, thread-safe metric state for a single load run.
 ///
-/// Aggregate counters live in [`StatsCollector`]. Per-request results live in a
-/// fixed-capacity [`ResultLog`], so total memory is bounded by the configured
-/// retention capacity regardless of how many requests execute.
+/// Aggregate counters live in [`StatsCollector`]. Per-request results are
+/// retained in a fixed-capacity [`ResultLog`] only when retention was
+/// requested at construction (exporting runs); otherwise `record` pays no
+/// ring lock and no clone per request. The log is a private field: letting
+/// callers push or clear it directly would desync the collector-owned
+/// eviction count in snapshots.
 pub struct RunStats {
     pub(crate) collector: Arc<StatsCollector>,
-    pub results: ResultLog,
+    results: Option<ResultLog>,
     updates: mpsc::Sender<StatsSnapshot>,
 }
 
 impl RunStats {
+    /// Stats with no per-request retention: the headless/TUI default, where
+    /// nothing exports samples and the ring would be pure hot-path cost.
     pub fn new(updates: mpsc::Sender<StatsSnapshot>) -> Self {
+        Self::with_retention(updates, false)
+    }
+
+    /// Stats retaining per-request results for export when `retain` is true.
+    ///
+    /// This is the explicit seam for library embedders that need the sample
+    /// ring without going through a `Config` export prefix.
+    pub fn with_retention(updates: mpsc::Sender<StatsSnapshot>, retain: bool) -> Self {
         Self {
             collector: Arc::new(StatsCollector::new()),
-            results: ResultLog::default(),
+            results: retain.then(ResultLog::default),
             updates,
         }
     }
@@ -64,10 +77,14 @@ impl RunStats {
         self.collector.dropped_scheduled_count()
     }
 
-    /// Fold a completed request into both aggregate counters and the result log.
+    /// Fold a completed request into the aggregate counters, and into the
+    /// retention ring when one was requested. With retention off this takes
+    /// no ring lock and clones nothing.
     pub fn record(&self, result: ExperimentResult) {
         self.collector.add(&result);
-        if self.results.push(result) {
+        if let Some(results) = &self.results
+            && results.push(result)
+        {
             self.collector.record_result_eviction();
         }
     }
@@ -77,9 +94,13 @@ impl RunStats {
         self.collector.snapshot()
     }
 
-    /// Retained per-request results, oldest first.
+    /// Retained per-request results, oldest first. Empty when retention was
+    /// not requested at construction.
     pub fn get_results(&self) -> Vec<ExperimentResult> {
-        self.results.to_vec()
+        match &self.results {
+            Some(results) => results.to_vec(),
+            None => Vec::new(),
+        }
     }
 
     /// Emit a snapshot to the UI channel.
@@ -131,6 +152,11 @@ mod tests {
         Arc::new(RunStats::new(tx))
     }
 
+    fn retaining_stats() -> Arc<RunStats> {
+        let (tx, _rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+        Arc::new(RunStats::with_retention(tx, true))
+    }
+
     #[test]
     fn inflight_returns_to_zero_when_guards_drop() {
         let s = stats();
@@ -159,7 +185,7 @@ mod tests {
 
     #[test]
     fn snapshot_reports_drops_and_evictions() {
-        let s = stats();
+        let s = retaining_stats();
         s.record_scheduled_drop();
         s.record_scheduled_drop();
 
@@ -171,6 +197,20 @@ mod tests {
         assert_eq!(snap.dropped_scheduled, 2);
         assert_eq!(snap.dropped_results, 5);
         assert_eq!(snap.requests, (RESULT_RING_CAPACITY + 5) as u64);
+        assert_eq!(s.get_results().len(), RESULT_RING_CAPACITY);
+    }
+
+    #[test]
+    fn without_retention_nothing_is_stored_and_nothing_evicts() {
+        let s = stats();
+        for i in 0..(RESULT_RING_CAPACITY + 5) {
+            s.record(sample(i as u16));
+        }
+
+        let snap = s.snapshot();
+        assert_eq!(snap.requests, (RESULT_RING_CAPACITY + 5) as u64);
+        assert_eq!(snap.dropped_results, 0);
+        assert!(s.get_results().is_empty());
     }
 
     fn sample(status: u16) -> ExperimentResult {

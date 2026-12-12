@@ -17,9 +17,10 @@ use crate::templates::{TemplateContext, TemplateEngine};
 /// Appended to a captured body that was cut short at the capture cap, so a
 /// truncated diagnostic is never mistaken for a complete one.
 ///
-/// Public so a report consumer — or a test — can detect truncation from the
-/// constant rather than by matching a string literal that will drift.
-pub const TRUNCATION_MARKER: &str = "\n...[truncated]";
+/// Re-exported from `core::constants` (the single definition site) so a report
+/// consumer — or a test — can detect truncation from the constant rather than
+/// by matching a string literal that will drift.
+pub use crate::core::constants::TRUNCATION_MARKER;
 
 /// Outcome of a single HTTP exchange, with body capture already bounded.
 struct HttpOutcome {

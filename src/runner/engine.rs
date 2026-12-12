@@ -42,9 +42,34 @@ pub struct LoadEngine {
 
 impl LoadEngine {
     /// Create a new load engine bound to a stats channel.
+    ///
+    /// Per-request retention is enabled exactly when `cfg.out_prefix` is set
+    /// (an export was requested); headless runs without `--out` and TUI runs
+    /// pay no ring lock or clone per request.
     pub fn new(
         cfg: Config,
         updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
+    ) -> anyhow::Result<Self> {
+        let retain_results = cfg.out_prefix.is_some();
+        Self::build(cfg, updates, retain_results)
+    }
+
+    /// Create a new load engine with explicit per-request retention.
+    ///
+    /// For library embedders that need retained samples without setting an
+    /// export prefix on the config.
+    pub fn new_with_retention(
+        cfg: Config,
+        updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
+        retain_results: bool,
+    ) -> anyhow::Result<Self> {
+        Self::build(cfg, updates, retain_results)
+    }
+
+    fn build(
+        cfg: Config,
+        updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
+        retain_results: bool,
     ) -> anyhow::Result<Self> {
         // Validation lives here, not in the CLI, so that a library embedder
         // cannot bypass it. Without this call every bound in `Config` is inert
@@ -62,7 +87,7 @@ impl LoadEngine {
             prepared: Arc::new(PreparedRequest::new(&cfg, &template_engine)?),
             client,
             template_engine,
-            stats: Arc::new(RunStats::new(updates)),
+            stats: Arc::new(RunStats::with_retention(updates, retain_results)),
             permits,
             cfg: Arc::new(cfg),
         })

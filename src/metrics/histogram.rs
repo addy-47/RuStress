@@ -1,27 +1,60 @@
 use crate::core::constants::{HISTOGRAM_HIGH_US, HISTOGRAM_LOW_US, HISTOGRAM_SIGFIGS};
 use hdrhistogram::Histogram;
 use parking_lot::Mutex;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Thread-safe HDR histogram wrapper for latency recording.
+/// Number of histogram shards.
+///
+/// 16 covers a typical tokio worker pool (workers ≈ CPUs) with headroom, while
+/// keeping the snapshot-time merge to 16 adds on a 100 ms tick — trivial next
+/// to the 100 ms of recording it summarises. Memory is fixed: 16 HDR count
+/// arrays, independent of request count.
+const HISTOGRAM_SHARDS: usize = 16;
+
+/// Next shard index handed to a thread on its first record.
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's shard, assigned once from [`NEXT_SHARD`].
+    ///
+    /// A thread-local pick costs one cell read per record: no hashing, and no
+    /// shared atomic to bounce between cores on the hot path (a global
+    /// round-robin counter would). Threads are tokio workers; a task that
+    /// migrates workers simply records into that worker's shard, which is
+    /// correct because shards are merged by summing counts.
+    static SHARD_INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// The calling thread's shard index, assigned on first use.
+fn shard_index() -> usize {
+    SHARD_INDEX.with(|slot| {
+        slot.get().unwrap_or_else(|| {
+            let index = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % HISTOGRAM_SHARDS;
+            slot.set(Some(index));
+            index
+        })
+    })
+}
+
+/// Sharded HDR histogram for latency recording.
 ///
 /// Configured for 1 microsecond to 10 minutes range with 3 significant figures.
+/// Recording folds into one of [`HISTOGRAM_SHARDS`] shards chosen per thread,
+/// so concurrent workers do not serialise on a single mutex per request.
+/// Reads merge the shards by summing counts, which makes every aggregate
+/// (quantiles, mean, min, max, len) identical to a single histogram fed the
+/// same samples.
 #[derive(Debug)]
 pub struct LatencyHistogram {
-    inner: Mutex<Histogram<u64>>,
+    shards: [Mutex<Histogram<u64>>; HISTOGRAM_SHARDS],
 }
 
 impl LatencyHistogram {
     /// Create a new HDR histogram with the standard range.
     pub fn new() -> Self {
-        let inner = Histogram::<u64>::new_with_bounds(
-            HISTOGRAM_LOW_US,
-            HISTOGRAM_HIGH_US,
-            HISTOGRAM_SIGFIGS,
-        )
-        .expect("valid HDR histogram parameters");
-
         Self {
-            inner: Mutex::new(inner),
+            shards: std::array::from_fn(|_| Mutex::new(new_hdr_histogram())),
         }
     }
 
@@ -34,8 +67,27 @@ impl LatencyHistogram {
     /// `saturating_record` clamps instead, so the sample survives at the
     /// ceiling and p99/max still see it.
     pub fn record(&self, value_us: u64) {
-        let mut hist = self.inner.lock();
+        let mut hist = self.shards[shard_index()].lock();
         hist.saturating_record(value_us);
+    }
+
+    /// Merge all shards into one histogram by locking each in turn.
+    ///
+    /// Shards are locked one at a time and dropped before the next, so no
+    /// merge ever holds more than one shard lock. The merged copy is one
+    /// consistent image for the percentiles computed from it.
+    fn merged(&self) -> Histogram<u64> {
+        let mut merged = new_hdr_histogram();
+        for shard in &self.shards {
+            let hist = shard.lock();
+            // Every shard is built with these bounds, so an add can only fail
+            // if the constants change under one shard — a construction-time
+            // invariant, not a runtime condition.
+            merged
+                .add(&*hist)
+                .expect("shards share histogram bounds by construction");
+        }
+        merged
     }
 
     /// Get the value at a quantile fraction in the range 0.0–1.0.
@@ -43,13 +95,12 @@ impl LatencyHistogram {
     /// Passing 50.0 instead of 0.5 clamps every percentile to the maximum —
     /// the P0 quantile-scale bug this API must not invite again.
     pub fn value_at_quantile(&self, quantile: f64) -> u64 {
-        let hist = self.inner.lock();
-        hist.value_at_quantile(quantile)
+        self.merged().value_at_quantile(quantile)
     }
 
-    /// Read p50, p90, p95, p99, max, and mean (ms) under one lock acquisition.
+    /// Read p50, p90, p95, p99, max, and mean (ms) from one merged image.
     pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
-        let hist = self.inner.lock();
+        let hist = self.merged();
         (
             hist.value_at_quantile(0.50) as f64 / 1000.0,
             hist.value_at_quantile(0.90) as f64 / 1000.0,
@@ -62,26 +113,35 @@ impl LatencyHistogram {
 
     /// Get the mean value in microseconds.
     pub fn mean(&self) -> f64 {
-        let hist = self.inner.lock();
-        hist.mean()
+        self.merged().mean()
     }
 
     /// Get the max recorded value in microseconds.
     pub fn max(&self) -> u64 {
-        let hist = self.inner.lock();
-        hist.max()
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().max())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Get the min recorded value in microseconds.
     pub fn min(&self) -> u64 {
-        let hist = self.inner.lock();
-        hist.min()
+        // An empty shard reports min 0, which would falsely win the minimum;
+        // only non-empty shards carry a real minimum.
+        self.shards
+            .iter()
+            .filter_map(|shard| {
+                let hist = shard.lock();
+                (!hist.is_empty()).then(|| hist.min())
+            })
+            .min()
+            .unwrap_or(0)
     }
 
     /// Get the total count of recorded values.
     pub fn len(&self) -> u64 {
-        let hist = self.inner.lock();
-        hist.len()
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
     }
 
     /// Check if no values have been recorded.
@@ -91,7 +151,9 @@ impl LatencyHistogram {
 
     /// Reset the histogram to empty.
     pub fn reset(&self) {
-        self.inner.lock().reset();
+        for shard in &self.shards {
+            shard.lock().reset();
+        }
     }
 }
 
@@ -101,10 +163,17 @@ impl Default for LatencyHistogram {
     }
 }
 
+/// One empty HDR histogram with the standard range.
+fn new_hdr_histogram() -> Histogram<u64> {
+    Histogram::<u64>::new_with_bounds(HISTOGRAM_LOW_US, HISTOGRAM_HIGH_US, HISTOGRAM_SIGFIGS)
+        .expect("valid HDR histogram parameters")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metrics::percentiles::PercentileExt;
+    use std::sync::Arc;
 
     #[test]
     fn a_sample_above_the_ceiling_is_kept_at_the_ceiling() {
@@ -139,8 +208,8 @@ mod tests {
             hist.len(),
             1,
             "a zero-microsecond service time is a real measurement and must be \
-             counted, or `requests` and the histogram disagree about how much \
-             traffic the run produced"
+              counted, or `requests` and the histogram disagree about how much \
+              traffic the run produced"
         );
         assert_eq!(
             hist.max(),
@@ -181,5 +250,47 @@ mod tests {
         hist.reset();
         assert!(hist.is_empty());
         assert_eq!(hist.p99_ms(), 0.0);
+    }
+
+    #[test]
+    fn concurrent_recording_across_shards_merges_losslessly() {
+        let hist = Arc::new(LatencyHistogram::new());
+        let recorders: Vec<_> = (0..8)
+            .map(|_| {
+                let hist = Arc::clone(&hist);
+                std::thread::spawn(move || {
+                    for _ in 0..1_000 {
+                        hist.record(10_000);
+                    }
+                })
+            })
+            .collect();
+        for recorder in recorders {
+            recorder.join().unwrap();
+        }
+
+        assert_eq!(hist.len(), 8_000);
+        // 3-significant-figure buckets quantize 10,000us to a bucket whose
+        // bounds sit just above it; assert the bucket, not the raw input.
+        assert!(
+            (10_000..=10_010).contains(&hist.min()),
+            "min was {}",
+            hist.min()
+        );
+        assert!(
+            (10_000..=10_010).contains(&hist.max()),
+            "max was {}",
+            hist.max()
+        );
+        assert!(
+            (hist.p50_ms() - 10.0).abs() < 0.1,
+            "p50 was {}",
+            hist.p50_ms()
+        );
+        assert!(
+            (hist.mean_ms() - 10.0).abs() < 0.1,
+            "mean was {}",
+            hist.mean_ms()
+        );
     }
 }

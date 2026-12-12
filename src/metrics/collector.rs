@@ -1,4 +1,6 @@
-use crate::core::constants::{ERROR_KEY_OVERFLOW_LABEL, MAX_SAMPLE_CHARS, MAX_TRACKED_ERROR_KEYS};
+use crate::core::constants::{
+    ERROR_KEY_OVERFLOW_LABEL, MAX_SAMPLE_CHARS, MAX_TRACKED_ERROR_KEYS, TRUNCATION_MARKER,
+};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -9,9 +11,10 @@ use crate::metrics::histogram::LatencyHistogram;
 
 /// Thread-safe stats accumulator for load test metrics.
 ///
-/// Uses atomic counters for the hot path and mutex-protected maps
-/// for status code and error tracking. Every map has a bounded key space so
-/// that memory is a function of configuration, not of request count.
+/// Uses atomic counters for the hot path (including a lock-free array for
+/// HTTP status codes) and mutex-protected maps for error tracking and
+/// samples. Every map has a bounded key space so that memory is a function
+/// of configuration, not of request count.
 pub(crate) struct StatsCollector {
     // Atomic counters — lock-free hot path.
     requests: AtomicU64,
@@ -28,14 +31,24 @@ pub(crate) struct StatsCollector {
     // Histograms — mutex-protected.
     service_time: LatencyHistogram,
 
+    // HTTP status counts — lock-free array for 100..=599 (index = code - 100),
+    // so the common case takes no lock at all. Codes outside that range
+    // (script exit codes, boundary probes) fall back to a cold mutex map.
+    http_status_counts: [AtomicU64; HTTP_STATUS_COUNT],
+    other_status_codes: Mutex<IndexMap<u16, u64>>,
+
     // Maps — mutex-protected. Caps: error_counts holds at most
     // MAX_TRACKED_ERROR_KEYS named keys plus the (other) overflow bucket;
-    // status_codes and response_samples are keyed by u16 status (plus key 0
-    // for error samples), so distinct keys are bounded by the key type.
-    status_codes: Mutex<IndexMap<u16, u64>>,
+    // response_samples is keyed by u16 status (plus key 0 for error samples),
+    // so distinct keys are bounded by the key type.
     error_counts: Mutex<IndexMap<String, u64>>,
     response_samples: Mutex<IndexMap<u16, String>>,
 }
+
+/// Lowest HTTP status code with a lock-free counter slot.
+const HTTP_STATUS_MIN: u16 = 100;
+/// Number of lock-free HTTP status counters (codes 100..=599).
+const HTTP_STATUS_COUNT: usize = 500;
 
 impl StatsCollector {
     /// Create a new stats collector with zeroed counters.
@@ -50,7 +63,8 @@ impl StatsCollector {
             dropped_scheduled: AtomicU64::new(0),
             dropped_results: AtomicU64::new(0),
             service_time: LatencyHistogram::new(),
-            status_codes: Mutex::new(IndexMap::new()),
+            http_status_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            other_status_codes: Mutex::new(IndexMap::new()),
             error_counts: Mutex::new(IndexMap::new()),
             response_samples: Mutex::new(IndexMap::new()),
         }
@@ -91,8 +105,14 @@ impl StatsCollector {
         // error. Branching on one suppressed the other. Each guard drops
         // before the samples lock is taken, so locks never nest.
         if status_code != 0 {
+            // Lock-free for real HTTP codes; the mutex map is the cold path
+            // for script exit codes and any other out-of-range value.
+            if (HTTP_STATUS_MIN..HTTP_STATUS_MIN + HTTP_STATUS_COUNT as u16).contains(&status_code)
             {
-                let mut codes = self.status_codes.lock();
+                let index = (status_code - HTTP_STATUS_MIN) as usize;
+                self.http_status_counts[index].fetch_add(1, Ordering::Relaxed);
+            } else {
+                let mut codes = self.other_status_codes.lock();
                 *codes.entry(status_code).or_insert(0) += 1;
             }
 
@@ -109,8 +129,7 @@ impl StatsCollector {
         if let Some(err) = error {
             {
                 let mut errors = self.error_counts.lock();
-                let key = bounded_error_key(&errors, err);
-                *errors.entry(key).or_insert(0) += 1;
+                record_bounded_error(&mut errors, err);
             }
 
             if let Some(body) = response_body {
@@ -179,10 +198,26 @@ impl StatsCollector {
             dropped_scheduled,
             dropped_results: self.dropped_results.load(Ordering::Relaxed),
             measurement_valid: dropped_scheduled == 0,
-            status_codes: self.status_codes.lock().clone(),
+            status_codes: self.status_codes_snapshot(),
             error_counts: self.error_counts.lock().clone(),
             response_samples: self.response_samples.lock().clone(),
         }
+    }
+
+    /// Materialise the status distribution from the lock-free counters,
+    /// followed by the cold-fallback codes in their first_seen order.
+    fn status_codes_snapshot(&self) -> IndexMap<u16, u64> {
+        let mut codes = IndexMap::new();
+        for (index, count) in self.http_status_counts.iter().enumerate() {
+            let count = count.load(Ordering::Relaxed);
+            if count > 0 {
+                codes.insert(HTTP_STATUS_MIN + index as u16, count);
+            }
+        }
+        for (code, count) in self.other_status_codes.lock().iter() {
+            codes.insert(*code, *count);
+        }
+        codes
     }
 
     /// Average queue wait time in milliseconds.
@@ -202,11 +237,6 @@ impl Default for StatsCollector {
     }
 }
 
-/// Marker appended when a sample is truncated. Must match
-/// `runner::executor::TRUNCATION_MARKER`; kept local so this leaf module
-/// does not import upward from the runner feature.
-const TRUNCATION_MARKER: &str = "\n...[truncated]";
-
 /// Truncate a captured body to a diagnostic-sized sample, marking truncation.
 fn sample_of(body: &str) -> String {
     if body.chars().count() <= MAX_SAMPLE_CHARS {
@@ -224,11 +254,18 @@ fn sample_of(body: &str) -> String {
 /// per request would otherwise grow `error_counts` without limit. Once the
 /// tracked key budget is spent, unseen errors fold into a single overflow
 /// bucket; already-tracked errors keep incrementing their own key.
-fn bounded_error_key(errors: &IndexMap<String, u64>, err: &str) -> String {
-    if errors.contains_key(err) || errors.len() < MAX_TRACKED_ERROR_KEYS {
-        return err.to_string();
+fn record_bounded_error(errors: &mut IndexMap<String, u64>, err: &str) {
+    // A tracked key is found by borrow, so the steady state allocates
+    // nothing; the error string is cloned only when a new key is inserted.
+    if let Some(count) = errors.get_mut(err) {
+        *count += 1;
+    } else if errors.len() < MAX_TRACKED_ERROR_KEYS {
+        errors.insert(err.to_string(), 1);
+    } else if let Some(count) = errors.get_mut(ERROR_KEY_OVERFLOW_LABEL) {
+        *count += 1;
+    } else {
+        errors.insert(ERROR_KEY_OVERFLOW_LABEL.to_string(), 1);
     }
-    ERROR_KEY_OVERFLOW_LABEL.to_string()
 }
 
 #[cfg(test)]

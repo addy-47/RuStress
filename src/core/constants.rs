@@ -16,6 +16,11 @@ pub const MAX_CAPTURED_BODY_BYTES: usize = 2_048;
 /// Maximum bytes drained from a single response body before the rest is dropped.
 pub const MAX_DRAINED_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Marker appended to a captured body or diagnostic sample cut at its cap, so
+/// a truncated text is never mistaken for a complete one. Single source for
+/// the executor capture path and the metrics sample path.
+pub const TRUNCATION_MARKER: &str = "\n...[truncated]";
+
 // ---------------------------------------------------------------------------
 // Result retention limits
 //

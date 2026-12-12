@@ -14,7 +14,11 @@ use crate::core::result::ExperimentResult;
 ///
 /// A run that executes more requests than `capacity` reports
 /// [`ResultLog::dropped_from_front`] so callers can state the truncation
-/// rather than silently emitting a partial report.
+/// rather than silently emitting a partial report. That count is derived
+/// (`total_pushed - retained`), never stored: the authoritative eviction
+/// count for a run lives in the stats collector, which counts the `true`
+/// return of [`ResultLog::push`] at record time — one counting site, so a
+/// `clear()` on the ring alone can never desync a snapshot.
 pub struct ResultLog {
     inner: Mutex<Inner>,
     capacity: usize,
@@ -22,8 +26,9 @@ pub struct ResultLog {
 
 struct Inner {
     buf: VecDeque<ExperimentResult>,
-    /// Number of results evicted because the buffer was full.
-    dropped: u64,
+    /// Total results ever pushed since construction or the last `clear()`.
+    /// Evictions are derived from this minus what is still retained.
+    total_pushed: u64,
 }
 
 impl ResultLog {
@@ -32,7 +37,7 @@ impl ResultLog {
         Self {
             inner: Mutex::new(Inner {
                 buf: VecDeque::with_capacity(capacity.min(1_024)),
-                dropped: 0,
+                total_pushed: 0,
             }),
             capacity: capacity.max(1),
         }
@@ -47,9 +52,9 @@ impl ResultLog {
         let evicted = inner.buf.len() == self.capacity;
         if evicted {
             inner.buf.pop_front();
-            inner.dropped += 1;
         }
         inner.buf.push_back(result);
+        inner.total_pushed += 1;
         evicted
     }
 
@@ -73,16 +78,19 @@ impl ResultLog {
         self.capacity
     }
 
-    /// Number of results evicted because the buffer was full.
+    /// Number of results evicted because the buffer was full, derived as
+    /// pushed minus retained. This is a convenience for direct ring users;
+    /// run snapshots count evictions at the collector via `push`'s return.
     pub fn dropped_from_front(&self) -> u64 {
-        self.inner.lock().dropped
+        let inner = self.inner.lock();
+        inner.total_pushed - inner.buf.len() as u64
     }
 
-    /// Discard all retained results and reset the drop counter.
+    /// Discard all retained results and reset the derived drop count.
     pub fn clear(&self) {
         let mut inner = self.inner.lock();
         inner.buf.clear();
-        inner.dropped = 0;
+        inner.total_pushed = 0;
     }
 }
 
@@ -136,10 +144,12 @@ mod tests {
     #[test]
     fn evicts_oldest_and_counts_drops_at_capacity() {
         let log = ResultLog::new(3);
-        for i in 0..10 {
-            log.push(result(200 + i as u16));
-        }
+        let evictions = (0..10)
+            .map(|i| log.push(result(200 + i as u16)))
+            .filter(|evicted| *evicted)
+            .count();
         assert_eq!(log.len(), 3, "buffer must never exceed capacity");
+        assert_eq!(evictions, 7, "push must report each eviction to its caller");
         assert_eq!(log.dropped_from_front(), 7);
     }
 
@@ -161,11 +171,13 @@ mod tests {
     #[test]
     fn memory_is_bounded_under_sustained_load() {
         let log = ResultLog::new(16);
-        for i in 0..100_000 {
-            log.push(result(200 + (i % 100) as u16));
-        }
+        let evictions = (0..100_000)
+            .map(|i| log.push(result(200 + (i % 100) as u16)))
+            .filter(|evicted| *evicted)
+            .count();
         assert_eq!(log.len(), 16);
         assert_eq!(log.capacity(), 16);
+        assert_eq!(evictions, 99_984);
         assert_eq!(log.dropped_from_front(), 99_984);
     }
 
@@ -194,17 +206,18 @@ mod tests {
     #[test]
     fn zero_capacity_retains_one_and_counts_every_eviction() {
         let log = ResultLog::new(0);
-        for _ in 0..5 {
-            log.push(result(200));
-        }
+        let evictions = (0..5)
+            .map(|_| log.push(result(200)))
+            .filter(|evicted| *evicted)
+            .count();
         assert_eq!(log.len(), 1);
         assert_eq!(log.capacity(), 1);
         assert_eq!(
-            log.dropped_from_front(),
-            4,
+            evictions, 4,
             "a zero-capacity request must still account for what it discarded, \
              or the report writer is told a partial view is a complete one"
         );
+        assert_eq!(log.dropped_from_front(), 4);
     }
 
     #[test]
