@@ -11,8 +11,27 @@ use super::context::TemplateContext;
 use crate::core::constants::MAX_COMPILED_TEMPLATES;
 use crate::core::error::TemplateError;
 
-/// Pre-parsed template ready for execution.
-pub type ParsedTemplate = Arc<String>;
+/// A template registered by caller-chosen name via [`TemplateEngine::parse`].
+///
+/// Stores the name it is registered under in the parsing engine (plus the
+/// processed source and that engine's identity), so `execute` renders by
+/// name directly instead of re-registering the source under a generated
+/// `__compiled_N` name on every call. On a foreign engine the name is
+/// never trusted (it may name a different template there); the source is
+/// compiled once into that engine instead, mirroring [`CompiledTemplate`].
+#[derive(Debug, Clone)]
+pub struct ParsedTemplate {
+    name: Arc<str>,
+    source: Arc<str>,
+    engine_id: u64,
+}
+
+impl ParsedTemplate {
+    /// The name this template is registered under in its parsing engine.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
 
 /// Next per-engine identity, handed out once at `TemplateEngine::new`.
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,9 +121,10 @@ struct LiteralFileRef {
 /// - `{{ random_line(path) }}` — picks a random line from a file
 /// - `{{ read_file(path) }}` — reads entire file content
 ///
-/// Go-style aliases with any inner whitespace (`{{userID}}`, `{{ userID }}`,
-/// `{{uuid}}`, `{{ uuid }}`, `{{requestID}}`, `{{ requestID }}`) are
-/// rewritten once, at compile time.
+/// Go-style aliases with any inner whitespace and optional
+/// whitespace-control dashes (`{{userID}}`, `{{ userID }}`,
+/// `{{- userID -}}`, `{{uuid}}`, `{{ uuid }}`,
+/// `{{requestID}}`, `{{ requestID }}`) are rewritten once, at compile time.
 pub struct TemplateEngine {
     file_cache: Arc<FileCache>,
     /// The single environment every template is compiled into.
@@ -147,16 +167,28 @@ impl TemplateEngine {
     /// Broken syntax and literal `random_int(min >= max)` /
     /// `random_choice([])` fail here, at startup, never at first render.
     /// Non-literal arguments cannot be judged here; the functions
-    /// themselves return explicit render errors for those.
+    /// themselves return explicit render errors for those. Expression
+    /// (`random_int(5, 5+0)`) and variable (`random_int(a, a)`) arguments
+    /// are likewise left to the render-time function errors.
     pub fn compile(&self, raw: &str) -> Result<CompiledTemplate, TemplateError> {
         let processed = Self::preprocess(raw);
-        Self::validate_literals(&processed)?;
-        let name = self.compile_once(&processed)?;
+        let name = self.compile_name(&processed)?;
         Ok(CompiledTemplate {
             source: Arc::from(processed.as_ref()),
             name,
             engine_id: self.engine_id,
         })
+    }
+
+    /// Name of the already-registered template for `processed`, or validate
+    /// literal arguments and compile it once. Already-compiled text skips
+    /// the literal scan: it passed that scan when first compiled.
+    fn compile_name(&self, processed: &str) -> Result<Arc<str>, TemplateError> {
+        if let Some(name) = self.compiled.read().get(processed) {
+            return Ok(Arc::clone(name));
+        }
+        Self::validate_literals(processed)?;
+        self.compile_once(processed)
     }
 
     /// Load every literal file path named by `read_file("...")` /
@@ -281,8 +313,12 @@ impl TemplateEngine {
                 message: e.to_string(),
             })?;
 
-        let tpl = Arc::new(processed);
-        templates.insert(name.to_string(), Arc::clone(&tpl));
+        let tpl = ParsedTemplate {
+            name: Arc::from(name),
+            source: Arc::from(processed.as_str()),
+            engine_id: self.engine_id,
+        };
+        templates.insert(name.to_string(), tpl.clone());
         Ok(tpl)
     }
 
@@ -291,26 +327,41 @@ impl TemplateEngine {
     /// by the `uuid()` function, so passing it here would shadow the function
     /// with a string.
     ///
-    /// Retained public API delegates to the one compile+render path, so a
-    /// hand-built `ParsedTemplate` gets the same alias rewriting and literal
-    /// validation as every other entry point. The runner itself renders
-    /// precompiled [`CompiledTemplate`] handles and never calls this.
+    /// Renders by the name `parse` registered the template under, so no
+    /// second generated registration is made per execute. On a foreign
+    /// engine the name is never trusted; the stored source (already
+    /// preprocessed and validated by `parse` on its own engine) is
+    /// compiled once there instead. The runner itself renders precompiled
+    /// [`CompiledTemplate`] handles and never calls this.
     pub fn execute(
         &self,
         template: &ParsedTemplate,
         ctx: &TemplateContext,
     ) -> Result<String, TemplateError> {
-        self.compile(template.as_str())?.render(self, ctx)
+        if template.engine_id == self.engine_id {
+            self.render_named(&template.name, ctx)
+        } else {
+            let name = self.compile_once(&template.source)?;
+            self.render_named(&name, ctx)
+        }
     }
 
     /// Execute a template string directly (convenience method).
     ///
     /// Retained public API for benches, examples, and embedders outside the
-    /// runner; it delegates to [`compile`](Self::compile) plus render, the
-    /// same single path the runner uses with precompiled handles. Prefer
+    /// runner; it shares the one compile path with the runner. When the
+    /// exact text is already in the compiled registry it renders directly:
+    /// no re-preprocess, no re-validation, no fresh source allocation. Only
+    /// a miss runs preprocess, literal validation, and compile-once. Prefer
     /// `compile` once and render many times on any hot path.
     pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> Result<String, TemplateError> {
-        self.compile(text)?.render(self, ctx)
+        let hit = self.compiled.read().get(text).cloned();
+        if let Some(name) = hit {
+            return self.render_named(&name, ctx);
+        }
+        let processed = Self::preprocess(text);
+        let name = self.compile_name(&processed)?;
+        self.render_named(&name, ctx)
     }
 
     /// How many distinct templates have been compiled into the environment.
@@ -404,6 +455,10 @@ impl TemplateEngine {
     /// - `{{ userID }}` → `{{ user_id }}`
     /// - `{{ uuid }}` / `{{ requestID }}` → `{{ uuid() }}`
     ///
+    /// Whitespace-control dashes (`{{- userID -}}`) are recognised the
+    /// same way and preserved in the rewrite, so the surrounding
+    /// whitespace trimming still applies.
+    ///
     /// Anything else (filters, calls like `uuid()`, string literals) is
     /// left verbatim. Returns a borrow when no alias is present, so the
     /// common template pays no allocation at compile time.
@@ -441,15 +496,32 @@ impl TemplateEngine {
                         break;
                     };
                     let end = start + 2 + end_rel;
-                    let replacement = match input[start + 2..end].trim() {
-                        "userID" => Some("{{ user_id }}"),
-                        "uuid" | "requestID" => Some("{{ uuid() }}"),
-                        _ => None,
+                    // Optional whitespace-control dashes and inner
+                    // whitespace around the alias are not part of the
+                    // alias; a matched rewrite preserves the dashes.
+                    let inner = input[start + 2..end].trim();
+                    let (lead_dash, inner) = match inner.strip_prefix('-') {
+                        Some(rest) => (true, rest.trim()),
+                        None => (false, inner),
                     };
+                    let (trail_dash, core) = match inner.strip_suffix('-') {
+                        Some(rest) => (true, rest.trim()),
+                        None => (false, inner),
+                    };
+                    let replacement = match core {
+                        "userID" => Some("user_id"),
+                        "uuid" | "requestID" => Some("uuid()"),
+                        _ => None,
+                    }
+                    .map(|expr| {
+                        let open = if lead_dash { "{{-" } else { "{{" };
+                        let close = if trail_dash { "-}}" } else { "}}" };
+                        format!("{open} {expr} {close}")
+                    });
                     if let Some(replacement) = replacement {
                         let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
                         buf.push_str(&input[copied_up_to..start]);
-                        buf.push_str(replacement);
+                        buf.push_str(&replacement);
                         copied_up_to = end + 2;
                     }
                     search_from = end + 2;
@@ -878,6 +950,94 @@ mod tests {
             .render(&engine, &ctx)
             .expect("render uuid alias");
         assert_eq!(by_uuid.len(), 36, "uuid alias renders a uuid: {by_uuid}");
+    }
+
+    #[test]
+    fn whitespace_control_aliases_compile_and_render() {
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-9".to_string());
+
+        let by_id = engine
+            .compile("a  {{- userID -}}  b")
+            .expect("compile dashed userID alias")
+            .render(&engine, &ctx)
+            .expect("render dashed userID alias");
+        assert_eq!(
+            by_id, "auser-9b",
+            "dashes keep trimming the surrounding whitespace"
+        );
+
+        for text in [
+            "{{- uuid -}}",
+            "{{-  uuid\t-}}",
+            "{{- requestID -}}",
+            "{{-requestID-}}",
+        ] {
+            let rendered = engine
+                .compile(text)
+                .expect("compile dashed uuid alias")
+                .render(&engine, &ctx)
+                .expect("render dashed uuid alias");
+            assert_eq!(rendered.len(), 36, "{text} renders a uuid: {rendered}");
+        }
+    }
+
+    #[test]
+    fn repeated_execute_str_and_parsed_execute_do_not_recompile() {
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-1".to_string());
+        engine
+            .execute_str("{{- userID -}}", &ctx)
+            .expect("first render");
+        let compiled = engine.compiled_template_count();
+        for _ in 0..100 {
+            engine
+                .execute_str("{{- userID -}}", &ctx)
+                .expect("cached render");
+        }
+        assert_eq!(engine.compiled_template_count(), compiled);
+
+        let parsed = engine.parse("greeting", "id={{ userID }}").expect("parse");
+        assert_eq!(parsed.name(), "greeting");
+        let before = engine.compiled_template_count();
+        for _ in 0..10 {
+            assert_eq!(
+                engine.execute(&parsed, &ctx).expect("execute parsed"),
+                "id=user-1"
+            );
+        }
+        assert_eq!(
+            engine.compiled_template_count(),
+            before,
+            "execute(parsed) renders by registered name, never re-registers"
+        );
+    }
+
+    #[test]
+    fn expression_and_variable_random_int_args_fail_at_render_not_compile() {
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-9".to_string());
+        let expr = engine
+            .compile("{{ random_int(5, 5+0) }}")
+            .expect("expression args are not judged at compile");
+        assert!(
+            expr.render(&engine, &ctx).is_err(),
+            "degenerate expression range fails at render"
+        );
+        let var = engine
+            .compile("{% set a = 5 %}{{ random_int(a, a) }}")
+            .expect("variable args are not judged at compile");
+        assert!(
+            var.render(&engine, &ctx).is_err(),
+            "degenerate variable range fails at render"
+        );
+        // A valid whitespace-control form is not falsely rejected.
+        let dashed = engine
+            .compile("{{- random_int(1, 5) -}}")
+            .expect("valid dashed call compiles")
+            .render(&engine, &ctx)
+            .expect("valid dashed call renders");
+        assert_eq!(dashed.len(), 1, "renders one digit: {dashed}");
     }
 
     #[test]
