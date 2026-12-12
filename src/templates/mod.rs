@@ -6,4 +6,4 @@ pub mod engine;
 
 pub use cache::FileCache;
 pub use context::TemplateContext;
-pub use engine::TemplateEngine;
+pub use engine::{CompiledTemplate, TemplateEngine};

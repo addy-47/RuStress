@@ -195,7 +195,10 @@ pub async fn execute_script(
     // hand an unrendered `{{ ... }}` string to `sh -c` and could run a command
     // the user never asked for, with no error recorded.
     let command = if raw.contains("{{") {
-        match engine.execute_str(raw, ctx) {
+        // Same single compile+render path as HTTP templates; a compile
+        // failure (broken syntax / bad literals) fails the request the
+        // same way a render failure does, never by running raw text.
+        match engine.compile(raw).and_then(|t| t.render(engine, ctx)) {
             Ok(rendered) => rendered,
             Err(e) => {
                 record_script_failure(

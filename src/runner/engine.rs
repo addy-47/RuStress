@@ -32,7 +32,9 @@ pub struct LoadEngine {
     /// tokens inside a `Config`.
     cfg: Arc<Config>,
     client: reqwest::Client,
-    prepared: PreparedRequest,
+    /// Shared plan: spawn paths clone this `Arc` (one refcount), never the
+    /// request's strings, headers, or body.
+    prepared: Arc<PreparedRequest>,
     template_engine: Arc<TemplateEngine>,
     stats: Arc<RunStats>,
     permits: Arc<tokio::sync::Semaphore>,
@@ -57,7 +59,7 @@ impl LoadEngine {
         let template_engine = Arc::new(TemplateEngine::new());
 
         Ok(Self {
-            prepared: PreparedRequest::new(&cfg, &template_engine)?,
+            prepared: Arc::new(PreparedRequest::new(&cfg, &template_engine)?),
             client,
             template_engine,
             stats: Arc::new(RunStats::new(updates)),
@@ -157,8 +159,15 @@ impl LoadEngine {
         let client = self.client.clone();
         let engine = Arc::clone(&self.template_engine);
         let stats = Arc::clone(&self.stats);
-        let prepared = self.prepared.clone();
-        let user_id = Uuid::new_v4().to_string();
+        let prepared = Arc::clone(&self.prepared);
+        // A static request renders nothing, so it must not pay for a UUID
+        // or a context allocation per iteration.
+        let needs_ctx = prepared.is_templated() || command_is_templated(&cfg);
+        let user_id = if needs_ctx {
+            Uuid::new_v4().to_string()
+        } else {
+            String::new()
+        };
 
         tokio::spawn(async move {
             loop {
@@ -167,7 +176,11 @@ impl LoadEngine {
                 }
 
                 let scheduled = Instant::now();
-                let ctx = TemplateContext::new(user_id.clone());
+                let ctx = if needs_ctx {
+                    TemplateContext::new(user_id.clone())
+                } else {
+                    TemplateContext::default()
+                };
                 let _admitted = InflightGuard::admit(&stats);
 
                 if cfg.command.is_some() {
@@ -283,9 +296,15 @@ impl LoadEngine {
         let client = self.client.clone();
         let engine = Arc::clone(&self.template_engine);
         let stats = Arc::clone(&self.stats);
-        let prepared = self.prepared.clone();
+        let prepared = Arc::clone(&self.prepared);
         let cfg = Arc::clone(&self.cfg);
-        let ctx = TemplateContext::new(Uuid::new_v4().to_string());
+        // Skip the UUID/context allocation entirely for a static request:
+        // nothing renders, and the empty default context allocates nothing.
+        let ctx = if prepared.is_templated() || command_is_templated(&cfg) {
+            TemplateContext::new(Uuid::new_v4().to_string())
+        } else {
+            TemplateContext::default()
+        };
 
         // Admitted here, at dispatch, strictly BEFORE spawning. Admitting
         // inside the task body would make a spawned-but-not-yet-polled task
@@ -321,6 +340,11 @@ impl LoadEngine {
             tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await;
         }
     }
+}
+
+/// Whether the script command needs per-request rendering.
+fn command_is_templated(cfg: &Config) -> bool {
+    cfg.command.as_deref().is_some_and(|c| c.contains("{{"))
 }
 
 /// Sleep until `deadline`, yielding immediately if it has already passed.

@@ -1,9 +1,13 @@
-use reqwest::header::HeaderName;
+// `bytes` is not a direct dependency and Cargo.toml is out of bounds for
+// this ticket; `axum::body::Bytes` is the `bytes::Bytes` re-export, i.e.
+// the identical type.
+use axum::body::Bytes;
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder};
 
 use crate::core::config::Config;
 
-use crate::templates::{TemplateContext, TemplateEngine};
+use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
 /// A single request target decomposed into its static and templated parts.
 ///
@@ -16,15 +20,19 @@ use crate::templates::{TemplateContext, TemplateEngine};
 /// This is the difference between a load generator that can saturate a NIC and
 /// one that spends its budget re-parsing templates and re-allocating header
 /// keys.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PreparedRequest {
     method: reqwest::Method,
+    /// Verbatim URL, kept only for the static case (empty when templated).
     static_url: String,
-    url_template: Option<String>,
-    static_body: Option<String>,
-    body_template: Option<String>,
-    static_headers: Vec<(reqwest::header::HeaderName, String)>,
-    templated_headers: Vec<(reqwest::header::HeaderName, String)>,
+    url_template: Option<CompiledTemplate>,
+    /// Zero-copy body: cloning the plan's body into a request is a refcount.
+    static_body: Option<Bytes>,
+    body_template: Option<CompiledTemplate>,
+    /// Pre-parsed at construction: invalid values (e.g. control characters)
+    /// are rejected in `new`, never re-parsed per request.
+    static_headers: Vec<(HeaderName, HeaderValue)>,
+    templated_headers: Vec<(HeaderName, CompiledTemplate)>,
     inject_content_type: bool,
     /// Label recorded on every result produced by this request.
     pub label: String,
@@ -41,7 +49,20 @@ impl PreparedRequest {
         let method = reqwest::Method::from_bytes(cfg.method.as_bytes())
             .map_err(|_| anyhow::anyhow!("invalid HTTP method '{}'", cfg.method))?;
 
-        let url_template = has_template(&cfg.url).then(|| cfg.url.clone());
+        // Eager compile: broken syntax and literal degenerate directives
+        // fail construction (startup), before any request is sent.
+        let url_template = match has_template(&cfg.url) {
+            true => Some(
+                engine
+                    .compile(&cfg.url)
+                    .map_err(|e| anyhow::anyhow!("failed to compile url template: {e}"))?,
+            ),
+            false => None,
+        };
+        let static_url = match &url_template {
+            Some(_) => String::new(),
+            None => cfg.url.clone(),
+        };
 
         let (static_body, body_template) = match cfg.body.as_deref() {
             None | Some("") => (None, None),
@@ -51,9 +72,15 @@ impl PreparedRequest {
                     .file_cache()
                     .get_raw(path)
                     .map_err(|e| anyhow::anyhow!("failed to load body file '{path}': {e}"))?;
-                split_template(&contents)
+                // An empty `@file` carries no body at all: no bytes and no
+                // injected Content-Type, exactly like an empty inline body.
+                if contents.is_empty() {
+                    (None, None)
+                } else {
+                    split_template(engine, &contents)?
+                }
             }
-            Some(body) => split_template(body),
+            Some(body) => split_template(engine, body)?,
         };
 
         let mut has_content_type = false;
@@ -69,9 +96,16 @@ impl PreparedRequest {
                 has_content_type = true;
             }
             if has_template(value) {
-                templated_headers.push((header_name, value.clone()));
+                let compiled = engine.compile(value).map_err(|e| {
+                    anyhow::anyhow!("failed to compile header '{name}' template: {e}")
+                })?;
+                templated_headers.push((header_name, compiled));
             } else {
-                static_headers.push((header_name, value.clone()));
+                // Control characters and other invalid bytes are rejected
+                // here, once, instead of failing every request build.
+                let header_value = HeaderValue::from_str(value)
+                    .map_err(|e| anyhow::anyhow!("invalid header value for '{name}': {e}"))?;
+                static_headers.push((header_name, header_value));
             }
         }
 
@@ -79,7 +113,7 @@ impl PreparedRequest {
 
         Ok(Self {
             method,
-            static_url: cfg.url.clone(),
+            static_url,
             url_template,
             body_template,
             static_body,
@@ -109,7 +143,7 @@ impl PreparedRequest {
         ctx: &TemplateContext,
     ) -> Result<RequestBuilder, String> {
         let url = match &self.url_template {
-            Some(tpl) => render(engine, tpl, ctx)?,
+            Some(tpl) => render(tpl, engine, ctx)?,
             None => self.static_url.clone(),
         };
         if url.is_empty() {
@@ -119,16 +153,17 @@ impl PreparedRequest {
         let mut request = client.request(self.method.clone(), &url);
 
         for (name, value) in &self.static_headers {
-            request = request.header(name, value);
+            request = request.header(name.clone(), value.clone());
         }
         for (name, template) in &self.templated_headers {
-            request = request.header(name, render(engine, template, ctx)?);
+            request = request.header(name.clone(), render(template, engine, ctx)?);
         }
 
         if let Some(body) = &self.static_body {
+            // `Bytes` clone is a refcount, never a copy of the payload.
             request = request.body(body.clone());
         } else if let Some(template) = &self.body_template {
-            request = request.body(render(engine, template, ctx)?);
+            request = request.body(render(template, engine, ctx)?);
         }
 
         if self.inject_content_type {
@@ -144,27 +179,34 @@ fn has_template(value: &str) -> bool {
     value.contains("{{")
 }
 
-/// Split body text into a static part and a templated part.
+/// Split body text into a static part and a templated part, compiling the
+/// templated part eagerly.
 ///
 /// A body whose contents include directives must be rendered per request.
 /// Sending it verbatim puts `{{ uuid() }}` on the wire for the whole run and
 /// presents that as a working feature.
-fn split_template(body: &str) -> (Option<String>, Option<String>) {
+fn split_template(
+    engine: &TemplateEngine,
+    body: &str,
+) -> anyhow::Result<(Option<Bytes>, Option<CompiledTemplate>)> {
     if has_template(body) {
-        (None, Some(body.to_string()))
+        let compiled = engine
+            .compile(body)
+            .map_err(|e| anyhow::anyhow!("failed to compile body template: {e}"))?;
+        Ok((None, Some(compiled)))
     } else {
-        (Some(body.to_string()), None)
+        Ok((Some(Bytes::copy_from_slice(body.as_bytes())), None))
     }
 }
 
-/// Render a template, mapping failures onto an error string.
+/// Render a compiled template, mapping failures onto an error string.
 fn render(
+    template: &CompiledTemplate,
     engine: &TemplateEngine,
-    template: &str,
     ctx: &TemplateContext,
 ) -> Result<String, String> {
-    engine
-        .execute_str(template, ctx)
+    template
+        .render(engine, ctx)
         .map_err(|e| format!("template render failed: {e}"))
 }
 
@@ -253,7 +295,7 @@ mod tests {
         let path = format!("@{}", file.path().display());
         let p = prepared(&cfg_with(IndexMap::new(), Some(&path)));
 
-        assert_eq!(p.static_body.as_deref(), Some("{\"id\":7}"));
+        assert_eq!(p.static_body.as_deref(), Some(b"{\"id\":7}".as_slice()));
         assert!(p.body_template.is_none());
     }
 
@@ -277,7 +319,7 @@ mod tests {
         let cfg = cfg_with(IndexMap::new(), Some(&arg));
         let p = prepared(&cfg);
 
-        assert_eq!(p.static_body.as_deref(), Some("payload"));
+        assert_eq!(p.static_body.as_deref(), Some(b"payload".as_slice()));
     }
 
     #[test]
@@ -294,6 +336,14 @@ mod tests {
         headers.insert("bad header name".to_string(), "v".to_string());
         let err = PreparedRequest::new(&cfg_with(headers, None), &engine()).unwrap_err();
         assert!(err.to_string().contains("invalid header name"), "{err}");
+    }
+
+    #[test]
+    fn invalid_header_value_is_rejected_at_construction() {
+        let mut headers = IndexMap::new();
+        headers.insert("X-Id".to_string(), "bad\u{0001}value".to_string());
+        let err = PreparedRequest::new(&cfg_with(headers, None), &engine()).unwrap_err();
+        assert!(err.to_string().contains("invalid header value"), "{err}");
     }
 
     #[test]
@@ -396,24 +446,22 @@ mod tests {
         );
     }
 
-    /// Characterisation, not endorsement.
-    ///
-    /// An inline empty body is treated as "no body", while an empty `@file`
-    /// body is treated as "a body that happens to be empty" and pulls in a
-    /// `content-type`. The two paths disagree; this test records the current
-    /// behaviour so the disagreement is visible rather than latent.
+    /// An empty `@file` body carries no body at all, exactly like an empty
+    /// inline body: no bytes are attached and no Content-Type is injected.
     #[test]
-    fn an_empty_body_file_is_still_treated_as_carrying_a_body() {
+    fn an_empty_body_file_sends_no_body_and_no_content_type() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(file, "").unwrap();
 
         let arg = format!("@{}", file.path().display());
         let p = prepared(&cfg_with(IndexMap::new(), Some(&arg)));
-        assert_eq!(p.static_body.as_deref(), Some(""));
         assert!(
-            p.inject_content_type,
-            "CHARACTERISATION: this disagrees with the inline empty-body path \
-             above. Reported as an open finding, not approved behaviour."
+            p.static_body.is_none() && p.body_template.is_none(),
+            "an empty @file describes no body, so none must be attached"
+        );
+        assert!(
+            !p.inject_content_type,
+            "a request with no body must not declare a content type for one"
         );
     }
 }
