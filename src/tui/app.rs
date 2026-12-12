@@ -33,6 +33,10 @@ pub struct App {
     /// Owns the actual load run. The dashboard used to render "RUNNING" with
     /// no traffic behind it because the engine was constructed and dropped.
     pub controller: RunController,
+    /// Finished-with-error outcome of the last run, when it failed.
+    /// `check_completion` fills this from the controller; `run_tui`
+    /// returns it as an error so the process exits nonzero.
+    pub run_failure: Option<String>,
     pub width: u16,
     pub height: u16,
 }
@@ -61,6 +65,7 @@ impl App {
             run_active: false,
             draining: false,
             controller: RunController::new(),
+            run_failure: None,
             width: 80,
             height: 24,
         }
@@ -185,8 +190,16 @@ impl App {
         if self.run_active && !self.controller.is_running() {
             self.run_active = false;
             self.draining = false;
-            self.dash_view.status = String::from("FINISHED");
-            self.status_msg = Some("Test completed.".to_string());
+            if let Some(failure) = self.controller.take_failure() {
+                // A panicked run task is a failure, not a completion:
+                // neither FINISHED nor "Test completed." may hide it.
+                self.dash_view.status = String::from("FAILED");
+                self.status_msg = Some(format!("Test failed: {failure}"));
+                self.run_failure = Some(failure);
+            } else {
+                self.dash_view.status = String::from("FINISHED");
+                self.status_msg = Some("Test completed.".to_string());
+            }
             true
         } else {
             false
@@ -510,6 +523,9 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
     }
 
     if force_quit {
+        // Stop the blocking input thread before restoring the terminal,
+        // so it cannot deliver another event into a torn-down session.
+        event_cancel.cancel();
         drop(terminal);
         drop(guard);
         return Err(RunnerError::SignalShutdown);
@@ -523,13 +539,25 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
 
     let stats = app.controller.stats().cloned();
 
+    // A run that finished during the drain may not have had its final
+    // completion check yet (the loop broke on the quit key first).
+    // Run it now so a recorded task failure surfaces on this path too.
+    app.check_completion();
+
     // Teardown happens in TerminalGuard::drop when this function returns, on
     // every arm below. A signalled exit is reported in the outcome (B7) so
     // the CLI shell can export its partial results before mapping it to
     // exit 130, mirroring headless; a draw failure outranks it because that
-    // run already failed on its own terms.
+    // run already failed on its own terms. A failed run task likewise
+    // returns an error (the entry point's default exit 1) instead of the
+    // success outcome, so a panic is never reported as a completed test.
     match draw_error {
         Some(e) => Err(e.into()),
-        None => Ok(TuiRunOutcome { stats, signalled }),
+        None => match app.run_failure.take() {
+            Some(failure) => Err(RunnerError::Io(std::io::Error::other(format!(
+                "load run failed: {failure}"
+            )))),
+            None => Ok(TuiRunOutcome { stats, signalled }),
+        },
     }
 }

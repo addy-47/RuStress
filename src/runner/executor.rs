@@ -158,11 +158,12 @@ async fn read_response(mut response: Response) -> HttpOutcome {
     // at EOF it returns the drained connection to the pool for reuse.
     drop(response);
 
-    // Errors keep their diagnostic body. A clean response below 400 never
-    // materialises a capture: the collector ignores a success body, so
-    // retaining a truncated 2xx/3xx body was a wasted 2 KB allocation on
-    // every oversized clean response. Retention happens only for an error
-    // status or a mid-body stream failure (which includes the drain cap).
+    // Errors keep their diagnostic body. The capture Vec above still
+    // fills (bounded at the 2 KiB capture cap) for every response; this
+    // gate only skips materialising it into a retained String for a clean
+    // response below 400, whose body the collector ignores anyway.
+    // Retention happens only for an error status or a mid-body stream
+    // failure (which includes the drain cap).
     let captured_body = if !captured.is_empty() && (status >= 400 || stream_error.is_some()) {
         let mut text = String::from_utf8_lossy(&captured).into_owned();
         if truncated {

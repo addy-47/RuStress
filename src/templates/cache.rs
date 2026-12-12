@@ -71,17 +71,19 @@ impl FileCache {
         Ok(len)
     }
 
-    /// Honest retained charge for one kept line.
+    /// Honest retained charge for one kept line:
+    /// `2 * size_of::<String>() + 16 + len.max(24)`.
     ///
-    /// `size_of::<String>()` is counted once per line, covering both the
-    /// `Vec` slot and the `String` header, plus the line payload (`len`)
-    /// and 16 bytes of allocation slack. Counting `size_of` twice (once
-    /// for the slot, once for the header) overstates long-line files and
-    /// was the double-count behind the old reservation.
+    /// Each `size_of::<String>()` covers one term: the `Vec<String>` slot
+    /// and the `String` header. The 16 bytes are overallocation headroom
+    /// for the payload buffer, and `len.max(24)` rounds the payload up to
+    /// a 24-byte malloc-chunk minimum. On 64-bit, a one-character line
+    /// charges 88 bytes and a 100-byte line charges 164 bytes — short
+    /// lines cannot hide their per-line overhead behind a tiny payload.
     fn line_charge(line: &str) -> u64 {
-        (std::mem::size_of::<String>() as u64)
-            .saturating_add(line.len() as u64)
+        (2 * std::mem::size_of::<String>() as u64)
             .saturating_add(16)
+            .saturating_add((line.len() as u64).max(24))
     }
 
     /// Honest retained charge for a lines entry: `line_charge` per line.
@@ -201,10 +203,14 @@ impl FileCache {
     /// chunk by chunk against `remaining`. Same bounding as `load_lines`;
     /// UTF-8 is validated once at the end, and invalid UTF-8 fails the
     /// load exactly as `read_to_string` did.
-    fn load_raw(path: &str, remaining: u64) -> Result<String, TemplateError> {
+    fn load_raw(path: &str, remaining: u64, hint_len: u64) -> Result<String, TemplateError> {
         let file = fs::File::open(path).map_err(Self::map_io(path))?;
         let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
-        let mut content: Vec<u8> = Vec::new();
+        // Pre-size to the metadata length (capped by the remaining budget)
+        // so streaming does not grow through repeated copies up to a
+        // second full buffer alongside the retained one.
+        let hint = hint_len.min(remaining) as usize;
+        let mut content: Vec<u8> = Vec::with_capacity(hint);
         let mut file_bytes: u64 = 0;
         loop {
             let consumed = {
@@ -337,9 +343,9 @@ impl FileCache {
                 return Ok(Arc::clone(content));
             }
         }
-        Self::metadata_len(path)?;
+        let hint_len = Self::metadata_len(path)?;
         let remaining = self.remaining_budget(path)?;
-        let content: Arc<str> = Self::load_raw(path, remaining)?.into();
+        let content: Arc<str> = Self::load_raw(path, remaining, hint_len)?.into();
         self.insert_raw(path, content)
     }
 
@@ -453,8 +459,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
 
         // 2,000,000 one-character lines: 4 MiB of payload, but an honest
-        // charge of size_of::<String>() (24) + 1 payload byte + 16 slack
-        // = 41 bytes per line — about 82 MB against a 64 MiB aggregate
+        // charge of 2 * size_of::<String>() (48) + 16 slack + max(1, 24)
+        // = 88 bytes per line — about 176 MB against a 64 MiB aggregate
         // cap. A payload-only charge of 2,000,000 bytes would wrongly
         // admit it.
         let over_path = dir.path().join("many-short-lines.txt");
@@ -468,10 +474,12 @@ mod tests {
             "the refusal must name the aggregate byte bound: {err}"
         );
 
-        // Just under: 1,000,000 one-character lines charge 41 bytes each
-        // (41,000,000 bytes honestly), under the 67,108,864-byte cap, and
+        // Just under the new boundary: 750,000 one-character lines charge
+        // 88 bytes each (66,000,000 bytes honestly), under the
+        // 67,108,864-byte cap (admission ceiling: 67,108,864 / 88 =
+        // ~762,600 lines; 1,000,000 lines at 88 MB is now refused), and
         // the streamed charge admits them.
-        let under_count = 1_000_000usize;
+        let under_count = 750_000usize;
         let under_path = dir.path().join("just-under.txt");
         fs::write(&under_path, "a\n".repeat(under_count)).expect("write fixture");
         let under_cache = FileCache::new();

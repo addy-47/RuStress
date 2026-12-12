@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -15,6 +15,12 @@ use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
 /// Interval used while waiting for in-flight work to drain.
 const DRAIN_POLL_INTERVAL_MS: u64 = 20;
+
+/// Shared context for static open-loop requests: a stable non-empty
+/// thread name for reports, initialized once and lent by reference —
+/// no per-request clone, hence no per-request allocation. Templated
+/// requests keep their per-request UUID context.
+static OPEN_LOOP_CTX: OnceLock<TemplateContext> = OnceLock::new();
 
 /// The main load generation engine.
 ///
@@ -225,8 +231,15 @@ impl LoadEngine {
                 }
 
                 if cfg.think_time_ms > 0 {
+                    // Think time must not extend a run past its total
+                    // duration on natural expiry: wake at the earlier of
+                    // think-time end and the run deadline, then the loop
+                    // head observes the expiry and breaks. Cancellation
+                    // behaviour is unchanged.
+                    let think = Duration::from_millis(cfg.think_time_ms);
+                    let remaining = total_duration.saturating_sub(start.elapsed());
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(cfg.think_time_ms)) => {}
+                        _ = tokio::time::sleep(think.min(remaining)) => {}
                         _ = cancel.cancelled() => break,
                     }
                 }
@@ -248,12 +261,17 @@ impl LoadEngine {
         let script_template = self.script_template.clone();
         let cfg = Arc::clone(&self.cfg);
         // Skip the UUID/context allocation entirely for a static request:
-        // nothing renders, and the empty default context allocates nothing.
-        let ctx = if prepared.is_templated() || command_is_templated(&cfg) {
-            TemplateContext::new(Uuid::new_v4().to_string())
+        // nothing renders. It still needs a thread name for reports, so
+        // it borrows the process-wide static context by reference — a
+        // pointer copy into the task, no clone and no allocation. Only
+        // the templated path allocates its per-request UUID context.
+        let owned_ctx = if prepared.is_templated() || command_is_templated(&cfg) {
+            Some(TemplateContext::new(Uuid::new_v4().to_string()))
         } else {
-            TemplateContext::default()
+            None
         };
+        let static_ctx: &'static TemplateContext =
+            OPEN_LOOP_CTX.get_or_init(|| TemplateContext::new("open-loop".to_string()));
 
         // Admitted here, at dispatch, strictly BEFORE spawning. Admitting
         // inside the task body would make a spawned-but-not-yet-polled task
@@ -263,19 +281,20 @@ impl LoadEngine {
         tokio::spawn(async move {
             let _permit = permit;
             let _admitted = admitted;
+            let ctx: &TemplateContext = owned_ctx.as_ref().unwrap_or(static_ctx);
             if cfg.command.is_some() {
                 execute_script(
                     &cfg,
                     &engine,
                     script_template.as_ref(),
-                    &ctx,
+                    ctx,
                     scheduled,
                     &stats,
                     cancel,
                 )
                 .await;
             } else {
-                execute_http(&client, &prepared, &engine, &ctx, scheduled, &stats, cancel).await;
+                execute_http(&client, &prepared, &engine, ctx, scheduled, &stats, cancel).await;
             }
         });
     }
@@ -360,6 +379,29 @@ mod tests {
         engine.stats().record(sample());
 
         assert!(engine.stats().get_results().is_empty());
+    }
+
+    /// A static open-loop request carries the shared non-empty thread
+    /// name instead of the old empty default context.
+    #[tokio::test]
+    async fn a_static_scheduled_request_reports_the_open_loop_thread_name() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(STATS_CHANNEL_CAPACITY);
+        let engine = LoadEngine::new_with_retention(test_cfg(), tx, true).expect("valid config");
+
+        let permit = engine
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .expect("permit available");
+        engine.spawn_scheduled(Instant::now(), permit, CancellationToken::new());
+        engine.await_drain().await;
+
+        let results = engine.stats().get_results();
+        assert_eq!(results.len(), 1, "the scheduled request must be recorded");
+        assert_eq!(
+            results[0].user_id, "open-loop",
+            "a static RPS result must carry a stable non-empty thread name"
+        );
     }
 
     /// The script command compiles at construction: a degenerate literal

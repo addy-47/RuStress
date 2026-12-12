@@ -20,9 +20,10 @@
 //! The TUI drives it; it does not implement it.
 //! ============================================================================
 
+use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::config::Config;
@@ -223,6 +224,34 @@ pub struct RunController {
     cancel: Option<CancellationToken>,
     stats_rx: Option<mpsc::Receiver<StatsSnapshot>>,
     stats: Option<Arc<RunStats>>,
+    /// Finished-with-error outcome of the run task, recorded before the
+    /// outer handle completes so a finished run's failure is already
+    /// visible when `is_running()` first reads false. `None` while
+    /// running or after a clean finish; taken by `take_failure`.
+    run_failure: Option<Arc<Mutex<Option<String>>>>,
+}
+
+/// Text for a failed run task, including the panic payload when present.
+fn join_error_text(err: JoinError) -> String {
+    if err.is_panic() {
+        let payload = err.into_panic();
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            return format!("load run task panicked: {text}");
+        }
+        if let Some(text) = payload.downcast_ref::<String>() {
+            return format!("load run task panicked: {text}");
+        }
+        "load run task panicked".to_string()
+    } else {
+        format!("load run task failed: {err}")
+    }
+}
+
+/// Store a joined run task's failure, if any, in `slot`.
+fn record_join_outcome(slot: &Mutex<Option<String>>, outcome: Result<(), JoinError>) {
+    if let Err(err) = outcome {
+        *slot.lock() = Some(join_error_text(err));
+    }
 }
 
 impl RunController {
@@ -246,10 +275,19 @@ impl RunController {
         let stats = Arc::clone(engine.stats());
         let cancel = CancellationToken::new();
 
+        // The engine runs in an inner task joined by the outer one, so a
+        // panic in the run is recorded in `failure_slot` (before the
+        // outer handle completes) instead of surfacing only as a
+        // swallowed JoinError at shutdown.
+        let failure_slot = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&failure_slot);
         let handle = tokio::spawn({
             let cancel = cancel.clone();
             async move {
-                engine.run(cancel).await;
+                let inner = tokio::spawn(async move {
+                    engine.run(cancel).await;
+                });
+                record_join_outcome(&slot, inner.await);
             }
         });
 
@@ -259,6 +297,7 @@ impl RunController {
         self.handle = Some(handle);
         self.cancel = Some(cancel);
         self.stats_rx = Some(rx);
+        self.run_failure = Some(failure_slot);
         Ok(())
     }
 
@@ -304,6 +343,17 @@ impl RunController {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// Take the finished-with-error outcome of the run task, if it failed.
+    ///
+    /// `None` while running, after a clean finish, or once taken. The
+    /// failure is recorded before the run handle completes, so a caller
+    /// that observes `!is_running()` can take it immediately.
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.run_failure
+            .as_ref()
+            .and_then(|slot| slot.lock().take())
+    }
+
     /// The live counters, for a final summary read after shutdown.
     pub fn stats(&self) -> Option<&Arc<RunStats>> {
         self.stats.as_ref()
@@ -316,5 +366,34 @@ impl Drop for RunController {
         // engine task would keep hammering the target with no observer and no
         // way to stop it. Cancelling here is idempotent with `shutdown`.
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seam `start` uses: an inner panicking run task joined by the
+    /// outer task must leave its panic payload in the failure slot.
+    #[tokio::test]
+    async fn a_panicked_run_task_records_its_failure() {
+        let slot = Mutex::new(None);
+        let inner = tokio::spawn(async {
+            panic!("engine exploded");
+        });
+        record_join_outcome(&slot, inner.await);
+        let recorded = slot.lock().clone().expect("panic must be recorded");
+        assert!(
+            recorded.contains("engine exploded"),
+            "the JoinError text must carry the panic payload: {recorded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_run_task_records_no_failure() {
+        let slot = Mutex::new(None);
+        let inner = tokio::spawn(async {});
+        record_join_outcome(&slot, inner.await);
+        assert!(slot.lock().is_none(), "a clean finish records nothing");
     }
 }

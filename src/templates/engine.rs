@@ -135,6 +135,18 @@ pub struct TemplateEngine {
     /// to the already-compiled template. The production request path stores
     /// a [`CompiledTemplate`] handle instead and never looks up by text.
     compiled: RwLock<HashMap<String, Arc<str>>>,
+    /// Raw (unpreprocessed) text -> the name it is registered under.
+    ///
+    /// `compiled` is keyed by *processed* text, so an alias form such as
+    /// `{{- userID -}}` never probes hit there and would pay preprocess
+    /// per `execute_str` call. This parallel map, capped at
+    /// `MAX_COMPILED_TEMPLATES` entries (past the cap new mappings are
+    /// skipped and callers fall through to the preprocess path), lets
+    /// `execute_str` resolve a previously seen raw text directly.
+    raw_names: RwLock<HashMap<String, Arc<str>>>,
+    /// `execute_str` raw-map hits. A test seam proving the alias fast
+    /// path is taken, instead of merely producing identical output.
+    raw_hits: AtomicU64,
     /// Source templates registered by `parse`, by caller-chosen name.
     templates: RwLock<HashMap<String, ParsedTemplate>>,
     /// Disambiguates generated template names.
@@ -153,6 +165,8 @@ impl TemplateEngine {
             file_cache,
             env: RwLock::new(env),
             compiled: RwLock::new(HashMap::new()),
+            raw_names: RwLock::new(HashMap::new()),
+            raw_hits: AtomicU64::new(0),
             templates: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
@@ -173,6 +187,7 @@ impl TemplateEngine {
     pub fn compile(&self, raw: &str) -> Result<CompiledTemplate, TemplateError> {
         let processed = Self::preprocess(raw);
         let name = self.compile_name(&processed)?;
+        self.remember_raw(raw, &name);
         Ok(CompiledTemplate {
             source: Arc::from(processed.as_ref()),
             name,
@@ -189,6 +204,33 @@ impl TemplateEngine {
         }
         Self::validate_literals(processed)?;
         self.compile_once(processed)
+    }
+
+    /// Record a raw-text -> registered-name mapping for `execute_str`.
+    ///
+    /// Bounded at `MAX_COMPILED_TEMPLATES` total entries: past the cap a
+    /// new mapping is skipped and later calls fall through to the
+    /// preprocess path (which still hits `compiled` by processed text).
+    /// An existing mapping is never replaced: preprocessing is
+    /// deterministic, so one raw text always maps to one name.
+    fn remember_raw(&self, raw: &str, name: &Arc<str>) {
+        let mut names = self.raw_names.write();
+        if names.len() >= MAX_COMPILED_TEMPLATES && !names.contains_key(raw) {
+            return;
+        }
+        names
+            .entry(raw.to_string())
+            .or_insert_with(|| Arc::clone(name));
+    }
+
+    /// How many `execute_str` calls resolved through the raw->name map.
+    ///
+    /// A test seam: alias forms (`{{- userID -}}`) produce identical
+    /// output through the preprocess path, so only this counter proves
+    /// the fast path — no preprocess, validation, or allocation — ran.
+    #[cfg(test)]
+    pub(crate) fn execute_str_raw_hit_count(&self) -> u64 {
+        self.raw_hits.load(Ordering::Relaxed)
     }
 
     /// Load every literal file path named by `read_file("...")` /
@@ -339,7 +381,24 @@ impl TemplateEngine {
         ctx: &TemplateContext,
     ) -> Result<String, TemplateError> {
         if template.engine_id == self.engine_id {
-            self.render_named(&template.name, ctx)
+            // `parse` allows replacing a name, so a stale handle's name
+            // may now point at different source in the environment.
+            // Trust the name only while the registry entry for it still
+            // carries this handle's source; on mismatch (or absence)
+            // compile the handle's own source once instead of silently
+            // rendering the replacement text.
+            let current = self
+                .templates
+                .read()
+                .get(template.name.as_ref())
+                .map(|entry| entry.source == template.source)
+                .unwrap_or(false);
+            if current {
+                self.render_named(&template.name, ctx)
+            } else {
+                let name = self.compile_once(&template.source)?;
+                self.render_named(&name, ctx)
+            }
         } else {
             let name = self.compile_once(&template.source)?;
             self.render_named(&name, ctx)
@@ -349,18 +408,30 @@ impl TemplateEngine {
     /// Execute a template string directly (convenience method).
     ///
     /// Retained public API for benches, examples, and embedders outside the
-    /// runner; it shares the one compile path with the runner. When the
-    /// exact text is already in the compiled registry it renders directly:
-    /// no re-preprocess, no re-validation, no fresh source allocation. Only
-    /// a miss runs preprocess, literal validation, and compile-once. Prefer
-    /// `compile` once and render many times on any hot path.
+    /// runner; it shares the one compile path with the runner. A raw-map
+    /// hit (`raw_names`, keyed by the text exactly as passed in) renders
+    /// by name directly: no preprocess, no re-validation, no source
+    /// allocation — this is also the path alias forms such as
+    /// `{{- userID -}}` take, since `compiled` is keyed by processed
+    /// text and would never match the raw alias. A processed-text hit in
+    /// `compiled` renders directly too. Only a miss runs preprocess,
+    /// literal validation, and compile-once, and records the raw mapping
+    /// for the next call (bounded; see `remember_raw`). Prefer `compile`
+    /// once and render many times on any hot path.
     pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> Result<String, TemplateError> {
+        let raw_hit = self.raw_names.read().get(text).cloned();
+        if let Some(name) = raw_hit {
+            self.raw_hits.fetch_add(1, Ordering::Relaxed);
+            return self.render_named(&name, ctx);
+        }
         let hit = self.compiled.read().get(text).cloned();
         if let Some(name) = hit {
+            self.remember_raw(text, &name);
             return self.render_named(&name, ctx);
         }
         let processed = Self::preprocess(text);
         let name = self.compile_name(&processed)?;
+        self.remember_raw(text, &name);
         self.render_named(&name, ctx)
     }
 
@@ -990,11 +1061,24 @@ mod tests {
             .execute_str("{{- userID -}}", &ctx)
             .expect("first render");
         let compiled = engine.compiled_template_count();
+        // The alias form never keys `compiled` (processed text), so
+        // identical output alone cannot prove the fast path. The raw-hit
+        // counter is the observable: after the first (miss) render, every
+        // repeat must resolve through the raw->name map.
+        let hits_before = engine.execute_str_raw_hit_count();
         for _ in 0..100 {
-            engine
-                .execute_str("{{- userID -}}", &ctx)
-                .expect("cached render");
+            assert_eq!(
+                engine
+                    .execute_str("{{- userID -}}", &ctx)
+                    .expect("cached render"),
+                "user-1"
+            );
         }
+        assert_eq!(
+            engine.execute_str_raw_hit_count() - hits_before,
+            100,
+            "every repeat of the alias form must hit the raw->name fast path"
+        );
         assert_eq!(engine.compiled_template_count(), compiled);
 
         let parsed = engine.parse("greeting", "id={{ userID }}").expect("parse");
@@ -1010,6 +1094,35 @@ mod tests {
             engine.compiled_template_count(),
             before,
             "execute(parsed) renders by registered name, never re-registers"
+        );
+    }
+
+    /// `parse` may replace a name; the earlier handle must still render
+    /// its own source, never the replacement registered under its name.
+    #[test]
+    fn a_stale_parsed_handle_renders_its_own_source_after_name_replacement() {
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-1".to_string());
+
+        let handle_a = engine
+            .parse("greeting", "A:{{ user_id }}")
+            .expect("parse A");
+        let handle_b = engine
+            .parse("greeting", "B:{{ user_id }}")
+            .expect("re-parse replaces the name");
+
+        assert_eq!(
+            engine
+                .execute(&handle_a, &ctx)
+                .expect("execute stale handle"),
+            "A:user-1",
+            "a stale handle renders its own source, not the replacement"
+        );
+        assert_eq!(
+            engine
+                .execute(&handle_b, &ctx)
+                .expect("execute current handle"),
+            "B:user-1"
         );
     }
 
