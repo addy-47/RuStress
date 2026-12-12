@@ -1,62 +1,64 @@
-# Eval Card — RuStress 0.1.2 (published) vs 0.1.3 (Phase 1 hardening)
+# Eval Card — RuStress vs published baseline and competitors
 
-- **Status:** Proposed 2026-12-12. Awaiting lead sign-off. No harness code exists yet.
-- **Method:** `create-eval` protocol. Deterministic graders only (Tier 1). No LLM judge: every criterion below is code-verifiable.
-- **Mode:** Regression + capability A/B comparison. `0.1.3` must not regress any pillar where `0.1.2` was correct, and must close the named defect classes where `0.1.2` was wrong.
+- **Status:** Approved design (tech-lead review applied). Harness implementation follows `eval-shape.md`.
+- **Method:** `create-eval` protocol. Deterministic graders only (Tier 1). No LLM judge: every criterion is code-verifiable.
 
 ## Systems under test
 
 | Side | System | Identification |
 |---|---|---|
-| A (before) | Published `rustress 0.1.2` from crates.io | `cargo install rustress --version 0.1.2`; verified by `rustress --version` |
-| B (after) | Local `0.1.3` release binary | `target/release/rustress` at the eval commit; verified by `--version` |
-| Target | One harness-owned HTTP server, identical for both sides | Routes: `/fast`, `/slow100` (fixed 100 ms), `/error-mix`, `/big` (8 MB), `/chunked`, `/infinite` (never-ending stream) |
+| Baseline | Published `rustress 0.1.2` (crates.io) | `/tmp/opencode/r012/bin/rustress --version` |
+| Current | Local `rustress` HEAD release binary | `target/release/rustress --version` |
+| Competitors (compare tier, when installed) | `oha`, `vegeta`, `wrk2`, `k6` | `--version` recorded per run |
+| Target | Harness-owned oracle server in `benches/eval/` | Server-side counters: accepted TCP connections, requests, arrival timestamps, bytes, statuses |
 
-The target is never the system under test. Both binaries face the same target, the same host, the same sequential run order (A then B, alternating per trial to cancel drift).
+The target is never a system under test and never the evaluated binary's own dummy server.
 
 ## Critical user journeys in scope
 
-CUJ-1 headless open-loop run, CUJ-2 closed-loop user simulation, CUJ-3 host-safe saturation, CUJ-4 self-test rehearsal — as stated in `PRODUCT.md`.
+CUJ-1 headless open-loop, CUJ-2 closed-loop users, CUJ-3 host-safe saturation, CUJ-4 rehearsal — `PRODUCT.md`.
 
-## Anti-goals (must never happen on side B)
+## Anti-goals (must never happen on the current side)
 
-- Silent queueing under saturation, or a shed run reported as valid.
+- Silent queueing under saturation; a shed run reported valid.
 - Memory growth with request count at fixed concurrency.
 - Terminal left in raw mode after SIGINT/SIGTERM at any point.
-- A report whose totals disagree with its own summary counters.
+- Reports whose totals disagree with their own summary counters.
 - Panic, hang, or exit 0 on an invalid/failed run.
+- Fake `cancelled` failures on natural duration expiry.
 
 ## Pillars (never blended into one score)
 
-| # | Pillar | Question |
+| # | Pillar | Core metrics |
 |---|---|---|
-| 1 | Measurement accuracy | Do reported counts, bytes, and percentiles match a known oracle? |
-| 2 | Saturation honesty | When the generator sheds load, is the run flagged invalid and exits gated? |
-| 3 | Throughput ceiling | What sustained RPS can the generator itself support before self-saturation, static vs templated? |
-| 4 | Memory bound | Is peak RSS flat in request count at fixed concurrency? How does RSS scale with concurrency? |
-| 5 | Safety contracts | Drain cap, signals, exit codes, config rejection — exact contract behaviour |
-| 6 | Report contract | Schema-versioned summary, honest CSV, `report` round-trip agreement |
+| 1 | Measurement accuracy | Reported vs oracle p50/p95/p99 (flat ±2% or ±2 ms; bimodal ±5%), exact counts/bytes (incl. chunked), arrival-rate fidelity, TCP reuse ratio |
+| 2 | Instrument noise floor | `/noop` 0 ms target at 1k/5k/20k RPS: reported p50/p99/max service time, avg queue wait |
+| 3 | Throughput ceiling & CPU efficiency | Max zero-shed RPS across 64 B / 4 KB / templated-5 MiB / HTTPS profiles; CPU µs/request; RPS per core; Layer-1 microbench deltas |
+| 4 | Saturation honesty | Periodic-stall target (500 ms every 2 s): true tail or honest drops; validity flag + exit 1 `pass^5` |
+| 5 | Host & terminal safety | `VmHWM` leak slope (10k vs 200k), concurrency RSS curve, FD high-water, infinite-stream abort < 2 s, PTY exit 130 + termios check |
 
 ## Error-analysis seed
 
-Stage 1 failure taxonomy is the audited defect list, not invention: `docs/work_log.md` (F-01–F-44) plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help / dead headless loop). Every task below maps to a named class.
+Failure taxonomy from the Phase 1 audit (F-01–F-44, recorded in `docs/work_log.md`) and the tech-lead blocker review (cache reservation arithmetic, 2 KB capture allocation, natural-expiry cancellation, dashboard wedge, second-signal force-quit, TUI export wiring). Every task maps to a named class.
 
-## Statistics
+## Statistics and tiers
 
-- k = 5 trials per task per side. Sequential execution only; warmup run discarded per task.
-- Report per pillar: median, min–max, and `pass^k` (all 5 trials pass). No bare averages. No blended score.
-- Dev split (tuning/inspection) vs held-out split (reported once, never tuned against).
+- `smoke` (~45 s, k=1): contracts + flat accuracy + 4 KB capture + saturation + infinite stream + PTY signal. Pre-merge gate.
+- `full` (~6–10 min, k=5): all pillars, alternating sides, CPU pinning when available. Release/phase gate.
+- `compare` (~5 min, k=3): shared subset against installed competitors.
+- Report median, min–max, and `pass^k` per pillar. No bare averages. No blended score.
+- Dev scenarios for harness debugging; held-out variants reported once.
 
-## Proposed ship thresholds (for lead approval)
+## Ship thresholds
 
-- Pillars 5 and 6 (safety/report contracts): `pass^5` = 5/5 on side B.
-- Pillar 1: counts exact; bytes exact; p50/p99 within ±10% of oracle under no-shed conditions.
-- Pillar 4: RSS growth from 10k → 200k requests at fixed concurrency within ±10% (noise band).
-- Pillar 3: reported as a ceiling curve per side, not pass/fail. Side B must be ≥ side A at matched settings, or the regression is named with numbers.
+- Safety and report contracts: `pass^5` on current side.
+- Accuracy: counts/bytes exact; flat target p50/p99 ±2% or ±2 ms; bimodal ±5%.
+- Natural completion: zero fake `cancelled` errors.
+- Memory: `VmHWM` growth 10k → 200k within ±10%; FDs bounded by concurrency + pool.
+- Ceiling/efficiency: reported as curves; current side must be ≥ baseline RPS and ≤ baseline CPU µs/request within noise, or the delta is named with numbers. Competitor gaps are reported, not hidden.
 
-## Open decisions for sign-off
+## Measurement rules
 
-1. Target fixture: harness-owned server (proposed) vs 0.1.3 dummy for both sides.
-2. Load levels and total runtime budget (full matrix at k=5 is tens of minutes sequential).
-3. RSS sampling from `/proc/<pid>/status` during runs.
-4. Threshold values above, or lead-supplied replacements.
+- Peak RSS = kernel `VmHWM` (exact peak), with periodic `VmRSS` for slope; CPU from `/proc/<pid>/stat` utime+stime; open FDs from `/proc/<pid>/fd`.
+- Generator and target pinned to disjoint CPUs via `taskset` when available; otherwise the report states unpinned.
+- Sequential runs only. Warmup discarded. Alternating side order per trial.

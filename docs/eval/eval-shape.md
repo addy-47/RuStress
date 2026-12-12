@@ -1,62 +1,67 @@
-# Eval Shape — implementation plan for the 0.1.2 vs 0.1.3 A/B eval
+# Eval Shape — `benches/eval/` implementation plan
 
-- **Status:** Proposed 2026-12-12 alongside `eval-card.md`. Implementation starts only after lead sign-off of the card.
-- **Card:** `docs/eval/eval-card.md` (pillars, thresholds, statistics).
+- **Status:** Approved design (tech-lead review). Implements `eval-card.md`.
+- **Supersedes:** the earlier shell-script harness sketch. No bash orchestrator.
 
-## Harness shape
+## Layout
 
 ```text
-eval/
-  run_eval.sh            # orchestrator: sequential, isolated, resumable per task
-  target/                # harness-owned HTTP target (fixed routes, deterministic)
-  tasks/                 # one manifest per task: binary args, oracle, grader
-  results/<timestamp>/   # raw per-trial JSON + logs (never committed wholesale)
-  report.md              # generated per-pillar A/B tables (committed)
+benches/
+├── hot_path_bench.rs        # Layer 1: per-stage ns/op + allocs/op (existing)
+├── aggregation_bench.rs     # Layer 1: collector/ring/export deltas (existing)
+└── eval/
+    ├── main.rs              # CLI: --tier smoke|full|compare [--baseline BIN] [--competitors LIST]
+    ├── target.rs            # Oracle server: deterministic routes + server-side counters
+    ├── adapters/
+    │   ├── mod.rs           # LoadToolAdapter trait -> canonical TrialResult
+    │   ├── rustress.rs      # Any rustress binary path (baseline, HEAD, future)
+    │   ├── oha.rs
+    │   ├── vegeta.rs
+    │   ├── wrk2.rs
+    │   └── k6.rs
+    ├── scenarios.rs         # Scenario registry S01.. tagged by tier
+    ├── metrics.rs           # /proc VmHWM/VmRSS/stat/fd sampling, PTY termios probe
+    ├── grader.rs            # Deterministic graders + failure taxonomy names
+    └── report.rs            # Raw JSONL (local) + docs/eval/report.md summary tables
 ```
 
-Rules:
+Cargo registration: one `[[bench]]` target `eval` with `harness = false`, modules included from `benches/eval/main.rs`. No new runtime dependencies beyond what benches already use plus already-present crates; PTY probing reuses the `script(1)` pattern proven in the test suite.
 
-- One task = one binary invocation shape (side A or B) against an oracle expectation. Trials are isolated: fresh port, fresh temp directory, fresh target state.
-- Run order alternates A/B per trial index to cancel host drift. Never run two load processes concurrently.
-- Every run records: wall time, exit code, stdout/stderr, summary JSON, peak RSS sample series, offered vs completed counts.
-- Release binaries only. Warmup invocation per task is discarded before trials.
+## Oracle target (in-harness, never the SUT's dummy)
 
-## Task matrix (each maps to the card pillars)
+Routes: `/noop` (0 ms, 64 B), `/flat50` (fixed 50 ms), `/bimodal` (95% 5 ms / 4% 50 ms / 1% 500 ms, seeded), `/stall` (5 ms + 500 ms pause every 2 s), `/sized?bytes=N`, `/chunked`, `/infinite`, `/error-mix` (known proportions), `/big` (8 MB). Counters: accepted TCP connections, requests with arrival timestamps, bytes sent, statuses emitted, per-route processing-time records for oracle percentiles. Binds loopback on an ephemeral port; pinned to its own CPU set when `taskset` is available.
 
-| ID | Pillar | Task | Oracle / grader |
-|---|---|---|---|
-| T1 | Accuracy | Fixed 100 ms target, `--rate 200 -d 10` | p50/p99 service time within ±10% of 100 ms; completed == scheduled (no shed) |
-| T2 | Accuracy | Chunked (no content-length) responses with known byte total | Reported bytes == exact streamed total |
-| T3 | Accuracy | Error-mix target (known 200/429/500 proportions) | Status counts within binomial tolerance; success+error never double-counted |
-| T4 | Accuracy | Templated headers/body (`uuid`, `random_int`, `random_line`) | Target-side capture: every request well-formed, values vary as templated |
-| T5 | Saturation | Offered rate above target capacity (slow target) | `dropped_scheduled > 0`, `measurement_valid=false`; exit code recorded per side |
-| T6 | Saturation | Closed-loop saturation (users > target capacity) | No queue growth; counts reconcile; validity signal present |
-| T7 | Ceiling | Ramp offered RPS in steps until shed begins | Self-saturation ceiling per side, static vs templated request shapes |
-| T8 | Memory | Fixed concurrency, 10k vs 200k requests | Peak RSS flat within ±10% |
-| T9 | Memory | Concurrency ladder (8 / 64 / 256) against 8 MB bodies | RSS/concurrency curve per side |
-| T10 | Safety | Infinite-stream target | Run ends by drain cap with recorded failure, fast; no 30 s pin; socket dropped |
-| T11 | Safety | SIGINT then SIGTERM mid-run (headless + pty TUI) | Drain completes, exit 130, terminal restored (pty probe) |
-| T12 | Safety | Invalid configs (`--rate 0`, unknown TOML key, blank command, oversize durations) | Exit 2, message names the field, no summary emitted |
-| T13 | Report | `--out` run → `report -i` on new CSV and on a legacy 17-column fixture | Report totals == summary counters; both layouts parse by header name |
-| T14 | Cancellation | Cancel during low-RPS ramp (0.05 RPS region) | Run returns in well under one schedule period |
+## Adapters
 
-## Graders
+One trait: given (binary path, scenario params, target URL, duration, output dir) → run → `TrialResult { exit_code, wall_time, requests, success, failures, dropped, bytes, p50/p95/p99 service, avg_queue_wait, peak_rss_kb, cpu_seconds, max_fds, artifacts[] }` in canonical units. Parsers:
 
-Tier 1 deterministic only: exit codes, parsed JSON fields, CSV/report agreement, target-side request capture, `/proc` RSS samples, wall-clock bounds. Each task grader emits `PASS`/`FAIL` per trial plus the measured values. Failures are attributed to a named taxonomy class (e.g. `shed-misreported`, `rss-growth`, `signal-no-restore`), never generic failure text.
+- **rustress:** exit codes + `_summary.json` (current) / stdout summary + CSV (baseline 0.1.2 differences normalised by the adapter; missing fields = `None`, never invented).
+- **oha:** JSON-ish stdout/flags per installed version; capture help text into the run log.
+- **vegeta:** `vegeta attack` + `vegeta report -type=json` on generated targets file.
+- **wrk2:** stdout summary parse (requests, errors, latency percentiles).
+- **k6:** JSON summary output (`--summary-export`), threshold-free script generated per scenario.
+
+Missing competitor binary ⇒ scenario recorded `skipped-not-installed` in the report. Never fabricated numbers.
+
+## Scenarios (registry, tier-tagged)
+
+Smoke (k=1): flat accuracy, 4 KB capture regression, saturation validity, infinite-stream abort, PTY signal restore, report round-trip.
+Full (k=5): bimodal tail, periodic stall, noise floor `/noop` at 1k/5k/20k, ceiling ladder (64 B / 4 KB / templated / HTTPS) with CPU µs/req, memory leak slope + concurrency curve, FD high-water, low-RPS cancellation.
+Compare (k=3): shared subset (accuracy, noise floor, ceiling, memory/CPU) per installed competitor.
+
+## Execution rules
+
+- Sequential only. Alternating side order per trial. Warmup trial discarded per scenario.
+- `taskset` pinning when available (target and generator on disjoint cores); report states pinned or unpinned.
+- Per-trial isolation: fresh port, fresh temp dir, fresh target counters.
+- Timeouts: every trial bounded; a timeout is a recorded failure with taxonomy name, never a hang.
 
 ## Reporting
 
-Per pillar per side: median, min–max, `pass^k` over k=5, and the A/B delta with the raw numbers. Contract differences (exit codes, schema, drain behaviour) are reported as named deltas, not folded into a score. The committed artifact is `eval/report.md` plus a pointer from `docs/work_log.md`; raw trial JSON stays local by default.
+`report.rs` writes raw per-trial JSONL under `target/eval/<timestamp>/` (local) and regenerates `docs/eval/report.md`: per-pillar tables (median, min–max, `pass^k`), baseline-vs-current deltas, competitor comparison where installed, exact binary versions and host facts, and an explicit unverified/skipped list. Failure attribution uses taxonomy names (e.g. `shed-misreported`, `rss-growth`, `signal-no-restore`, `cancelled-on-natural-end`).
 
-## Execution order after sign-off
+## Non-goals
 
-1. Build harness target + T1/T2/T5 smoke tasks; verify side A reproduces known 0.1.2 behaviour (sanity that the harness measures the right thing).
-2. Full matrix at k=5, sequential, alternating sides.
-3. Synthesis pass: failure taxonomy from actual traces (open → axial coding), then final report.
-4. Held-out tasks (variants not used during harness debugging) run once for the committed numbers.
-
-## Explicit non-goals
-
-- No LLM judge (no criterion needs one).
 - No production-code changes from eval findings without a separate ticket per defect.
-- No concurrent run pairs, no shared target state between trials, no tuning against held-out tasks.
+- No LLM judging (all criteria are deterministic).
+- No tuning against held-out scenario variants.
