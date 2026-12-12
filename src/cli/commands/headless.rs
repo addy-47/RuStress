@@ -129,9 +129,18 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // snapshot is produced during drain, after the monitor loop has stopped
     // reading, so a channel frame cannot be trusted to carry the run's totals.
     cancel.cancel();
-    if let Err(e) = engine_handle.await {
-        tracing::error!("load engine task failed during drain: {e}");
-    }
+    // Keep a JoinError instead of dropping it: the summary and export below
+    // still print, then the error propagates so the binary exits 1. The
+    // tracing line serves library embedders. No tracing subscriber is
+    // installed in `src/` by this path, so the returned error is the
+    // propagation for the binary.
+    let engine_error = match engine_handle.await {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::error!("load engine task failed during drain: {e}");
+            Some(e)
+        }
+    };
 
     // A signal that landed during the drain (after the monitor loop had
     // already exited, e.g. at natural duration) still decides the exit code.
@@ -156,8 +165,14 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
 
     // The partial summary above is already flushed. Report the signal marker
     // so the binary entry point maps this drained run to exit 130.
+    // Signal precedence: 130 still wins over an engine panic or an invalid
+    // measurement, so the signal marker is checked before both.
     if signalled {
         return Err(SignalShutdown.into());
+    }
+
+    if let Some(e) = engine_error {
+        return Err(e.into());
     }
 
     // A shed run is a completed run with numbers that do not describe the

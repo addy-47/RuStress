@@ -33,11 +33,19 @@ async fn main() -> Result<()> {
     // line is printed after the summary a pipeline just consumed. A valid
     // run returns `Ok` and exits 0. Every other error keeps the default
     // anyhow exit (1) with its diagnostic.
+    // Search the whole anyhow chain, not only the top level, so a future
+    // `.context(...)` wrapping a marker cannot silently degrade 130 to 1.
     match result {
-        Err(e) if e.downcast_ref::<SignalShutdown>().is_some() => {
+        Err(e)
+            if e.chain()
+                .any(|cause| cause.downcast_ref::<SignalShutdown>().is_some()) =>
+        {
             std::process::exit(130);
         }
-        Err(e) if e.downcast_ref::<MeasurementInvalid>().is_some() => {
+        Err(e)
+            if e.chain()
+                .any(|cause| cause.downcast_ref::<MeasurementInvalid>().is_some()) =>
+        {
             std::process::exit(1);
         }
         other => other,

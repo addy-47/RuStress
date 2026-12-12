@@ -1,5 +1,6 @@
 use crate::core::config::Config;
 use crate::core::snapshot::StatsSnapshot;
+use crate::runner::controller::MeasurementInvalid;
 
 /// Run the interactive TUI.
 ///
@@ -14,11 +15,19 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
     // RESULT_RING_CAPACITY samples, so deriving totals from it would print
     // "Total: 50000" for a three-million-request run and compute the success
     // rate over the last 50k alone.
+    let mut measurement_invalid = false;
     if let Some(stats) = stats {
         let final_snap = stats.snapshot();
+        measurement_invalid = !final_snap.measurement_valid;
         if final_snap.requests > 0 {
             print_summary(&final_snap);
         }
+    }
+
+    // Same marker pattern as headless: the entry point maps it to exit 1.
+    // The signal path above (`?` on run_tui) is unchanged and still wins.
+    if measurement_invalid {
+        return Err(MeasurementInvalid.into());
     }
 
     Ok(())

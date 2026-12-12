@@ -297,19 +297,57 @@ fn has_http_scheme(url: &str) -> bool {
 ///
 /// A bare scheme (`http://` with nothing after it) has no host to request.
 /// Only the authority segment is inspected: userinfo is stripped, and the
-/// host ends at the first `/`, `?`, or `#`.
+/// host ends at the first `/`, `?`, or `#`. The authority itself must not
+/// carry whitespace, controls, or a backslash. A bracketed (IPv6) host must
+/// be terminated, and a present port must be numeric and within `0..=65535`.
 fn has_http_host(url: &str) -> bool {
     let lowered = url.to_ascii_lowercase();
-    let rest = lowered
+    let rest = match lowered
         .strip_prefix("https://")
-        .or_else(|| lowered.strip_prefix("http://"));
-    match rest {
-        Some(rest) => {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            !authority.rsplit('@').next().unwrap_or_default().is_empty()
-        }
-        None => false,
+        .or_else(|| lowered.strip_prefix("http://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return false;
     }
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        // IPv6 literal: a closing bracket terminates the host, and only an
+        // optional `:port` may follow it.
+        let Some(close) = bracketed.find(']') else {
+            return false;
+        };
+        let (host, after) = bracketed.split_at(close);
+        if host.is_empty() {
+            return false;
+        }
+        let after = &after[1..];
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if host_port.contains(['[', ']']) {
+        return false;
+    }
+    match host_port.split_once(':') {
+        Some((host, port)) => !host.is_empty() && is_valid_port(port),
+        None => true,
+    }
+}
+
+/// Whether `port` is a numeric port in `0..=65535`.
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|port| port <= 65535)
 }
 
 /// Whether a string is a valid HTTP token (RFC 9110 §5.6.2).
@@ -498,6 +536,60 @@ mod tests {
             assert!(
                 cfg.validate().is_err(),
                 "{url} is not an absolute HTTP url and must be rejected at construction"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_authorities_are_accepted() {
+        for url in [
+            "http://user@host:8080",
+            "http://[::1]:8080",
+            "http://[::1]",
+            "http://localhost",
+            "http://example.com/path?q=1",
+            "http://host:0",
+            "http://host:65535",
+            "https://user@host",
+        ] {
+            let cfg = Config {
+                url: url.into(),
+                steady_dur_secs: 1,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_ok(),
+                "{url} has a valid host and must be accepted: {:?}",
+                cfg.validate()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_authorities_are_rejected() {
+        for url in [
+            "http://:8080/",
+            "http://user@:8080/",
+            "http://ho st/",
+            "http://[::1",
+            r"http://ho\st/",
+            "http://ho\tst/",
+            "http://ho\u{1}st/",
+            "http://host:abc/",
+            "http://host:65536/",
+            "http://host:/",
+            "http://[]/",
+            "http://[::1]junk/",
+            "http://ho[st/",
+        ] {
+            let cfg = Config {
+                url: url.into(),
+                steady_dur_secs: 1,
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "{url} has an invalid authority and must be rejected"
             );
         }
     }
