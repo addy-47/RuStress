@@ -86,10 +86,11 @@ pub async fn execute_http(
     // 100% success against a target returning nothing but broken payloads
     // while `error_counts` disagrees with the headline number.
     let success = outcome.error.is_none() && (200..300).contains(&outcome.status);
+    let finished = Instant::now();
     stats.record(ExperimentResult {
         timestamp: chrono::Utc::now(),
-        latency: Instant::now().saturating_duration_since(scheduled),
-        service_time: Instant::now().saturating_duration_since(actual_start),
+        latency: finished.saturating_duration_since(scheduled),
+        service_time: finished.saturating_duration_since(actual_start),
         queue_wait,
         status: outcome.status,
         success,
@@ -243,14 +244,17 @@ pub async fn execute_script(
         output.code.unwrap_or(500) as u16
     };
     let error = (!success).then(|| clean_error_msg(&output.stderr));
+    // `run_script_capped` already applied the single byte-capped truncation;
+    // re-truncating here sliced the marker off a full-cap capture.
     let captured = (!success)
-        .then(|| truncate_capture(&output.stderr))
+        .then(|| output.stderr.clone())
         .filter(|s| !s.is_empty());
 
+    let finished = Instant::now();
     stats.record(ExperimentResult {
         timestamp: chrono::Utc::now(),
-        latency: Instant::now().saturating_duration_since(scheduled),
-        service_time: Instant::now().saturating_duration_since(actual_start),
+        latency: finished.saturating_duration_since(scheduled),
+        service_time: finished.saturating_duration_since(actual_start),
         queue_wait,
         status,
         success,
@@ -295,8 +299,14 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let mut stdout = child.stdout.take().expect("stdout was piped");
-    let mut stderr = child.stderr.take().expect("stderr was piped");
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("script stdout was not piped"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("script stderr was not piped"))?;
 
     let stdout_task = tokio::spawn(async move {
         let mut buf = [0u8; 8 * 1024];
@@ -339,13 +349,12 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
         }
     }
 
-    let stdout_bytes = stdout_task.await.unwrap_or(0);
+    let stdout_result = stdout_task.await;
     let status = child.wait().await?;
+    let stdout_bytes = stdout_result
+        .map_err(|e| std::io::Error::other(format!("script stdout task failed: {e}")))?;
 
-    let mut stderr = String::from_utf8_lossy(&retained).into_owned();
-    if truncated {
-        stderr.push_str(TRUNCATION_MARKER);
-    }
+    let stderr = truncate_capture(&String::from_utf8_lossy(&retained), truncated);
 
     Ok(ScriptOutput {
         stdout_bytes,
@@ -382,10 +391,11 @@ fn failed_outcome(
     error: String,
     query: Option<String>,
 ) -> ExperimentResult {
+    let finished = Instant::now();
     ExperimentResult {
         timestamp: chrono::Utc::now(),
-        latency: Instant::now().saturating_duration_since(scheduled),
-        service_time: Instant::now().saturating_duration_since(actual_start),
+        latency: finished.saturating_duration_since(scheduled),
+        service_time: finished.saturating_duration_since(actual_start),
         queue_wait: actual_start.saturating_duration_since(scheduled),
         status,
         success: false,
@@ -397,9 +407,20 @@ fn failed_outcome(
     }
 }
 
-/// Truncate a diagnostic string to the capture cap.
-fn truncate_capture(text: &str) -> String {
-    text.chars().take(MAX_CAPTURED_BODY_BYTES).collect()
+/// Bound a diagnostic string to the capture cap in bytes, without splitting
+/// a character, and append the marker when the caller already truncated the
+/// stream or this cut removes bytes. This is the one truncation applied to
+/// script stderr, inside `run_script_capped`.
+fn truncate_capture(text: &str, truncated: bool) -> String {
+    let mut end = text.len().min(MAX_CAPTURED_BODY_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capped = text[..end].to_string();
+    if truncated || end < text.len() {
+        capped.push_str(TRUNCATION_MARKER);
+    }
+    capped
 }
 
 /// Strip redundant transport prefixes from a reqwest error message.
@@ -433,27 +454,43 @@ mod tests {
     #[test]
     fn truncate_capture_bounds_length() {
         let huge = "a".repeat(MAX_CAPTURED_BODY_BYTES * 4);
-        let capped = truncate_capture(&huge);
-        assert_eq!(capped.chars().count(), MAX_CAPTURED_BODY_BYTES);
+        let capped = truncate_capture(&huge, false);
+        let retained = capped
+            .strip_suffix(TRUNCATION_MARKER)
+            .expect("a cut capture must carry the marker");
+        assert_eq!(retained.len(), MAX_CAPTURED_BODY_BYTES);
     }
 
     #[test]
     fn truncate_capture_passes_short_text_through() {
-        assert_eq!(truncate_capture("boom"), "boom");
+        assert_eq!(truncate_capture("boom", false), "boom");
+    }
+
+    #[test]
+    fn truncate_capture_marks_a_stream_truncated_capture() {
+        assert_eq!(
+            truncate_capture("boom", true),
+            format!("boom{TRUNCATION_MARKER}")
+        );
     }
 
     #[test]
     fn truncate_capture_respects_char_boundaries() {
+        // 2,048 two-byte chars are 4,096 bytes; the byte cap retains 1,024.
         let multibyte = "é".repeat(MAX_CAPTURED_BODY_BYTES);
-        let capped = truncate_capture(&multibyte);
-        assert_eq!(capped.chars().count(), MAX_CAPTURED_BODY_BYTES);
+        let capped = truncate_capture(&multibyte, false);
+        let retained = capped
+            .strip_suffix(TRUNCATION_MARKER)
+            .expect("a cut capture must carry the marker");
+        assert_eq!(retained.len(), MAX_CAPTURED_BODY_BYTES);
+        assert_eq!(retained.chars().count(), MAX_CAPTURED_BODY_BYTES / 2);
     }
 
     #[test]
     fn truncate_capture_at_exactly_the_cap_is_unchanged() {
         let text = "a".repeat(MAX_CAPTURED_BODY_BYTES);
         assert_eq!(
-            truncate_capture(&text),
+            truncate_capture(&text, false),
             text,
             "a capture of exactly the cap is complete and must pass through byte \
              for byte, marker or not"
@@ -463,8 +500,12 @@ mod tests {
     #[test]
     fn truncate_capture_never_splits_a_multibyte_character() {
         let multibyte = "é".repeat(MAX_CAPTURED_BODY_BYTES + 8);
-        let capped = truncate_capture(&multibyte);
-        assert_eq!(capped.chars().count(), MAX_CAPTURED_BODY_BYTES);
+        let capped = truncate_capture(&multibyte, false);
+        let retained = capped
+            .strip_suffix(TRUNCATION_MARKER)
+            .expect("a cut capture must carry the marker");
+        assert_eq!(retained.len(), MAX_CAPTURED_BODY_BYTES);
+        assert_eq!(retained.chars().count(), MAX_CAPTURED_BODY_BYTES / 2);
         assert!(
             std::str::from_utf8(capped.as_bytes()).is_ok(),
             "a cut diagnostic must remain valid UTF-8; a split character is written \
@@ -473,11 +514,14 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_capture_is_one_char_shorter_not_one_byte_shorter() {
+    fn a_truncated_capture_is_capped_in_bytes_not_chars() {
         let text = "a".repeat(MAX_CAPTURED_BODY_BYTES + 1);
-        let capped = truncate_capture(&text);
-        assert_eq!(capped.chars().count(), MAX_CAPTURED_BODY_BYTES);
-        assert_eq!(capped.len(), MAX_CAPTURED_BODY_BYTES);
+        let capped = truncate_capture(&text, false);
+        assert_eq!(
+            capped.len(),
+            MAX_CAPTURED_BODY_BYTES + TRUNCATION_MARKER.len()
+        );
+        assert_eq!(capped.matches(TRUNCATION_MARKER).count(), 1);
     }
 
     /// A script's output is untrusted input, exactly like a response body.
