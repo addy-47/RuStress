@@ -1,6 +1,6 @@
 # Specifications
 
-Behavioural contracts for RuStress. Naming: `<concept>-spec.md`, by concept (architecture, tui, cli, core-config, …); the version a spec describes lives in its header, not its filename. A spec is written before the plan (`create-spec` → `create-plan` → `create-tickets`); code that contradicts a spec is defective until the spec is amended.
+Behavioural contracts for RuStress. Naming: `<concept>-spec.md`, by concept (architecture, tui, cli, core-config, …); specs carry no version; release versions live in `CHANGELOG.md` and `Cargo.toml`. A spec is written before the plan (`create-spec` → `create-plan` → `create-tickets`); code that contradicts a spec is defective until the spec is amended.
 
 ## Specs (source of truth)
 

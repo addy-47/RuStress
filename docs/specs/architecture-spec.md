@@ -1,69 +1,66 @@
-# Architecture Spec — RuStress 0.1.3 Phase 1 target
+# Architecture Spec — RuStress
 
-> **Phase 1 target (0.1.3) — source of truth.** This spec is amended from the 0.1.2 current-state description. Locked structure: keep the single crate and 8 domains; `cli` becomes binary-only (`mod cli` in `main.rs`); `lib.rs` is a narrow facade (`Config`, `Mode`, `LoadEngine`, `RunController`, `StatsSnapshot`, typed errors from new `core/error.rs`); internals default `pub(crate)`; target additions are `core/error.rs`, `runner/scheduler.rs` (open/closed split), authoritative `core/snapshot.rs` with `measurement_valid`. Sections below that describe 0.1.2 traps (zeroing collector snapshot, `pub mod cli`, unwired constants) are defect descriptions tickets must remove, not accepted design.
+## Intent and scope
 
-- **Status:** Phase 1 target contract (2026-12-12 retro). Spec is the source of truth; seam specs hold per-seam detail.
-- **Seam specs:** `core-config-spec.md`, `runner-scheduling-spec.md`, `metrics-telemetry-spec.md`, `templates-spec.md`, `cli-spec.md`, `tui-spec.md`, `export-dummy-spec.md`.
-- **Decisions:** `docs/adr/000*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/cli-and-sandbox-spec.md`.
+RuStress is one crate publishing a library (`rustress`) and a binary (`rustress`). The binary is a thin shell; the library is the product. This spec fixes module shape, dependency direction, and cross-seam contracts. Per-seam behaviour lives in the seam specs.
 
-## 1. Intent and scope
+Out of scope: sandbox resource ceilings, flag renames, thresholds, and machine-readable summary mode. Those are future work governed by ADRs and `docs/cli-and-sandbox-spec.md`.
 
-RuStress is one crate publishing a library (`rustress`) and a binary (`rustress`). The binary is a thin shell; the library is the product. This spec fixes the module shape, dependency direction, and cross-seam contracts that the seam specs assume.
+## User stories
 
-Out of scope for Phase 1 (0.1.3): sandbox enforcement, flag renames, thresholds, `--json` — all Phase 2 per `docs/cli-and-sandbox-spec.md`. In scope: every F-01–F-44 defect the two tech-lead reports mark Phase 1, plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help/dead headless loop). Where 0.1.2 code contradicts a rule, the audit flags it and Phase 1 tickets close it; specs no longer record defects as accepted behaviour.
+- **US-A1** As a library embedder, I want one validating constructor and typed errors, so that invalid bounds cannot reach the engine.
+- **US-A2** As a maintainer, I want subsystem internals private by default, so refactoring internals cannot silently break embedders.
+- **US-A3** As an operator, I want the binary to be a thin shell over the library, so CLI and library behaviour cannot diverge.
 
-## 2. Module map and dependency direction
+## Behaviour rules
 
-```text
-main.rs ──► cli/ (args, commands) ──► runner/ ──► templates/
-                │                        │  └────► metrics/ ──► core/
-                ├─► tui/ (via controller)│         ▲
-                └─► export/ ◄────────────┘  runner/stats.rs
-dummy/ (standalone axum target; used by tests and the `dummy` subcommand)
-core/  = leaf. Imports nothing from other crate modules except its own files.
-```
+- **AR-1 (MUST)** Dependencies flow Entry → Feature → Leaf. Entry is the binary and `cli/`; features are `runner`, `tui`, `export`, `templates`; leaves are `core` and `metrics`. A leaf MUST NOT import a feature. `core` holds zero subsystem knowledge.
+- **AR-2 (MUST)** `cli` is binary-only, declared in `main.rs`. It MUST NOT appear in the library root. Subsystem internals default to `pub(crate)`; a `pub` item requires a published-API reason.
+- **AR-3 (MUST)** The library root facade exposes only: `Config`, `Mode`, `LoadEngine`, `RunController`, `StatsSnapshot`, `ExperimentResult`, and the typed errors in `core::error`. Embedders reach subsystems through documented modules, never through binary code.
+- **AR-4 (MUST)** Library boundaries return typed `thiserror` errors. `anyhow` appears only in `cli/` and `main.rs`. Enforced mechanically by `scripts/lint-gates.sh`.
+- **AR-5 (MUST)** Every bound is a named constant in `core/constants.rs`, justified by its worst case, wired in code, validated where user-configurable, and covered by a crash-safety test. An unwired constant is a defect (lint gate).
+- **AR-6 (MUST)** Every cache or registry states an entry cap **and** an aggregate byte cap. Worst-case retention is the product of entries, maximum entry size, and owner-map count, stated in the constant comment.
+- **AR-7 (MUST)** One canonical path per operation. A replaced interface is deleted in the same change; no fallback chains inside the crate.
+- **AR-8 (MUST)** Scheduling splits by model: `runner/scheduler.rs` owns both run loops; `runner/engine.rs` owns construction and spawn helpers; `runner/executor.rs` owns per-request execution. No loop logic in `cli/` or `tui/`.
+- **AR-9 (MUST)** Terminal state has exactly one owner (`tui/guard.rs`). No other module touches raw mode, alternate screen, or mouse capture.
+- **AR-10 (SHOULD)** Files split by domain boundary, never by Rust construct. A file over ~600 lines carries a written justification.
+
+## Module map and dependency direction
 
 | Module | Role | May depend on |
 |---|---|---|
-| `core` | `Config`, `Mode`, named constants, `ExperimentResult`, `StatsSnapshot` | std, serde, indexmap only |
-| `metrics` | `StatsCollector`, HDR histogram, `PercentileExt` | `core` types |
-| `templates` | minijinja engine, bounded file cache | `core` constants |
-| `runner` | scheduling, execution, client, ramp, ring, controller, stats glue | `core`, `metrics`, `templates` |
-| `tui` | configurator + dashboard, `TerminalGuard` | `core`, `runner` (controller + snapshot), never executor internals |
-| `export` | CSV/JSON/summary writers | `core`, `runner::result_log` |
-| `dummy` | production axum target server | axum, `core` constants |
-| `cli` | clap parsing, dispatch, headless/report/dummy/tui modes | all of the above (entry layer) |
+| `core` | `Config`, constants, typed errors, `ExperimentResult`, `StatsSnapshot` | std, serde, thiserror only |
+| `metrics` | Collector, sharded HDR histograms | `core` |
+| `templates` | Eager-compiled template engine, bounded file cache | `core` |
+| `runner` | Scheduling, execution, client, ramp, retention ring, controller, stats glue | `core`, `metrics`, `templates` |
+| `tui` | Configurator + dashboard, `TerminalGuard` | `core`, `runner` controller/snapshot only |
+| `export` | CSV/JSON/summary writers | `core`, `runner` result types |
+| `dummy` | Production axum target server | axum, `core` constants |
+| `cli` | Binary-only clap shell and dispatch | library root and subsystem modules |
 
-Rules: Entry (`main`, `cli`) → Feature (`runner`, `tui`, `export`, `templates`) → Leaf (`core`, `metrics`). No feature reaches into another feature's internals; the TUI talks to `RunController` and `StatsSnapshot`, never to `LoadEngine` internals. `lib.rs` re-exports only: `Config`, `Mode`, `ExperimentResult`, `StatsSnapshot`, `LoadEngine`, `RunController`, typed errors. `cli` is declared in `main.rs` only; `StatsCollector` is `pub(crate)`; `core/error.rs` holds `thiserror` enums (`ConfigError`, `TemplateError`, `RunnerError`, `ExportError`).
+## Cross-seam contracts
 
-## 3. Runtime flow (both run modes)
+1. **Config is the only input contract.** Every bound lives in `core/constants.rs` with a `validate()` rule.
+2. **Snapshot is the only output contract.** `StatsSnapshot` sources the TUI, headless summary, and `summary.json`, with `measurement_valid` computed once by its single owner. The retention ring feeds only per-request export files.
+3. **Cancellation is the only stop mechanism.** A `CancellationToken` stops scheduling; admitted in-flight work drains through the barrier. Process signals translate into cancellation plus drain, never into task abandonment as the normal path.
+4. **Target data is untrusted everywhere.** Bodies are streamed and capped, error keys are budgeted, template file paths are bounded by aggregate cache caps and preloaded when literal.
 
-```text
-Cli::parse ─► into_config (CLI over TOML over defaults; process::exit(2) on bad config file/cookie)
-  ├─ dummy subcommand ─► DummyServer::run
-  ├─ report subcommand ─► export readers
-  ├─ url empty + no command ─► tui_mode ─► RunController ─► LoadEngine ─► TerminalGuard + ratatui loop
-  └─ otherwise ─► headless ─► LoadEngine::new (validate) ─► run ─► summary ─► export files
-```
+## Decisions
 
-Engine flow: `LoadEngine::new` validates and pre-builds client + `PreparedRequest` + `TemplateEngine`. Open loop ticks on wall-clock and dispatches through a `try_acquire_owned` semaphore *before* spawn; saturated dispatches increment `dropped_scheduled`. Closed loop spawns `num_users` workers (semaphore unused). Each request: build (clone `PreparedRequest`, render templates if templated) → execute (stream body, count bytes, cap capture) → `StatsCollector::add` + ring push → snapshot frames on a bounded channel (newest wins). End of schedule: drain barrier waits for admitted in-flight work (30s grace), then summaries read `StatsSnapshot` counters directly.
+- **Single crate, domain modules.** Reason: one binary plus library, no workspace build or memory overhead. Rejected: multi-crate workspace.
+- **Bounded memory is architectural.** Any design whose state grows with request count is rejected at design stage.
+- **Measurement validity is architectural.** Any design that can emit latency numbers not describing the target is defective even if the code is correct.
+- **Facade over modules.** Reason: embedders get validated entry points; internals stay refactorable. Rejected: exposing every subsystem type.
 
-## 4. Cross-seam contracts
+Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0003-bounded-memory.md`, `0004-measurement-validity.md`, `0005-single-crate-domain-modules.md`, `0006-terminal-guard-raii.md`, `0007-zero-mock-testing.md`.
 
-1. **Config is the only input contract.** Every bound lives in `core/constants.rs` with a `validate()` rule (observed exceptions: audit F-04, F-07).
-2. **Snapshot is the only output contract.** `StatsSnapshot` fields source the TUI, the headless summary, and `summary.json`. The retention ring feeds only per-request export files. (Observed trap: direct `StatsCollector::snapshot` zeroes run fields — audit F-09.)
-3. **Cancellation is the only stop mechanism.** `CancellationToken` checked at loop boundaries; TUI quit cancels then drains before teardown.
-4. **Target data is untrusted everywhere.** Bodies streamed/capped, error keys bounded, template paths unconfined (observed — audit F-08).
-5. **Terminal state has exactly one owner.** `TerminalGuard` in `tui/guard.rs`; no other module touches raw mode/alternate screen/mouse capture (structural test enforces).
+## Verification
 
-## 5. Decisions embodied (see ADRs)
+- Dependency direction and terminal ownership: structural tests plus `scripts/lint-gates.sh`.
+- Facade behaviour: public-API tests at the library root.
+- Bounds: crash-safety tests per bound (see `testing-governance.md`).
 
-Single-crate domain modules (ADR-0005); bounded memory by construction (ADR-0003); measurement validity over apparent success (ADR-0004); RAII terminal guard (ADR-0006); zero-mock testing against the real dummy server (ADR-0007).
+## Open questions
 
-## 6. Phase 1 structural targets (supersedes 0.1.2 tensions)
-
-- Zero dead constants: every bound in `core/constants.rs` is wired with a `validate()` rule and a crash-safety test, or deleted (`MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `DEFAULT_THINK_TIME_MS` deleted; `MAX_DRAINED_BODY_BYTES` enforced in the executor).
-- No bypass APIs: `execute_str` is bounded by the compiled-template cap; collector `snapshot()` is `pub(crate)` and never zeroes run fields.
-- TUI controls tell the truth or are removed (`+/-`, global `1`/`2` removed in Phase 1; real steering is Phase 2).
-- Typed `thiserror` errors cross the library boundary; `anyhow` stays in `cli/` and `main.rs` only.
-- Hot path: `Arc<PreparedRequest>` + `bytes::Bytes`, eager template compile, optional `ResultLog`, lock-minimal aggregation (sharded histograms / atomic status array) proven by `--release` benches.
+- Sandbox enforcement mechanism and semantics (ADR-0001, Phase 2).
+- Real-time steering of a running load from the TUI (currently observation only).
