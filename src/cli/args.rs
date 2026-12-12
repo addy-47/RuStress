@@ -2,6 +2,51 @@ use clap::{Parser, Subcommand};
 use rustress::core::config::{Config, Mode};
 use rustress::core::constants::VERSION;
 
+/// Typed parser-layer errors. The parser never exits the process; `main`
+/// prints the message on stderr and exits 2.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error("{0}")]
+    Config(String),
+    #[error("invalid -H header '{0}': expected 'Key: Value' (missing ':')")]
+    InvalidHeader(String),
+    #[error("{0}")]
+    InvalidCookie(String),
+}
+
+/// True when ANSI colour may be emitted: the destination is a terminal and
+/// `NO_COLOR` is not set.
+pub fn ansi_allowed(is_terminal: bool) -> bool {
+    is_terminal && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Remove ANSI escape sequences from `text`.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 const HELP_BANNER: &str = concat!(
     "\x1b[38;2;196;248;245m██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗\x1b[0m\n",
     "\x1b[38;2;173;226;224m██╔══██╗██║   ██║██╔════╝╚══██╔══╝██╔══██╗██╔════╝██╔════╝\x1b[0m\n",
@@ -35,6 +80,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub url: Option<String>,
 
+    /// Shell command to execute instead of HTTP requests (script mode)
+    #[arg(long = "command")]
+    pub script_command: Option<String>,
+
     /// HTTP method
     #[arg(short, long)]
     pub method: Option<String>,
@@ -46,7 +95,7 @@ pub struct Cli {
     /// Target RPS (open loop)
     ///
     /// Default 100; maximum 1000000. Must be greater than 0 in RPS mode.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "users")]
     pub rate: Option<u32>,
 
     /// Number of virtual users (closed loop)
@@ -54,6 +103,10 @@ pub struct Cli {
     /// Default 10; maximum 100000. Must be greater than 0 in Users mode.
     #[arg(short = 'n', long)]
     pub users: Option<u32>,
+
+    /// Think time between iterations in milliseconds (closed loop)
+    #[arg(long = "think-time")]
+    pub think_time: Option<u64>,
 
     /// Test duration in seconds
     ///
@@ -153,16 +206,10 @@ pub enum Commands {
 
 impl Cli {
     /// Load config from file if specified, then override with CLI flags.
-    pub fn build_config(&self) -> Config {
+    pub fn build_config(&self) -> Result<Config, CliError> {
         // Start with defaults or load from file
         let mut cfg = match self.config {
-            Some(ref path) => match load_config_file(path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                }
-            },
+            Some(ref path) => load_config_file(path)?,
             None => Config::default(),
         };
 
@@ -185,12 +232,19 @@ impl Cli {
             cfg.out_prefix = Some(out.clone());
         }
 
+        if let Some(ref command) = self.script_command {
+            cfg.command = Some(command.clone());
+        }
         if let Some(rate) = self.rate {
             cfg.target_rps = rate;
+            cfg.mode = Mode::Rps;
         }
         if let Some(users) = self.users {
             cfg.num_users = users;
             cfg.mode = Mode::Users;
+        }
+        if let Some(think_time) = self.think_time {
+            cfg.think_time_ms = think_time;
         }
         if let Some(dur) = self.duration {
             cfg.steady_dur_secs = dur;
@@ -214,10 +268,15 @@ impl Cli {
             cfg.pool_idle_timeout_secs = t;
         }
 
-        // Parse headers. A header without ':' used to be silently ignored, so
-        // an auth header could vanish while the run reported a clean config.
+        // Parse headers. A header without ':' is a hard error, never a
+        // silently dropped header.
         for h in &self.header {
-            let (key, value) = h.split_once(':').unwrap_or((h.as_str(), ""));
+            let Some((key, value)) = h.split_once(':') else {
+                return Err(CliError::InvalidHeader(h.clone()));
+            };
+            if key.trim().is_empty() {
+                return Err(CliError::InvalidHeader(h.clone()));
+            }
             cfg.headers
                 .insert(key.trim().to_string(), value.trim().to_string());
         }
@@ -228,20 +287,15 @@ impl Cli {
         if !self.cookie.is_empty() {
             let mut pairs = Vec::new();
             for raw in &self.cookie {
-                match parse_cookie_header(raw) {
-                    Ok(mut parsed) => pairs.append(&mut parsed),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(2);
-                    }
-                }
+                let mut parsed = parse_cookie_header(raw)?;
+                pairs.append(&mut parsed);
             }
             cfg.headers
                 .retain(|name, _| !name.eq_ignore_ascii_case("cookie"));
             cfg.headers.insert("Cookie".to_string(), pairs.join("; "));
         }
 
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -249,31 +303,39 @@ impl Cli {
 ///
 /// `split_once('=')` is deliberate: a base64 value such as `abc==` keeps its
 /// padding. Invalid pairs are errors, never silently skipped.
-fn parse_cookie_header(raw: &str) -> anyhow::Result<Vec<String>> {
+fn parse_cookie_header(raw: &str) -> Result<Vec<String>, CliError> {
     let mut pairs = Vec::new();
     for segment in raw.split(';') {
         let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
-        let (name, value) = segment
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("invalid --cookie '{raw}': expected name=value"))?;
+        let Some((name, value)) = segment.split_once('=') else {
+            return Err(CliError::InvalidCookie(format!(
+                "invalid --cookie '{raw}': expected name=value"
+            )));
+        };
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() || value.is_empty() {
-            anyhow::bail!("invalid --cookie '{raw}': a pair needs a name and a value");
+            return Err(CliError::InvalidCookie(format!(
+                "invalid --cookie '{raw}': a pair needs a name and a value"
+            )));
         }
         if name.contains('\r')
             || name.contains('\n')
             || value.contains('\r')
             || value.contains('\n')
         {
-            anyhow::bail!("invalid --cookie '{raw}': control characters are not allowed");
+            return Err(CliError::InvalidCookie(format!(
+                "invalid --cookie '{raw}': control characters are not allowed"
+            )));
         }
         pairs.push(format!("{name}={value}"));
     }
     if pairs.is_empty() {
-        anyhow::bail!("invalid --cookie '{raw}': no name=value pairs");
+        return Err(CliError::InvalidCookie(format!(
+            "invalid --cookie '{raw}': no name=value pairs"
+        )));
     }
     Ok(pairs)
 }
@@ -283,16 +345,21 @@ fn parse_cookie_header(raw: &str) -> anyhow::Result<Vec<String>> {
 /// A missing or malformed file is an error, not a warning. Falling back to
 /// defaults produces an empty `url`, which silently routes the run into the
 /// interactive TUI instead of reporting the typo.
-fn load_config_file(path: &str) -> anyhow::Result<Config> {
+fn load_config_file(path: &str) -> Result<Config, CliError> {
     let contents = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("failed to read config file '{path}': {e}"))?;
+        .map_err(|e| CliError::Config(format!("failed to read config file '{path}': {e}")))?;
     toml::from_str::<Config>(&contents)
-        .map_err(|e| anyhow::anyhow!("failed to parse config file '{path}': {e}"))
+        .map_err(|e| CliError::Config(format!("failed to parse config file '{path}': {e}")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cookie_header;
+    use super::{parse_cookie_header, strip_ansi};
+
+    #[test]
+    fn ansi_sequences_are_stripped() {
+        assert_eq!(strip_ansi("\x1b[1mhi\x1b[0m"), "hi");
+    }
 
     #[test]
     fn a_cookie_value_may_hold_several_pairs() {

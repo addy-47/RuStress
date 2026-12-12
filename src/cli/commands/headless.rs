@@ -20,29 +20,32 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // spawned: on Unix, `signal()` installs the handler at creation, so a
     // signal arriving during startup is captured, not fatal.
     let mut shutdown_signals = ShutdownSignals::new();
-    // The banner carries ANSI colour codes. Piping stdout into a log is a
-    // non-TTY, so it is suppressed there even without --quiet. The preamble
-    // is plain text and is removed only by --quiet.
-    if !quiet && std::io::stdout().is_terminal() {
-        println!("{}", rustress::tui::banner());
-    }
+    // Banner and preamble are diagnostics: they go to stderr so stdout
+    // carries only the final summary. ANSI colour is stripped when stdout
+    // is not a TTY or NO_COLOR is set.
     if !quiet {
-        println!("  URL:          {}", cfg.url);
-        println!("  Method:       {}", cfg.method);
-        println!("  Mode:         {:?}", cfg.mode);
-        if cfg.mode == rustress::core::config::Mode::Rps {
-            println!("  Target RPS:   {}", cfg.target_rps);
+        let banner = rustress::tui::banner();
+        if crate::cli::args::ansi_allowed(std::io::stdout().is_terminal()) {
+            eprintln!("{banner}");
         } else {
-            println!("  Users:        {}", cfg.num_users);
+            eprintln!("{}", crate::cli::args::strip_ansi(&banner));
         }
-        println!("  Duration:     {}s", cfg.steady_dur_secs);
+        eprintln!("  URL:          {}", cfg.url);
+        eprintln!("  Method:       {}", cfg.method);
+        eprintln!("  Mode:         {:?}", cfg.mode);
+        if cfg.mode == rustress::core::config::Mode::Rps {
+            eprintln!("  Target RPS:   {}", cfg.target_rps);
+        } else {
+            eprintln!("  Users:        {}", cfg.num_users);
+        }
+        eprintln!("  Duration:     {}s", cfg.steady_dur_secs);
         if cfg.ramp_up_secs > 0 {
-            println!("  Ramp Up:      {}s", cfg.ramp_up_secs);
+            eprintln!("  Ramp Up:      {}s", cfg.ramp_up_secs);
         }
         if cfg.ramp_down_secs > 0 {
-            println!("  Ramp Down:    {}s", cfg.ramp_down_secs);
+            eprintln!("  Ramp Down:    {}s", cfg.ramp_down_secs);
         }
-        println!();
+        eprintln!();
     }
 
     let (tx, rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
@@ -150,7 +153,7 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
 
     pb.finish_with_message("Complete");
     if !quiet {
-        println!();
+        eprintln!();
     }
 
     // Print summary from the authoritative counters. Never gated by `quiet`.

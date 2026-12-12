@@ -1,5 +1,7 @@
 mod cli;
 
+use std::io::IsTerminal;
+
 use anyhow::Result;
 use clap::Parser;
 use rustress::RunnerError;
@@ -8,18 +10,60 @@ use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
 use cli::commands;
 use cli::{Cli, Commands};
 
+/// Parse arguments, rendering clap errors ourselves so ANSI is stripped
+/// when the destination is not a TTY or `NO_COLOR` is set.
+fn parse_cli() -> Cli {
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let use_stderr = err.use_stderr();
+            let is_terminal = if use_stderr {
+                std::io::stderr().is_terminal()
+            } else {
+                std::io::stdout().is_terminal()
+            };
+            let raw = err.render().ansi().to_string();
+            let text = if cli::args::ansi_allowed(is_terminal) {
+                raw
+            } else {
+                cli::args::strip_ansi(&raw)
+            };
+            if use_stderr {
+                eprint!("{text}");
+            } else {
+                print!("{text}");
+            }
+            std::process::exit(err.exit_code());
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = parse_cli();
 
     let result = match cli.command {
         Some(Commands::Dummy { port }) => commands::dummy::run(port).await,
         Some(Commands::Report { input }) => commands::report::run(&input),
         None => {
             let quiet = cli.quiet;
-            let cfg = cli.build_config();
+            let cfg = match cli.build_config() {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(2);
+                }
+            };
 
             if cfg.url.is_empty() && cfg.command.is_none() {
+                if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                    eprintln!(
+                        "error: the interactive TUI requires a TTY on both stdin and stdout.\n\
+                         usage: rustress --url <URL> [--rate N | --users N] [--duration S]\n\
+                         Run `rustress --help` for all flags."
+                    );
+                    std::process::exit(2);
+                }
                 commands::tui_mode::run_tui(cfg).await
             } else {
                 commands::headless::run_headless(cfg, quiet).await
