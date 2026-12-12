@@ -9,23 +9,23 @@ Upstream `backend-contracts.md` assumes a server: versioned `/api/<service>/v1` 
 ## 1. Public library contract
 
 - The crate publishes `rustress::` (lib) + `rustress` (bin). Public surface = `src/lib.rs` re-exports (`Config`, `Mode`, `ExperimentResult`, `StatsSnapshot`, `LoadEngine`) plus documented subsystem modules.
-- Constructors validate: `LoadEngine::new` runs `Config::validate`. Library embedders must not be able to bypass bounds.
+- Constructors validate: `LoadEngine::new` runs `Config::validate`. Library embedders must not be able to bypass bounds. `Config::default()` stays valid-or-rejected at construction; `total_duration()` uses checked or saturating arithmetic, never bare `+` on untrusted `u64`.
 - Errors are typed (`thiserror`) at the library boundary; `anyhow` context is CLI-layer only. No `.unwrap()`/`.expect()` in production paths except invariants enforced at construction from compile-time constants. No `let _ = fallible()`.
 
 ## 2. Config contract
 
-- `Config` is the wire shape for TOML config files (serde). Field renames/removals need `#[serde(alias)]` and a changelog entry — user config files are a persisted contract.
+- `Config` is the wire shape for TOML config files (serde) with `#[serde(deny_unknown_fields)]`. A typo key fails loudly; silent defaults are a defect. Field renames/removals need `#[serde(alias)]` and a changelog entry — user config files are a persisted contract.
 - Precedence: CLI > env > config file > defaults (`cli-and-tui.md` §3). A named-but-unreadable config file is a hard error, never silent defaults.
 - Every bounds-bearing field has a named constant, a justified value, and a `validate()` rule (`architecture-invariants.md` §3).
 
 ## 3. Report contract
 
-- Outputs: `<prefix>_<timestamp>.csv` (sample window from the bounded ring), `.json`, and `_summary.json` (authoritative `StatsSnapshot` counters + `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`).
+- Outputs: `<prefix>_<timestamp>.csv` (sample window from the bounded ring), `.json`, and `_summary.json` (authoritative `StatsSnapshot` counters + `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, `schema_version: 1`, bytes, means, status and error breakdowns). `measurement_valid` lives on `StatsSnapshot`; exporters read it, never recompute it.
 - Totals come from counters, never from the ring (`telemetry-seams.md` §1). Schema changes are versioned and announced; adding fields is compatible, renaming/removing is breaking.
 
 ## 4. Dummy server contract
 
-`src/dummy/` is production code: a real axum server tests stand up on real sockets. Routes: `/fast`, `/medium`, `/slow`, `/spike`, `/error`, `/random`, `/big`, `/big-ok`, `/sized?bytes=N` (query parameter, not path — host `matchit` cache quirk, see `docs/recent_work.md`). Missing fixture behaviour ⇒ add a real route, never a mock (`testing-governance.md`).
+`src/dummy/` is production code: a real axum server tests stand up on real sockets. Routes: `/fast`, `/medium`, `/slow`, `/spike`, `/error`, `/big`, `/big-ok`, `/sized?bytes=N` (query parameter, not path — host `matchit` cache quirk, see `docs/recent_work.md`). `/random` does not exist; remove it from docs on sight. Dummy binds loopback by default; a non-loopback bind needs an explicit opt-in flag. Missing fixture behaviour ⇒ add a real route, never a mock (`testing-governance.md`).
 
 ## 5. Breaking changes
 

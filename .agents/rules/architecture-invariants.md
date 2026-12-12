@@ -38,3 +38,16 @@ One canonical path per operation. When replacing an interface, delete the old pa
 2. **Measurement validity is architectural.** Any design that can emit latency numbers not describing the target is defective even if the code is correct.
 
 See `load-testing-domain.md` and `telemetry-seams.md`.
+
+## 6. Phase 1 structural gates (2026-12-12 retro)
+
+The 0.1.2 audit (`docs/0.1.2-spec-vs-rules-audit.md`, F-01–F-44) plus source review found defects that prose rules alone missed. These gates are checkable:
+
+1. **Aggregate bounds, not per-entry bounds.** Every cache or registry states entry cap **and** aggregate byte cap. Worst case = entries × max entry × maps. State that number in the constant comment. Template cache: one 256-entry cap and one 64 MiB aggregate cap shared across both maps; compiled templates cap at 256.
+2. **Zero dead constants.** Every constant in `core/constants.rs` is wired or deleted in the same change. Review greps each constant name in `src/`.
+3. **Narrow crate surface.** `cli` is binary-only (`mod cli` in `main.rs`, never `pub mod cli` in `lib.rs`). Internals default `pub(crate)`; `pub` needs a published-API reason. `StatsCollector` is `pub(crate)`.
+4. **One snapshot owner.** Run counters (`inflight`, `dropped_scheduled`, `dropped_results`) and `measurement_valid` live with the collector that produces `StatsSnapshot`. No public method returns zeroed run fields.
+5. **No split-brain validity.** Validity is computed once, stored on the snapshot, and read by TUI, headless, and exporters.
+6. **Scheduler split before growth.** Open-loop and closed-loop scheduling split (`runner/scheduler.rs`) before new modes are added.
+
+Completion criterion: each gate has a grep, a test, or a compile-time shape proving it. Prose alone fails this section.

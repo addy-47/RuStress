@@ -38,6 +38,7 @@ These exist because the tool OOM'd its author's machine. Every bound needs a tes
 - Memory scaling: identical concurrency, different request counts ⇒ same peak RSS (positive control proves the `/proc` probe can see retention).
 - Concurrency ceiling high-water mark + `dropped_scheduled > 0` under saturation.
 - Terminal restoration is structural: grep-assert terminal calls exist only in `tui/guard.rs`; no profile sets `panic`.
+- Phase 1 crash-safety additions (0.1.3): signal teardown seam (SIGINT/SIGTERM handler breaks loop and drains — structural grep plus cancellation-token proxy test); `MAX_DRAINED_BODY_BYTES` enforcement on a >8 MiB/streamed body (dummy `/sized` or infinite route); aggregate template-cache byte cap; fast `run_rps` cancellation at low RPS (0.05 RPS must cancel in well under one period); exit `1` on a shed run; `deny_unknown_fields` TOML rejection; checked `total_duration()` at `u64` extremes. Each carries a `MUTANT:` intent line and mutation proof (§5) before its ticket closes.
 
 **Hazard:** the `/big`-route memory tests allocate hundreds of MB and are `#[ignore]`d locally by design. Run explicitly: `cargo test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]` — that decision belongs to the person at the keyboard. CI runs them on a disposable runner.
 
@@ -52,3 +53,7 @@ These exist because the tool OOM'd its author's machine. Every bound needs a tes
 Construction (`create-test` skill: entry seam + False-Green table) → execution (`qa` skill: evidence against pre-stated criteria) → mutation proof (`mutate` skill: seed the defect, suite goes red, revert, green). Seven mutations seeded so far all went red (percentile scale, `content_length`, unbounded ring, dropped `validate()`, config erasure, error-key budget, always-truncate). An unmutated crash-safety test is a comment, not a guard.
 
 Roles: Test Engineer produces evidence; QA Engineer audits and gates. Neither approves its own work (`.agents/roles/`).
+
+## 6. Phase 1 test-first pipeline (retro, 2026-12-12)
+
+Per ticket: Test Engineer audits existing tests against `create-test`, fixes false-greens, writes new seam tests, publishes baseline → Backend Engineer implements → Reviewer signs off → Architect verifies. Test Engineer never edits `src/`; Backend Engineer never edits `tests/` in the same ticket. One incremental commit per ticket, made by the subagent that owns the change. A test that mirrored 0.1.2 broken behaviour (e.g. exit `0` on shed runs, `Latency` label on service time) is rewritten against the Phase 1 spec, not deleted to get green.

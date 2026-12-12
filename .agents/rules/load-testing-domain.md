@@ -13,7 +13,7 @@ RuStress speaks the industry vocabulary below. Where a RuStress name differs fro
 | **Open model / arrival rate** | Iterations start on a wall-clock schedule, independent of completions. Decouples offered load from target response time. | RPS mode (`--rate`, `Config::target_rps`, `Mode::Rps`) |
 | **Closed model / virtual users (VUs)** | A fixed pool of workers; next iteration starts only after the previous finishes (+ think time). Offered load falls as the target slows. | Users mode (`--users`/`-n`, `num_users`, `Mode::Users`) |
 | **Iteration** | One execution of the script/request by a VU (k6). | One HTTP request execution |
-| **Think time** | Pause between a VU's iterations. | `think_time_ms` (config file only today; gap: no CLI flag) |
+| **Think time** | Pause between a VU's iterations. | `think_time_ms`, default `0`, cap `MAX_THINK_TIME_MS` (300 000), exposed as `--think-time` (Phase 1 closes the CLI gap) |
 | **Coordinated omission** | Closed-model bias: when the target stalls, scheduled work is never sent and its long latencies never sampled, so percentiles look healthy while users queue. Named by Gil Tene. | Open mode must drop-and-count on saturation, never queue (§3) |
 | **Dropped iterations** | Open-model iterations that could not start (k6). | `dropped_scheduled` — must be surfaced in TUI and headless summary |
 
@@ -46,7 +46,7 @@ Decision (your call, ADR-0002): 0.1.3 **may rename**. Rules for the rename:
 
 1. New canonical names use industry terms (`--vus` alongside/then replacing `--users`; `--arrival-rate` documented as the open-model name for `--rate`; duration flags accept `30s`/`2m`).
 2. Old names keep working as visible aliases for one minor release with a deprecation note; config-file keys keep serde aliases. Removal happens in a later minor with a changelog entry — never silently.
-3. Every flag that exists in `Config` is exposed on the CLI (current gaps: `think_time_ms`; `max_concurrency` landed in 0.1.2).
+3. Every flag that exists in `Config` is exposed on the CLI (`think_time_ms` via `--think-time` and script mode via `--command` land in Phase 1). `--rate` and `--users` conflict (clap `conflicts_with`); `--rate` forces `Mode::Rps` exactly as `--users` forces `Mode::Users`. `-H` without `:` exits `2`, never silently drops the header.
 4. A flag whose value is a bound (concurrency, pool, timeout, sandbox ceilings) must state its default, its maximum, and its memory consequence in `--help` (see `DEFAULT_MAX_CONCURRENCY` docs).
 5. Units in names where ambiguity is possible (`--timeout` seconds today → duration parsing must keep seconds valid).
 

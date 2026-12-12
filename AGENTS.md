@@ -13,7 +13,7 @@
 | :--- | :--- |
 | `PRODUCT.md` | Living brief: tier, CUJs, 0.x rename policy (ADR-0002) |
 | `docs/adr/` | Decisions. 0001 sandbox, 0002 flag terminology. New behaviour needs an ADR first. |
-| `docs/specs/` | Behavioural contracts for current code. Current: `architecture-spec.md` |
+| `docs/specs/` | Behavioural contracts. Target 0.1.3 Phase 1 specs are the source of truth. Code conforms to specs. |
 | `work_log.md` | Append-only session ledger |
 | `.agents/rules/` | Calibrated invariants (index: `rules/README.md`). Load matching file before acting. |
 | `.agents/roles/`, `.agents/skills/` | Role ownership; procedures (incl. project `rustress` skill) |
@@ -64,3 +64,6 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 - **Sandbox (ADR-0001, 0.1.3):** OS limits apply to a child worker under a supervisor — never `rlimit` the terminal-owning process; `RLIMIT_RSS` is unenforced on Linux.
 - **Host quirk:** local crates.io cache `matchit-0.7.3` uses `:name` route syntax; axum `{param}` routes 404 here. `/sized` uses a query param. Re-verify cache before debugging routes.
 - **Zero mocks.** Real `DummyServer`, real sockets, real tempfiles (`testing-governance.md`).
+- **Phase 1 (0.1.3) workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files. Tickets: `.scratch/phase1-hardening/issues/`.
+- **Specs are source of truth.** A spec/code mismatch is a code defect until an ADR changes the spec. Never edit a spec to mirror a defect.
+- **Mechanical gates catch rule drift:** grep for `expect(`, `let _ =`, dead constants, and `pub mod cli` in review. See `.agents/rules/stack-conventions.md` §6.

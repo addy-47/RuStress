@@ -13,11 +13,13 @@ description: Metrics and telemetry rules for RuStress — authoritative counters
 ## 2. Validity signalling
 
 - `dropped_scheduled > 0` ⇒ run is measurement-invalid. Surface in TUI (`render_shed_notice`) and headless summary. `--quiet` never suppresses it (`cli-and-tui.md` §1).
-- `summary.json` carries `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`. Report consumers branch on these, never on recomputed ring contents.
+- `measurement_valid: bool` is a field on `StatsSnapshot`, set once by the single snapshot owner (F-09/F-11). Exporters and headless read it; nobody recomputes it. A shed run exits `1` (`cli-and-tui.md` §2).
+- `summary.json` carries `schema_version: 1`, `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, bytes, means, `status_codes`, `error_counts`. Report consumers branch on these, never on recomputed ring contents.
 
 ## 3. Honest accounting
 
-- Status and transport error are recorded independently: a known status lands in `status_codes` even when the body stream failed; a mid-body error counts as failure, never success.
+- Status and transport error are recorded independently: a known status lands in `status_codes` even when the body stream failed; a mid-body error counts as failure, never success. Success derives defensively: `result.success && result.error.is_none()` (F-10).
+- Percentiles in a snapshot read under **one** histogram lock; torn snapshots (separate lock per percentile) are a defect (F-23). Headless labels service-time percentiles `Service Time`, never `Latency` (F-11). Truncated samples append the marker; `MAX_SAMPLE_CHARS` lives in `core/constants.rs` (F-24).
 - Bytes counted from the stream (`Response::chunk()`), never `content_length()`.
 - Evictions from the ring, error-key overflow (`(other)` bucket), and body truncation (`TRUNCATION_MARKER`, 2 KB capture cap) are counted and reported — never hidden, never silently dropped.
 

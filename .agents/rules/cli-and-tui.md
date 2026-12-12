@@ -9,7 +9,7 @@ Calibration of the upstream `cli-and-tui` rule against this repo. Check `PRODUCT
 ## 1. Stream separation
 
 - **stdout = primary output only.** Headless summaries and `--json`-style results go to stdout. Banners, progress bars, and diagnostics go to stderr or are suppressed by `--quiet`/`--no-progress`.
-- **TTY-aware output is mandatory.** ANSI colour, the help banner (`src/cli/args.rs`), and spinners must disable when stdout is not a TTY. **Known gap (0.1.3):** `NO_COLOR` support and a stable `--json` summary mode are not implemented yet — see `docs/future/cli-and-sandbox-spec.md`. Do not add new coloured stdout output until this lands.
+- **TTY-aware output is mandatory.** ANSI colour, the help banner (`src/cli/args.rs`), and spinners must disable when stdout is not a TTY or `NO_COLOR` is set. Headless banner and preamble go to stderr. **Deferred (Phase 2, not Phase 1):** stable `--json` summary mode — see `docs/future/cli-and-sandbox-spec.md`. Do not add new coloured stdout output.
 - **Never suppress the validity signal.** `--quiet` suppresses chrome, never the final summary or the `MEASUREMENT INVALID` / shed-requests warning.
 
 ## 2. Exit codes (target contract)
@@ -17,11 +17,11 @@ Calibration of the upstream `cli-and-tui` rule against this repo. Check `PRODUCT
 | Code | Meaning in RuStress |
 |---|---|
 | `0` | Run completed; measurement valid |
-| `1` | Runtime/network/operational failure |
+| `1` | Runtime failure **or** `dropped_scheduled > 0` (measurement invalid) |
 | `2` | Invalid flags, missing required arguments, malformed or unreadable config |
-| `130` | User interruption (SIGINT/Ctrl+C) after drain |
+| `130` | SIGINT/SIGTERM after drain |
 
-Current code exits `2` from `Cli::into_config` for config/cookie errors. **Known gap:** a shed-saturated run and a sandbox-aborted run (ADR-0001) need distinct, documented codes in 0.1.3; do not invent new codes ad hoc.
+Phase 1 wires this table in code. A shed run exiting `0` is a P1 defect (F-12). `Cli::into_config` returns `Result<_, CliError>`; the parser layer never calls `process::exit` deep inside itself.
 
 ## 3. Config precedence
 
@@ -39,6 +39,9 @@ Canonical order: **CLI flags > environment > config file > built-in defaults.**
 ## 5. Terminal safety (P0, this repo)
 
 - All terminal takeover lives behind `tui::TerminalGuard` (`enable_raw_mode`, alternate screen, mouse capture). Teardown is in `Drop` — `?`, panic, early return, and SIGINT must all restore the terminal.
+- **Process signals are a P0 path, not a key event (F-01).** One shared async `shutdown_signal()` helper (`ctrl_c` + Unix `SIGTERM`) races the TUI loop and the headless monitor loop. On signal: break loop, join input task, drain via controller shutdown, exit `130`. Review greps for this helper in `tui/app.rs`, `headless.rs`, and `main.rs`. A future `sleep_until` in the scheduler selects against cancellation the same way — no unguarded long sleeps.
+- TUI launch requires both stdin and stdout TTY. Non-TTY with no URL/command prints a usage hint to stderr and exits `2`. Banner text strips ANSI when stdout is not a TTY or `NO_COLOR` is set.
+- TUI controls speak truth: global `1`/`2` and display-only `+/-` are removed (F-32, F-35); form fields accept all digits; `Esc` quits from Dashboard; `Ctrl+R` refreshes dashboard config from the new run; `get_config()` preserves CLI timeout/concurrency/pool values.
 - `panic = "abort"` is banned in every profile (skips `Drop`). Headless mode never touches the terminal. The render/input loop must never block on network or worker tasks.
 - A process-level kill (sandbox/`rlimit`, ADR-0001) must never be able to skip the guard: enforced limits apply to a child worker, never to the terminal-owning supervisor in the same process.
 

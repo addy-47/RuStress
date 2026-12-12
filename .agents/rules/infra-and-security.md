@@ -18,9 +18,9 @@ A load generator points at servers it does not control. Assume every response is
 
 | Surface | Rule |
 |---|---|
-| Response bodies | Streamed, counted, never materialised; capture capped (2KB) with explicit truncation marker |
+| Response bodies | Streamed, counted, never materialised; capture capped (2KB) with explicit truncation marker; drain stops at `MAX_DRAINED_BODY_BYTES` (8 MiB) and drops the response, closing the keep-alive socket (F-06) |
 | Error text | Key space capped (64) + overflow bucket; a unique string per request must not grow a map |
-| Template files | Paths may be target-influenced (`{{ read_file(...) }}`); cache capped (256 files, 64MB/file) |
+| Template files | Paths may be target-influenced (`{{ read_file(...) }}`); cache capped by **aggregate bytes** (256 entries shared, 64 MiB total across both maps — see `architecture-invariants.md` §6) |
 | URLs/headers | Validated at construction; control characters rejected (`--cookie` parser is the model) |
 | Anything per-request | Bounded by a named constant (§3 of `architecture-invariants.md`) or it does not ship |
 
@@ -29,7 +29,8 @@ A load generator points at servers it does not control. Assume every response is
 Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. The 0.1.3 decision (your pick over the recommended watchdog): OS-enforced `rlimit` on a **child worker process** under a terminal-owning supervisor — see ADR-0001 and `docs/future/cli-and-sandbox-spec.md`. Hard invariants:
 
 - A limit kill must never skip terminal restoration (`cli-and-tui.md` §5). Never `rlimit` the supervisor process itself.
-- `RLIMIT_RSS` is unenforced on modern Linux; use `RLIMIT_AS` (+ CPU time) on the child and say so in `--help`.
+- `RLIMIT_RSS` is unenforced on modern Linux. **`RLIMIT_AS` is not an RSS proxy:** it caps virtual address space, and a threaded Rust/Tokio binary reserves large virtual arenas at startup, so a fudge factor either panics the child with `ENOMEM` at ~20 MB RSS or protects nothing (tech-lead review of ADR-0001). Phase 2 design: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `safe-cargo.sh` mechanism) as primary; in-process RSS watchdog (`/proc/self/statm`, graceful cancel + drain) as library fallback; `RLIMIT_CPU` on the child (CPU limits are accurate).
+- Host protection (above) and target protection (error-rate/latency circuit breaker, k6 `abortOnFail` style) are separate concepts. Never merge them into one flag.
 - Library embedders get the in-process watchdog path; the supervisor pattern is a binary concern.
 
 ## 4. Secrets
