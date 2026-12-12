@@ -14,7 +14,7 @@
 
 **Verify:** CLI tests assert stderr/stdout separation, conflict exit 2, `-H` exit 2, help strings; non-TTY TUI launch exits 2 with usage on stderr. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `into_config() -> Result<_, CliError>`
-- [ ] Environment precedence tier: deferred to Phase 2, documented in spec
+- [x] `into_config() -> Result<_, CliError>`
+- [x] Environment precedence tier: deferred to Phase 2, documented in spec

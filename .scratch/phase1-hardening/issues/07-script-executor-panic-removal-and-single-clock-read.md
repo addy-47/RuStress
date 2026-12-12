@@ -14,8 +14,8 @@
 
 **Verify:** Seam tests: script with large stderr keeps one marker and stays within cap; missing-stdout path errors instead of panicking. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `expect()` replaced with `io::Error::other` propagation
-- [ ] Redundant second truncation deleted
-- [ ] Single finished-instant per request in all three paths
+- [x] `expect()` replaced with `io::Error::other` propagation
+- [x] Redundant second truncation deleted
+- [x] Single finished-instant per request in all three paths

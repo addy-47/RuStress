@@ -94,15 +94,17 @@ Common options: `--ramp-up` / `--ramp-down` (seconds) linearly raise and lower t
 | `--max-concurrency <N>` | Maximum in-flight requests in open-loop mode (default 128). This is the dominant memory term; see [Memory behaviour](#memory-behaviour). |
 | `--pool-max-idle-per-host <N>` | Idle connections retained per host after requests finish (default 64). Bounds retained sockets, not in-flight requests. |
 | `--pool-idle-timeout <SECS>` | Seconds an idle connection is kept warm (default 64). |
-| `--config <PATH>` | TOML config file. Explicit CLI flags override file values. |
+| `--config <PATH>` | TOML config file. Explicit CLI flags override file values. Unknown keys are rejected. |
+| `--think-time <MS>` | Pause between closed-loop iterations (default 0, maximum 300000). |
+| `--command <CMD>` | Run a shell command per iteration instead of an HTTP request. Command takes precedence over `--url`. |
 | `--out <PREFIX>` | Report file prefix. |
 
 Subcommands:
 
-- `rustress dummy [--port <N>]` — built-in test target (default port 8080). Routes: `/fast` (10–50 ms jitter), `/medium` (100–300 ms), `/slow` (1–2 s), `/spike` (mostly 20 ms, some 2 s), `/error` (mixed 200/429/500), `/big` and `/big-ok` (8 MB bodies), `/sized?bytes=N` (exactly `N`-byte 500 body).
+- `rustress dummy [--port <N>] [--bind <ADDR>]` — built-in test target (default `127.0.0.1:8080`; non-loopback binds require explicit `--bind`). Routes: `/fast` (10–50 ms jitter), `/medium` (100–300 ms), `/slow` (1–2 s), `/spike` (mostly 20 ms, some 2 s), `/error` (mixed 200/429/500), `/big` and `/big-ok` (8 MB bodies), `/sized?bytes=N` (exactly `N`-byte 500 body).
 - `rustress report --input <FILE>` — print a consolidated summary of an existing CSV/JSON report.
 
-Exit codes: `0` run completed; `2` invalid flags or unreadable configuration.
+Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration; `130` interrupted by SIGINT/SIGTERM after draining in-flight work.
 
 ## Templating
 

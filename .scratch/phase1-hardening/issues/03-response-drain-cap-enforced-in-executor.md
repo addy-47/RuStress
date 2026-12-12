@@ -14,8 +14,8 @@
 
 **Verify:** Seam test against a real streaming route proves failure recorded and run completes fast; mutation (remove cap check) turns it red. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Cap enforced in `read_response`, constant already exists
-- [ ] Truncated 2xx/3xx captures are visible (marker or explicit note)
-- [ ] Socket dropped only past the cap
+- [x] Cap enforced in `read_response`, constant already exists
+- [x] Truncated 2xx/3xx captures are visible (marker or explicit note)
+- [x] Socket dropped only past the cap

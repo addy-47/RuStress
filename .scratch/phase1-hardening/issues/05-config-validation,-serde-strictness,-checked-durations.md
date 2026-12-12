@@ -14,7 +14,7 @@
 
 **Verify:** Unit + integration tests: typo key rejected, `u64` extremes saturate/reject, bare `http://` rejected, `Some("")` command rejected, >128 headers rejected. All red on 0.1.2 code. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `deny_unknown_fields`; `saturating_add`; `MAX_DURATION_SECS` on each stage and total
-- [ ] Empty `@file` body later maps to `(None, None)` here or in 10 (see ticket 10)
+- [x] `deny_unknown_fields`; `saturating_add`; `MAX_DURATION_SECS` on each stage and total
+- [x] Empty `@file` body later maps to `(None, None)` here or in 10 (see ticket 10)

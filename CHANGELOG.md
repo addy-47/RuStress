@@ -5,6 +5,68 @@ All notable changes to RuStress are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3]
+
+Phase 1 hardening release: the 0.1.2 codebase audited against its own rules
+(44 findings, F-01–F-44) and hardened before new features. No new load
+models; behaviour that was defective is now contracted, tested at the real
+seams, and documented in `docs/specs/` (now the source of truth).
+
+### Added
+
+- `--think-time <MS>` and `--command <CMD>` CLI flags (config keys existed).
+- `dummy --bind <ADDR>` explicit non-loopback bind; the dummy target now
+  binds `127.0.0.1` by default.
+- `schema_version: 1` plus bytes, mean service time, average queue wait,
+  status-code and error breakdowns in `summary.json`.
+- Typed library errors (`ConfigError`, `TemplateError`, `RunnerError`,
+  `ExportError`); `RunController` re-exported from the crate root.
+- `LICENSE` and `CONTRIBUTING.md` at the repository root.
+
+### Changed (breaking, per 0.x policy)
+
+- **Exit codes:** `0` valid run, `1` runtime failure **or** measurement
+  invalid (`dropped_scheduled > 0`), `2` CLI/config error, `130`
+  SIGINT/SIGTERM after drain. A shed run previously exited `0`.
+- **Library API:** `cli` is binary-only (no longer `rustress::cli`);
+  library functions return typed `thiserror` errors instead of
+  `anyhow`/`String`/`Vec<String>`; `StatsCollector` is crate-private.
+- **Config files:** unknown TOML keys are now rejected
+  (`deny_unknown_fields`); durations are capped (`MAX_DURATION_SECS`,
+  7 days) with saturating totals; `think_time_ms` capped at 300000.
+- **CSV reports:** placeholder columns (`dataType`, `sentBytes`,
+  `grpThreads`, `allThreads`, `URL`, `IdleTime`, `Connect`) removed; the
+  `report` subcommand reads columns by header name and accepts both the
+  new 10-column and legacy 17-column layouts.
+- **Headless output:** banner and preamble move to stderr with ANSI
+  stripped off-TTY/`NO_COLOR`; service-time percentiles are labelled
+  `Service Time`, not `Latency`.
+- `summary.json` `measurement_valid` is now a `StatsSnapshot` field read
+  by exporters, not recomputed.
+
+### Fixed
+
+- **Terminal safety (P0):** SIGINT/SIGTERM now break the TUI/headless loops,
+  drain, and restore the terminal (previously only the Ctrl+C key event
+  exited cleanly); a second signal during drain force-quits.
+- **Bounded memory (P0):** template file cache has one shared entry cap
+  (256) and one 64 MiB aggregate byte cap across both maps, with honest
+  per-line accounting and reserve-before-read; compiled-template
+  registries capped at 256; `random_line` no longer clones the whole file
+  per request. Response draining stops at 8 MiB instead of draining to
+  EOF. Dead constants removed; every bound is wired.
+- **Hot path:** templates compile eagerly at construction (bad templates
+  and degenerate directives fail startup), the engine holds
+  `Arc<PreparedRequest>` with `Bytes` bodies and pre-parsed headers, the
+  retention ring exists only when exporting, status codes use an atomic
+  array, and histograms are sharded (16) and merged at snapshot.
+- **Correctness:** low-RPS cancellation no longer parks in long sleeps;
+  script path has no `expect()` panics and one truncation (marker
+  preserved); task panics propagate instead of being swallowed; snapshot
+  counters have a single owner and can no longer be zeroed by a direct
+  collector call; TUI keys tell the truth (no display-only `+/-`, form
+  fields accept digits, dashboard config refreshes on restart).
+
 ## [0.1.2]
 
 Script-safe output, cookie support, and fixes from a full-repository review.

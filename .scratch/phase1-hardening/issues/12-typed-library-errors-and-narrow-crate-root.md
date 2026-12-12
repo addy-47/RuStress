@@ -14,7 +14,7 @@
 
 **Verify:** `cargo doc --no-deps` warning-free; public-api test compiles against facade only; grep finds no `anyhow` in library modules. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `core/error.rs`: Config/Template/Runner/Export errors
-- [ ] Signatures migrate in one batch sequence, CI green at contract step
+- [x] `core/error.rs`: Config/Template/Runner/Export errors
+- [x] Signatures migrate in one batch sequence, CI green at contract step

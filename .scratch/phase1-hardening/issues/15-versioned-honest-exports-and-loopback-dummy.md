@@ -14,7 +14,7 @@
 
 **Verify:** Report tests parse summary.json and assert every field; dummy default-bind test asserts loopback. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `schema_version: 1` in summary; honest CSV headers/values
-- [ ] `BIG_BODY_BYTES` re-exported from `dummy`
+- [x] `schema_version: 1` in summary; honest CSV headers/values
+- [x] `BIG_BODY_BYTES` re-exported from `dummy`

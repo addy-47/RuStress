@@ -14,7 +14,7 @@
 
 **Verify:** All gates: `fmt --check`, `clippy -D warnings`, `test --all-targets`, `test --doc`, `cargo doc --no-deps`; zero `#[allow]`; bench before/after table in work_log. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Version commit separate and last
-- [ ] Spec deviation sections updated to shipped behaviour
+- [x] Version commit separate and last
+- [x] Spec deviation sections updated to shipped behaviour

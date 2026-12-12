@@ -14,7 +14,7 @@
 
 **Verify:** Key-handling tests per view; form accepts `1`/`2` in URL/port/duration; dashboard duration matches restarted run. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] No visual overhaul (Phase 2)
-- [ ] Channel Full vs Closed handled distinctly
+- [x] No visual overhaul (Phase 2)
+- [x] Channel Full vs Closed handled distinctly

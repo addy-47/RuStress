@@ -14,7 +14,7 @@
 
 **Verify:** Tests call every public snapshot path and assert identical run fields; success+error result counts as failure; snapshot percentiles read under one lock. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Move `inflight`/`dropped_scheduled` atomics into collector
-- [ ] `status_codes`/`response_samples` guard drop ordering fixed
+- [x] Move `inflight`/`dropped_scheduled` atomics into collector
+- [x] `status_codes`/`response_samples` guard drop ordering fixed

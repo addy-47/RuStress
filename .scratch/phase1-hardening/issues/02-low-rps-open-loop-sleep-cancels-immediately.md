@@ -14,7 +14,7 @@
 
 **Verify:** Seam test: cancel during a 20s-period sleep returns in well under one period. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Both `sleep_until` and the `target_rps <= 0.001` idle sleep select on `cancelled()`
-- [ ] No behaviour change at normal RPS
+- [x] Both `sleep_until` and the `target_rps <= 0.001` idle sleep select on `cancelled()`
+- [x] No behaviour change at normal RPS

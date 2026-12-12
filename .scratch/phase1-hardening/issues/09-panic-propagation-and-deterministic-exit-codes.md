@@ -14,8 +14,8 @@
 
 **Verify:** Seam tests: forced engine finish breaks monitor before timer; shed run exits 1; JoinError logged (assert via tracing capture seam or exit behaviour). Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `let _ = handle.await` replaced with `tracing::error!` logging
-- [ ] `engine_handle.is_finished()` breaks monitor loop
-- [ ] `!measurement_valid` ⇒ exit 1
+- [x] `let _ = handle.await` replaced with `tracing::error!` logging
+- [x] `engine_handle.is_finished()` breaks monitor loop
+- [x] `!measurement_valid` ⇒ exit 1

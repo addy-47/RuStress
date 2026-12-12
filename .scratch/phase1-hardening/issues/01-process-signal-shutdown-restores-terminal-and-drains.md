@@ -14,8 +14,8 @@
 
 **Verify:** `./scripts/safe-cargo.sh test --all-targets` green; structural grep finds one shared `shutdown_signal()` helper used by both loops; new seam test proves cancellation-token proxy path drains. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Shared async signal helper races TUI and headless loops
-- [ ] TerminalGuard Drop remains the only teardown
-- [ ] Exit 130 after drain; no raw-mode leak on signal path
+- [x] Shared async signal helper races TUI and headless loops
+- [x] TerminalGuard Drop remains the only teardown
+- [x] Exit 130 after drain; no raw-mode leak on signal path

@@ -14,9 +14,9 @@
 
 **Verify:** Benches (release) show allocs/request down on static and templated paths; startup rejects bad `random_int`/`random_choice`/`random_line` and broken templates before first request. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `CompiledTemplate(Arc<str>)` + `compile()` with double-checked locking
-- [ ] Whitespace-tolerant alias rewrite; one render path
-- [ ] Empty `@file` ⇒ `(None, None)`, no Content-Type
-- [ ] Static headers `(HeaderName, HeaderValue)`; body `Option<Bytes>`
+- [x] `CompiledTemplate(Arc<str>)` + `compile()` with double-checked locking
+- [x] Whitespace-tolerant alias rewrite; one render path
+- [x] Empty `@file` ⇒ `(None, None)`, no Content-Type
+- [x] Static headers `(HeaderName, HeaderValue)`; body `Option<Bytes>`

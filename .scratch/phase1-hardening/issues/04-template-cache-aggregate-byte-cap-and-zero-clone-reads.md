@@ -14,8 +14,8 @@
 
 **Verify:** Tests prove aggregate cap, `Arc` identity on hit (no deep clone), and compiled-cap eviction/rejection; 10k-line `random_line` does one allocation total. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Single `CacheInner` with `total_bytes` accounting
-- [ ] Reads: size check, read outside lock, insert under lock
-- [ ] Public `execute_str`/`parse` bounded by the same caps
+- [x] Single `CacheInner` with `total_bytes` accounting
+- [x] Reads: size check, read outside lock, insert under lock
+- [x] Public `execute_str`/`parse` bounded by the same caps

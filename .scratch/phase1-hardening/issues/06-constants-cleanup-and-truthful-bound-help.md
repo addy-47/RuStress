@@ -14,7 +14,7 @@
 
 **Verify:** Grep: zero dead constants in `core/constants.rs`; `--help` output asserted in test. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] Delete `MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `DEFAULT_THINK_TIME_MS`
-- [ ] Add `MAX_THINK_TIME_MS`, `MAX_COMPILED_TEMPLATES`, `MAX_TEMPLATE_CACHE_TOTAL_BYTES`, `MAX_SAMPLE_CHARS` wiring
+- [x] Delete `MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `DEFAULT_THINK_TIME_MS`
+- [x] Add `MAX_THINK_TIME_MS`, `MAX_COMPILED_TEMPLATES`, `MAX_TEMPLATE_CACHE_TOTAL_BYTES`, `MAX_SAMPLE_CHARS` wiring

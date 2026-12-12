@@ -14,8 +14,8 @@
 
 **Verify:** `aggregation_bench` + `hot_path_bench` before/after in `--release`: throughput up or allocs/locks per request measurably down; totals identical to pre-change counters on a fixed workload. Plus per-ticket pipeline: Test Engineer baseline → Backend implement → Reviewer sign-off → one incremental commit.
 
-**Status:** ready-for-agent
+**Status:** done (0.1.3 Phase 1)
 
-- [ ] `Option<ResultLog>` allocated only with `--out` (or explicit retention constructor)
-- [ ] Atomic `[AtomicU64; 500]` + cold fallback for non-HTTP codes
-- [ ] Sharded histograms merged on snapshot tick
+- [x] `Option<ResultLog>` allocated only with `--out` (or explicit retention constructor)
+- [x] Atomic `[AtomicU64; 500]` + cold fallback for non-HTTP codes
+- [x] Sharded histograms merged on snapshot tick
