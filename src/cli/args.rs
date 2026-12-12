@@ -44,22 +44,32 @@ pub struct Cli {
     pub body: Option<String>,
 
     /// Target RPS (open loop)
+    ///
+    /// Default 100; maximum 1000000. Must be greater than 0 in RPS mode.
     #[arg(short, long)]
     pub rate: Option<u32>,
 
     /// Number of virtual users (closed loop)
+    ///
+    /// Default 10; maximum 100000. Must be greater than 0 in Users mode.
     #[arg(short = 'n', long)]
     pub users: Option<u32>,
 
     /// Test duration in seconds
+    ///
+    /// Default 30; maximum 604800.
     #[arg(short, long)]
     pub duration: Option<u64>,
 
     /// Ramp-up duration in seconds
+    ///
+    /// Default 0; maximum 604800.
     #[arg(long)]
     pub ramp_up: Option<u64>,
 
     /// Ramp-down duration in seconds
+    ///
+    /// Default 0; maximum 604800.
     #[arg(long)]
     pub ramp_down: Option<u64>,
 

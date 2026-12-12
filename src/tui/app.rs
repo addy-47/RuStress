@@ -11,7 +11,7 @@ use super::Theme;
 use crate::core::config::Config;
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::RunController;
-use crate::runner::controller::{SignalShutdown, shutdown_signal};
+use crate::runner::controller::{ShutdownSignals, SignalShutdown};
 use crate::tui::views::helpers::vertical_chunks;
 use crate::tui::views::{DashboardView, RunnerView};
 
@@ -357,6 +357,10 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
 pub async fn run_tui(
     cfg: Config,
 ) -> anyhow::Result<Option<std::sync::Arc<crate::runner::RunStats>>> {
+    // Register the process-signal streams eagerly, before the terminal is
+    // taken over: on Unix, `signal()` installs the handler at creation, so a
+    // SIGINT/SIGTERM landing during guard entry is captured, not fatal.
+    let mut shutdown_signals = ShutdownSignals::new();
     // The guard owns raw mode, the alternate screen, and mouse capture. It is
     // dropped on every exit path, including `?` returns and panics, so the host
     // terminal is never left unusable.
@@ -380,9 +384,9 @@ pub async fn run_tui(
     let mut draw_error = None;
     // A process signal is not a Ctrl+C key event: in raw mode the key path
     // works, but an external SIGINT/SIGTERM never becomes a key. Race the
-    // shared signal helper against the event loop so both break the same way.
+    // shared signal owner against the event loop so both break the same way,
+    // and give the Ctrl+C key path the same exit contract (130 after drain).
     let mut signalled = false;
-    let mut shutdown_signal_fut = Box::pin(shutdown_signal());
 
     loop {
         if dirty {
@@ -398,13 +402,20 @@ pub async fn run_tui(
         // The event source runs on a blocking thread, so this loop awaits
         // every iteration. A single-thread runtime can still poll the engine.
         tokio::select! {
-            _ = shutdown_signal_fut.as_mut() => {
+            _ = shutdown_signals.wait() => {
                 signalled = true;
                 break;
             }
             maybe_event = event_rx.recv() => match maybe_event {
                 Some(crossterm::event::Event::Key(key)) => {
+                    let ctrl_c_key = key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                        && key.code == crossterm::event::KeyCode::Char('c');
                     if app.handle_key(key) {
+                        // Ctrl+C key quit shares the process-signal contract:
+                        // exit 130 after drain, not a clean 0.
+                        if ctrl_c_key {
+                            signalled = true;
+                        }
                         break;
                     }
                     dirty = true;
@@ -427,16 +438,44 @@ pub async fn run_tui(
 
     // Stop the blocking input thread before the terminal is torn down, then
     // drain the run. Both are bounded, so neither can wedge teardown.
+    //
+    // A second signal during drain force-quits: race both joins against a
+    // fresh signal watch (registered now, so it sees the *next* signal, not
+    // the one that broke the loop). On a second signal the guard is dropped
+    // explicitly — restoring the terminal immediately — and the run reports
+    // SignalShutdown (130) without waiting for the drain to finish.
+    let mut drain_signals = ShutdownSignals::new();
+    let mut force_quit = false;
     event_cancel.cancel();
-    if let Err(e) = event_task.await {
-        tracing::error!("terminal input task failed during shutdown: {e}");
+    tokio::select! {
+        joined = event_task => {
+            if let Err(e) = joined {
+                tracing::error!("terminal input task failed during shutdown: {e}");
+            }
+        }
+        _ = drain_signals.wait() => {
+            force_quit = true;
+        }
     }
 
     // Cancel and wait for the drain barrier *before* the guard drops. A run
     // task still in flight while the terminal is torn down would race the
     // engine's own teardown, and the post-run summary needs the counters to
     // have stopped moving.
-    app.controller.shutdown().await;
+    if !force_quit {
+        tokio::select! {
+            () = app.controller.shutdown() => {}
+            _ = drain_signals.wait() => {
+                force_quit = true;
+            }
+        }
+    }
+
+    if force_quit {
+        drop(terminal);
+        drop(guard);
+        return Err(SignalShutdown.into());
+    }
 
     let stats = app.controller.stats().cloned();
 

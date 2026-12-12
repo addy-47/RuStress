@@ -48,42 +48,153 @@ impl std::fmt::Display for SignalShutdown {
 
 impl std::error::Error for SignalShutdown {}
 
-/// Resolve when the process receives SIGINT or SIGTERM.
+/// Process-signal registration, created eagerly and synchronously.
 ///
-/// One shared helper for the TUI loop and the headless monitor loop: a
+/// One shared owner for the TUI loop and the headless monitor loop: a
 /// raw-mode Ctrl+C key event never reaches the signal handler, and a process
-/// signal never reaches the key handler, so racing this future alongside the
-/// loop's own events is the only path that covers both. Callers pin one
-/// instance for the whole loop so the signal streams stay registered between
-/// iterations instead of being dropped and recreated each tick.
-pub async fn shutdown_signal() {
+/// signal never reaches the key handler, so racing this alongside the loop's
+/// own events is the only path that covers both.
+///
+/// Construction is synchronous on purpose. On Unix, `signal()` for both
+/// SIGINT and SIGTERM registers the handler the moment the stream is created,
+/// so building this value *before* the terminal is taken over (TUI) or the
+/// engine is spawned (headless) closes the window in which a signal arrives
+/// before any handler exists and kills the process by signal. Non-Unix falls
+/// back to a single `ctrl_c` future, also created eagerly here.
+///
+/// A registration failure is logged and leaves that stream absent; if no
+/// stream could be created at all, `wait` parks forever — it must never
+/// return a spurious shutdown, matching the non-Unix error path.
+pub struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    ctrl_c = tokio::signal::ctrl_c() => {
-                        if let Err(e) = ctrl_c {
-                            tracing::error!("SIGINT handler failed: {e}");
-                        }
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(not(unix))]
+    ctrl_c: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+}
+
+impl ShutdownSignals {
+    /// Register the SIGINT/SIGTERM streams now, not on first poll.
+    pub fn new() -> Self {
+        #[cfg(unix)]
+        {
+            let terminate =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(stream) => Some(stream),
+                    Err(e) => {
+                        tracing::error!("SIGTERM handler registration failed: {e}");
+                        None
                     }
-                    _ = terminate.recv() => {}
-                }
-                return;
+                };
+            let interrupt =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                    Ok(stream) => Some(stream),
+                    Err(e) => {
+                        tracing::error!("SIGINT handler registration failed: {e}");
+                        None
+                    }
+                };
+            Self {
+                terminate,
+                interrupt,
             }
-            Err(e) => {
-                tracing::error!("SIGTERM handler registration failed: {e}; SIGINT still applies");
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                ctrl_c: Box::pin(tokio::signal::ctrl_c()),
             }
         }
     }
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => {}
-        Err(e) => {
-            // Returning here would shut every run down at once on a platform
-            // without a handler. Park instead: no signal, no spurious exit.
-            tracing::error!("SIGINT handler failed: {e}");
-            std::future::pending::<()>().await;
+
+    /// Resolve when the process receives SIGINT or SIGTERM.
+    ///
+    /// Parks forever if no signal stream could be registered, so a handler
+    /// failure can never shut a run down spuriously.
+    pub async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            match (&mut self.terminate, &mut self.interrupt) {
+                (Some(terminate), Some(interrupt)) => {
+                    tokio::select! {
+                        _ = terminate.recv() => {}
+                        _ = interrupt.recv() => {}
+                    }
+                }
+                (Some(terminate), None) => {
+                    terminate.recv().await;
+                }
+                (None, Some(interrupt)) => {
+                    interrupt.recv().await;
+                }
+                (None, None) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+            return;
         }
+        #[cfg(not(unix))]
+        {
+            match self.ctrl_c.as_mut().await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!("SIGINT handler failed: {e}");
+                    // Replace the completed future with a parking one, so a
+                    // later wait cannot poll a finished future.
+                    self.ctrl_c =
+                        Box::pin(async { std::future::pending::<std::io::Result<()>>().await });
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// Non-blocking check: has a signal arrived since creation (or since the
+    /// last consuming `wait`)?
+    ///
+    /// For the headless drain path, where a signal landing during the final
+    /// drain must still decide the exit code. Polls with a no-op waker: the
+    /// streams retain readiness, and a later `wait` re-registers a real one.
+    pub fn is_signalled(&mut self) -> bool {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        #[cfg(unix)]
+        {
+            use std::task::Poll;
+            if let Some(terminate) = self.terminate.as_mut()
+                && matches!(terminate.poll_recv(&mut cx), Poll::Ready(_))
+            {
+                return true;
+            }
+            if let Some(interrupt) = self.interrupt.as_mut()
+                && matches!(interrupt.poll_recv(&mut cx), Poll::Ready(_))
+            {
+                return true;
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            use std::future::Future as _;
+            use std::task::Poll;
+            match self.ctrl_c.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(())) => true,
+                Poll::Ready(Err(e)) => {
+                    tracing::error!("SIGINT handler failed: {e}");
+                    self.ctrl_c =
+                        Box::pin(async { std::future::pending::<std::io::Result<()>>().await });
+                    false
+                }
+                Poll::Pending => false,
+            }
+        }
+    }
+}
+
+impl Default for ShutdownSignals {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

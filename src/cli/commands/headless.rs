@@ -2,7 +2,7 @@ use crate::core::config::Config;
 use crate::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::LoadEngine;
-use crate::runner::controller::{SignalShutdown, shutdown_signal};
+use crate::runner::controller::{ShutdownSignals, SignalShutdown};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 /// the final summary: the counters and the measurement-validity warning are
 /// results, not progress, and must reach a script's log.
 pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+    // Register the process-signal streams eagerly, before the engine is
+    // spawned: on Unix, `signal()` installs the handler at creation, so a
+    // signal arriving during startup is captured, not fatal.
+    let mut shutdown_signals = ShutdownSignals::new();
     // The banner carries ANSI colour codes. Piping stdout into a log is a
     // non-TTY, so it is suppressed there even without --quiet. The preamble
     // is plain text and is removed only by --quiet.
@@ -74,11 +78,10 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // Monitor loop
     let mut stats_rx = rx;
     let mut last_snap = StatsSnapshot::default();
-    // Race the monitor against the shared process-signal helper. Pinned once
-    // so the signal streams stay registered between ticks; cancelling the
+    // Race the monitor against the shared signal owner. The streams stay
+    // registered between ticks because the owner holds them; cancelling the
     // engine below is the same drain path a completed run takes.
     let mut signalled = false;
-    let mut shutdown_signal_fut = Box::pin(shutdown_signal());
 
     loop {
         let elapsed = start.elapsed();
@@ -112,7 +115,7 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
         }
 
         tokio::select! {
-            _ = shutdown_signal_fut.as_mut() => {
+            _ = shutdown_signals.wait() => {
                 signalled = true;
                 break;
             }
@@ -128,6 +131,12 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     cancel.cancel();
     if let Err(e) = engine_handle.await {
         tracing::error!("load engine task failed during drain: {e}");
+    }
+
+    // A signal that landed during the drain (after the monitor loop had
+    // already exited, e.g. at natural duration) still decides the exit code.
+    if shutdown_signals.is_signalled() {
+        signalled = true;
     }
 
     pb.finish_with_message("Complete");

@@ -560,9 +560,18 @@ mod tests {
             body.ends_with(TRUNCATION_MARKER),
             "a truncated 2xx capture must carry the marker, got {body:?}"
         );
+        // Chunking-independent: the retained prefix must be body bytes only,
+        // within the capture cap, whatever boundaries the chunks arrived on.
+        let retained = body
+            .strip_suffix(TRUNCATION_MARKER)
+            .expect("marker checked above");
         assert!(
-            body.len() <= MAX_CAPTURED_BODY_BYTES + TRUNCATION_MARKER.len(),
-            "retained capture must stay within the capture cap plus marker"
+            !retained.is_empty()
+                && retained.len() <= MAX_CAPTURED_BODY_BYTES
+                && retained.bytes().all(|b| b == b'x'),
+            "retained capture must be a non-empty prefix of the body within \
+             the capture cap, got {} bytes",
+            retained.len()
         );
 
         let response = client

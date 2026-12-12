@@ -1,9 +1,6 @@
 /// Application version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Application name.
-pub const APP_NAME: &str = "rustress";
-
 // ---------------------------------------------------------------------------
 // Request-body capture limits
 //
@@ -56,6 +53,14 @@ pub const MAX_TEMPLATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// template bytes at 64 MiB whatever the request count or path cardinality:
 /// one maximum-size file, or many small ones. Consumed by the template cache
 /// (ticket 04).
+///
+/// The charge against this cap is the honest retained estimate, not the sum of
+/// payload lengths: a cached line costs its allocation capacity plus
+/// `size_of::<String>()` of per-string overhead plus 16 bytes of allocation
+/// slack, and the `Vec<String>` costs its capacity times
+/// `size_of::<String>()`. A 64 MiB file of one-character lines therefore
+/// charges well over 1 GiB and is refused instead of being retained under a
+/// payload-only accounting that understated it by more than twentyfold.
 pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum distinct compiled templates retained in a registry.
@@ -65,6 +70,11 @@ pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// 256 matches the file-cache entry cap and bounds retained compiled templates
 /// independent of request count. Consumed by the template registries
 /// (ticket 04).
+///
+/// Worst case: the compiled registry and the parsed-template registry are
+/// each capped at this value, but both register into the one shared
+/// minijinja `Environment` in `templates/engine.rs`. The environment therefore
+/// holds at most 2 x 256 = 512 templates, not 256 in total.
 pub const MAX_COMPILED_TEMPLATES: usize = 256;
 
 /// Maximum characters retained from a response body as a diagnostic sample.

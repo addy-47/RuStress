@@ -126,7 +126,9 @@ impl LoadEngine {
         }
 
         for handle in handles {
-            let _ = handle.await;
+            if let Err(e) = handle.await {
+                tracing::error!("virtual user task failed during drain: {e}");
+            }
         }
     }
 
