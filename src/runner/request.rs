@@ -48,13 +48,20 @@ impl PreparedRequest {
             .map_err(|_| RunnerError::InvalidMethod(cfg.method.clone()))?;
 
         // Eager compile: broken syntax and literal degenerate directives
-        // fail construction (startup), before any request is sent.
+        // fail construction (startup), before any request is sent. Literal
+        // template-file paths preload here too: a missing literal file
+        // fails construction, not the first request's render. Dynamic
+        // paths keep their render-time behaviour.
         let url_template = match has_template(&cfg.url) {
-            true => Some(
-                engine
+            true => {
+                let compiled = engine
                     .compile(&cfg.url)
-                    .map_err(|source| RunnerError::UrlTemplate { source })?,
-            ),
+                    .map_err(|source| RunnerError::UrlTemplate { source })?;
+                engine
+                    .preload_literal_files(&compiled)
+                    .map_err(|source| RunnerError::UrlTemplate { source })?;
+                Some(compiled)
+            }
             false => None,
         };
         let static_url = match &url_template {
@@ -104,6 +111,12 @@ impl PreparedRequest {
                             name: name.clone(),
                             source,
                         })?;
+                engine.preload_literal_files(&compiled).map_err(|source| {
+                    RunnerError::HeaderTemplate {
+                        name: name.clone(),
+                        source,
+                    }
+                })?;
                 templated_headers.push((header_name, compiled));
             } else {
                 // Control characters and other invalid bytes are rejected
@@ -206,6 +219,9 @@ fn split_template(
     if has_template(body) {
         let compiled = engine
             .compile(body)
+            .map_err(|source| RunnerError::BodyTemplate { source })?;
+        engine
+            .preload_literal_files(&compiled)
             .map_err(|source| RunnerError::BodyTemplate { source })?;
         Ok((None, Some(compiled)))
     } else {

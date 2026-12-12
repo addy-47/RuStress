@@ -83,13 +83,20 @@ impl LoadEngine {
         // independent compiled and file-cache maps for the same templates.
         let template_engine = Arc::new(TemplateEngine::new());
         // Compile the script command once, here: a bad script template
-        // fails construction (startup), never the first request.
+        // fails construction (startup), never the first request. Literal
+        // file paths in the command preload through the same seam as the
+        // HTTP parts (which do not share this compile site), so a missing
+        // literal file fails construction here too.
         let script_template = match cfg.command.as_deref() {
-            Some(command) if command.contains("{{") => Some(
-                template_engine
+            Some(command) if command.contains("{{") => {
+                let compiled = template_engine
                     .compile(command)
-                    .map_err(|source| RunnerError::ScriptTemplate { source })?,
-            ),
+                    .map_err(|source| RunnerError::ScriptTemplate { source })?;
+                template_engine
+                    .preload_literal_files(&compiled)
+                    .map_err(|source| RunnerError::ScriptTemplate { source })?;
+                Some(compiled)
+            }
             _ => None,
         };
 

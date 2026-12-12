@@ -60,6 +60,23 @@ impl CompiledTemplate {
     }
 }
 
+/// Which file-cache map a literal template-file argument preloads into.
+#[derive(Debug, Clone, Copy)]
+enum LiteralFileKind {
+    /// `random_line("...")` preloads through `get_lines`.
+    Lines,
+    /// `read_file("...")` preloads through `get_raw`.
+    Raw,
+}
+
+/// One literal `read_file` / `random_line` path found by scanning a
+/// compiled template's source.
+#[derive(Debug)]
+struct LiteralFileRef {
+    kind: LiteralFileKind,
+    path: String,
+}
+
 /// Template engine with custom functions and file caching.
 ///
 /// # Compilation happens once
@@ -140,6 +157,31 @@ impl TemplateEngine {
             name,
             engine_id: self.engine_id,
         })
+    }
+
+    /// Load every literal file path named by `read_file("...")` /
+    /// `random_line("...")` in `template` through this engine's file
+    /// cache, once, at construction time.
+    ///
+    /// A missing or unreadable literal file is a construction error here,
+    /// never a per-request render failure mid-run. Only a plain
+    /// string-literal single argument counts; a dynamic argument (a
+    /// variable, an expression, a concatenation) keeps its render-time
+    /// behaviour, because its path may be built per request. Rendering
+    /// itself is unchanged: the render-time functions hit the cache this
+    /// preload filled.
+    pub fn preload_literal_files(&self, template: &CompiledTemplate) -> Result<(), TemplateError> {
+        for file_ref in Self::literal_file_refs(&template.source) {
+            match file_ref.kind {
+                LiteralFileKind::Lines => {
+                    self.file_cache.get_lines(&file_ref.path)?;
+                }
+                LiteralFileKind::Raw => {
+                    self.file_cache.get_raw(&file_ref.path)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Render by registered name, falling back to compile-once by source
@@ -513,11 +555,13 @@ impl TemplateEngine {
                             None => break,
                         }
                     } else {
-                        i = Self::scan_block(source, i + 2, *b"%}")?;
+                        let mut unused_refs = Vec::new();
+                        i = Self::scan_block(source, i + 2, *b"%}", &mut unused_refs)?;
                     }
                 }
                 b'{' => {
-                    i = Self::scan_block(source, i + 2, *b"}}")?;
+                    let mut unused_refs = Vec::new();
+                    i = Self::scan_block(source, i + 2, *b"}}", &mut unused_refs)?;
                 }
                 _ => i += 1,
             }
@@ -525,15 +569,117 @@ impl TemplateEngine {
         Ok(())
     }
 
+    /// Collect the literal file arguments of `read_file("...")` and
+    /// `random_line("...")` calls in `source`, under the same block rules
+    /// as `validate_literals`: only inside `{{ ... }}` / `{% ... %}`
+    /// blocks, quoted strings and raw/comment contents are not judged,
+    /// and an identifier preceded by `.` or an identifier character is
+    /// not the global function.
+    fn literal_file_refs(source: &str) -> Vec<LiteralFileRef> {
+        let bytes = source.as_bytes();
+        let mut refs = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'{' || i + 1 >= bytes.len() {
+                i += 1;
+                continue;
+            }
+            match bytes[i + 1] {
+                b'#' => match Self::find_subslice(bytes, b"#}", i + 2) {
+                    Some(end) => i = end + 2,
+                    None => break,
+                },
+                b'%' => {
+                    if let Some(after_raw) = Self::tag_keyword_end(bytes, i, b"raw") {
+                        match Self::find_endraw_end(bytes, after_raw) {
+                            Some(end) => i = end,
+                            None => break,
+                        }
+                    } else {
+                        match Self::scan_block(source, i + 2, *b"%}", &mut refs) {
+                            Ok(next) => i = next,
+                            // A degenerate literal elsewhere in the block
+                            // is a compile error already reported by
+                            // `validate_literals`; collection stops here.
+                            Err(_) => break,
+                        }
+                    }
+                }
+                b'{' => match Self::scan_block(source, i + 2, *b"}}", &mut refs) {
+                    Ok(next) => i = next,
+                    Err(_) => break,
+                },
+                _ => i += 1,
+            }
+        }
+        refs
+    }
+
+    /// The plain string-literal path of a call whose name ends at
+    /// `after_name`: `( <ws> '...' <ws> )` or the double-quoted form.
+    /// `None` means the argument is not a plain literal (a variable, an
+    /// expression, a concatenation, extra arguments), so the call keeps
+    /// its render-time behaviour. Simple escapes (`\n`, `\t`, `\r`,
+    /// `\\`, `\'`, `\"`) are decoded; any other escaped byte stands for
+    /// itself.
+    fn literal_string_arg(source: &str, after_name: usize) -> Option<String> {
+        let bytes = source.as_bytes();
+        let mut pos = Self::skip_inline_ws(bytes, after_name);
+        if pos >= bytes.len() || bytes[pos] != b'(' {
+            return None;
+        }
+        pos = Self::skip_inline_ws(bytes, pos + 1);
+        if pos >= bytes.len() || (bytes[pos] != b'\'' && bytes[pos] != b'"') {
+            return None;
+        }
+        let quote = bytes[pos];
+        let mut decoded: Vec<u8> = Vec::new();
+        let mut j = pos + 1;
+        let end = loop {
+            if j >= bytes.len() {
+                return None;
+            }
+            match bytes[j] {
+                b'\\' => {
+                    let escaped = *bytes.get(j + 1)?;
+                    decoded.push(match escaped {
+                        b'n' => b'\n',
+                        b't' => b'\t',
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                    j += 2;
+                }
+                b if b == quote => break j,
+                b => {
+                    decoded.push(b);
+                    j += 1;
+                }
+            }
+        };
+        let after = Self::skip_inline_ws(bytes, end + 1);
+        if after >= bytes.len() || bytes[after] != b')' {
+            return None;
+        }
+        String::from_utf8(decoded).ok()
+    }
+
     /// Scan one `{{ ... }}` / `{% ... %}` block starting at `start`, judging
-    /// literal `random_int` / `random_choice` calls. Returns the index just
-    /// past the closing delimiter (or the end of input if unterminated, in
-    /// which case the template parse in `compile_once` reports the error).
+    /// literal `random_int` / `random_choice` calls and collecting literal
+    /// `read_file` / `random_line` path arguments into `refs`. Returns the
+    /// index just past the closing delimiter (or the end of input if
+    /// unterminated, in which case the template parse in `compile_once`
+    /// reports the error).
     ///
     /// An identifier preceded by `.` or an identifier character is not the
     /// global function (e.g. `ns.random_int(...)` method-style or glued
     /// text), so it is not judged here.
-    fn scan_block(source: &str, mut i: usize, delim: [u8; 2]) -> Result<usize, TemplateError> {
+    fn scan_block(
+        source: &str,
+        mut i: usize,
+        delim: [u8; 2],
+        refs: &mut Vec<LiteralFileRef>,
+    ) -> Result<usize, TemplateError> {
         let bytes = source.as_bytes();
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
@@ -569,6 +715,22 @@ impl TemplateEngine {
                     match &source[start..i] {
                         "random_int" => Self::check_random_int_literal(bytes, i)?,
                         "random_choice" => Self::check_random_choice_literal(bytes, i)?,
+                        "read_file" => {
+                            if let Some(path) = Self::literal_string_arg(source, i) {
+                                refs.push(LiteralFileRef {
+                                    kind: LiteralFileKind::Raw,
+                                    path,
+                                });
+                            }
+                        }
+                        "random_line" => {
+                            if let Some(path) = Self::literal_string_arg(source, i) {
+                                refs.push(LiteralFileRef {
+                                    kind: LiteralFileKind::Lines,
+                                    path,
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }

@@ -1,7 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,10 +13,11 @@ use crate::core::error::TemplateError;
 /// All file-cache state behind one lock, so the shared entry cap and the
 /// shared aggregate byte cap cannot drift apart between the two maps.
 ///
-/// `total_bytes` is the honest charge of retained entries plus any live
-/// reservation for a load in flight (see `reserve`). A reservation is
-/// released on failure and reconciled to the actual charge at insert, so the
-/// field never double-counts a completed load.
+/// `total_bytes` is the honest charge of retained entries only. There is no
+/// reservation: a load streams under `load_lock`, charges each retained
+/// chunk against the remaining budget as it arrives, and is inserted only
+/// after the streamed charge fits, so a completed load is never counted
+/// twice and a failed load charges nothing.
 #[derive(Debug, Default)]
 struct CacheInner {
     lines: HashMap<String, Arc<Vec<String>>>,
@@ -38,7 +39,8 @@ pub struct FileCache {
     /// materialised at a time, so N concurrent misses on distinct paths
     /// cannot multiply the in-flight bytes by N. This lock is separate from
     /// `inner`, which is never held during file IO; hit reads under `inner`
-    /// stay lock-free of the loader entirely.
+    /// stay lock-free of the loader entirely. `clear()` takes this lock too,
+    /// so no load in flight can insert after a clear and resurrect entries.
     load_lock: Mutex<()>,
 }
 
@@ -49,8 +51,9 @@ impl FileCache {
 
     /// Metadata length of a file, refusing one above the per-file limit.
     ///
-    /// Runs outside any lock, before the file is read. The length feeds the
-    /// reservation taken before any bytes are materialised.
+    /// Runs outside `inner`, before the file is read. The streaming loaders
+    /// re-check the byte count as they read, which closes the gap between
+    /// this check and a file that grows in between.
     fn metadata_len(path: &str) -> Result<u64, TemplateError> {
         let len = fs::metadata(path)
             .map_err(|source| TemplateError::Metadata {
@@ -68,110 +71,207 @@ impl FileCache {
         Ok(len)
     }
 
-    /// Honest retained charge for a lines entry.
+    /// Honest retained charge for one kept line.
     ///
-    /// Formula: `Vec` capacity x `size_of::<String>()`, plus for each line
-    /// its allocation capacity + `size_of::<String>()` + 16 bytes of
-    /// allocation slack. Payload lengths alone (`l.len()`) understated this:
-    /// a 64 MiB file of one-character lines retains over 1 GiB of `String`
-    /// overhead. Callers `shrink_to_fit` first, so capacity is not a
-    /// doubling-growth artefact.
-    fn lines_charge(lines: &Vec<String>) -> u64 {
-        let vec_bytes = lines.capacity() as u64 * std::mem::size_of::<String>() as u64;
-        let per_string: u64 = lines
+    /// `size_of::<String>()` is counted once per line, covering both the
+    /// `Vec` slot and the `String` header, plus the line payload (`len`)
+    /// and 16 bytes of allocation slack. Counting `size_of` twice (once
+    /// for the slot, once for the header) overstates long-line files and
+    /// was the double-count behind the old reservation.
+    fn line_charge(line: &str) -> u64 {
+        (std::mem::size_of::<String>() as u64)
+            .saturating_add(line.len() as u64)
+            .saturating_add(16)
+    }
+
+    /// Honest retained charge for a lines entry: `line_charge` per line.
+    fn lines_charge(lines: &[String]) -> u64 {
+        lines
             .iter()
-            .map(|l| l.capacity() as u64 + std::mem::size_of::<String>() as u64 + 16)
-            .fold(0u64, u64::saturating_add);
-        vec_bytes.saturating_add(per_string)
+            .map(|l| Self::line_charge(l))
+            .fold(0u64, u64::saturating_add)
     }
 
-    /// Worst-case honest charge for the lines of a file of `metadata_len`
-    /// bytes, used as the pre-read reservation.
-    ///
-    /// The worst case is one-character lines: `ceil(len / 2)` lines (a
-    /// character plus its newline), each charging its byte in `len`, one
-    /// `Vec` slot (`size_of::<String>()`), and per-string overhead
-    /// (`size_of::<String>()` + 16 slack) — the reservation is therefore
-    /// `len + ceil(len / 2) * (2 * size_of::<String>() + 16)`, an upper bound
-    /// on `lines_charge` for any content of that length. It is conservative
-    /// for long-line files, which is the safe direction for a bound.
-    fn lines_reserve(metadata_len: u64) -> u64 {
-        let max_lines = metadata_len.div_ceil(2);
-        let per_line_overhead = 2 * std::mem::size_of::<String>() as u64 + 16;
-        metadata_len.saturating_add(max_lines.saturating_mul(per_line_overhead))
+    fn map_io(path: &str) -> impl Fn(io::Error) -> TemplateError + '_ {
+        move |source| TemplateError::Io {
+            path: path.to_string(),
+            source,
+        }
     }
 
-    /// Reserve `reserved` bytes against the aggregate cap under the lock,
-    /// before any file bytes are read. The single-loader lock guarantees at
-    /// most one live reservation, so the entry check cannot be raced.
-    fn reserve(&self, path: &str, reserved: u64) -> Result<(), TemplateError> {
-        let mut inner = self.inner.write();
-        Self::check_insert(&inner, path, reserved)?;
-        inner.total_bytes = inner.total_bytes.saturating_add(reserved);
-        Ok(())
-    }
-
-    /// Release a reservation taken by `reserve` after a failed load.
-    fn release_reservation(&self, reserved: u64) {
-        let mut inner = self.inner.write();
-        inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-    }
-
-    /// Reconcile a reservation to the actual charge at insert time.
-    ///
-    /// Runs under the write lock. On refusal the reservation is released
-    /// (the insertion does not happen), so the cap accounting is left
-    /// exactly as it was before the attempt.
-    fn settle_reservation(
-        inner: &mut CacheInner,
-        path: &str,
-        reserved: u64,
-        actual: u64,
-    ) -> Result<(), TemplateError> {
-        let without_reservation = inner.total_bytes.saturating_sub(reserved);
+    /// Remaining aggregate budget and the shared entry-cap check, taken
+    /// under the read lock. Called on the miss path under `load_lock`
+    /// (which `clear()` also takes), so the snapshot cannot change while
+    /// the caller streams.
+    fn remaining_budget(&self, path: &str) -> Result<u64, TemplateError> {
+        let inner = self.inner.read();
         let entry_count = inner.lines.len() + inner.raw.len();
         if entry_count >= MAX_CACHED_TEMPLATE_FILES {
-            inner.total_bytes = without_reservation;
             return Err(TemplateError::CacheFull {
                 cap: MAX_CACHED_TEMPLATE_FILES,
                 path: path.to_string(),
             });
         }
-        if without_reservation.saturating_add(actual) > MAX_TEMPLATE_CACHE_TOTAL_BYTES {
-            inner.total_bytes = without_reservation;
+        Ok(MAX_TEMPLATE_CACHE_TOTAL_BYTES.saturating_sub(inner.total_bytes))
+    }
+
+    /// Finish one streamed line: strip a trailing `\r`, validate UTF-8,
+    /// drop blank lines, and charge the line against `remaining` before it
+    /// is retained. The moment the running charge would exceed the
+    /// remaining budget the load aborts; nothing is retained.
+    fn finish_line(
+        path: &str,
+        current: &mut Vec<u8>,
+        lines: &mut Vec<String>,
+        charge: &mut u64,
+        remaining: u64,
+    ) -> Result<(), TemplateError> {
+        if current.last() == Some(&b'\r') {
+            current.pop();
+        }
+        let bytes = std::mem::take(current);
+        let line = String::from_utf8(bytes).map_err(|e| TemplateError::Io {
+            path: path.to_string(),
+            source: io::Error::new(io::ErrorKind::InvalidData, e),
+        })?;
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        let next = charge.saturating_add(Self::line_charge(&line));
+        if next > remaining {
             return Err(TemplateError::CacheByteLimit {
                 cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
                 path: path.to_string(),
-                bytes: actual,
+                bytes: next,
             });
         }
-        inner.total_bytes = without_reservation.saturating_add(actual);
+        *charge = next;
+        lines.push(line);
         Ok(())
     }
 
-    /// Read a whole file, bounded at the per-file limit plus one byte.
-    ///
-    /// The `take` bound closes the gap between the metadata check and the
-    /// read: a file that grows in between is refused, not materialised
-    /// without limit. Runs outside any lock.
-    fn read_bounded(path: &str) -> Result<String, TemplateError> {
-        let map_io = |source| TemplateError::Io {
-            path: path.to_string(),
-            source,
-        };
-        let file = fs::File::open(path).map_err(map_io)?;
-        let mut content = String::new();
-        file.take(MAX_TEMPLATE_FILE_BYTES + 1)
-            .read_to_string(&mut content)
-            .map_err(map_io)?;
-        let len = content.len() as u64;
-        if len > MAX_TEMPLATE_FILE_BYTES {
-            return Err(TemplateError::FileTooLarge {
-                path: path.to_string(),
-                len,
-                limit: MAX_TEMPLATE_FILE_BYTES,
-            });
+    /// Stream a file's lines through a buffered reader, charging each kept
+    /// line as it completes. Reads run outside `inner`; the reader is
+    /// capped at the per-file limit plus one byte, so the current-line
+    /// buffer is bounded by that limit however the file grows mid-read.
+    /// A line's trailing `\n` is dropped, and a trailing `\r` with it.
+    fn load_lines(path: &str, remaining: u64) -> Result<Vec<String>, TemplateError> {
+        let file = fs::File::open(path).map_err(Self::map_io(path))?;
+        let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
+        let mut lines: Vec<String> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut charge: u64 = 0;
+        let mut file_bytes: u64 = 0;
+        loop {
+            let consumed = {
+                let buf = reader.fill_buf().map_err(Self::map_io(path))?;
+                if buf.is_empty() {
+                    0
+                } else {
+                    file_bytes = file_bytes.saturating_add(buf.len() as u64);
+                    if file_bytes > MAX_TEMPLATE_FILE_BYTES {
+                        return Err(TemplateError::FileTooLarge {
+                            path: path.to_string(),
+                            len: file_bytes,
+                            limit: MAX_TEMPLATE_FILE_BYTES,
+                        });
+                    }
+                    let mut start = 0usize;
+                    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+                        current.extend_from_slice(&buf[start..start + rel]);
+                        Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
+                        start += rel + 1;
+                    }
+                    current.extend_from_slice(&buf[start..]);
+                    buf.len()
+                }
+            };
+            if consumed == 0 {
+                break;
+            }
+            reader.consume(consumed);
         }
+        if !current.is_empty() {
+            Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
+        }
+        Ok(lines)
+    }
+
+    /// Stream a file's full contents, charging the retained byte length
+    /// chunk by chunk against `remaining`. Same bounding as `load_lines`;
+    /// UTF-8 is validated once at the end, and invalid UTF-8 fails the
+    /// load exactly as `read_to_string` did.
+    fn load_raw(path: &str, remaining: u64) -> Result<String, TemplateError> {
+        let file = fs::File::open(path).map_err(Self::map_io(path))?;
+        let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
+        let mut content: Vec<u8> = Vec::new();
+        let mut file_bytes: u64 = 0;
+        loop {
+            let consumed = {
+                let buf = reader.fill_buf().map_err(Self::map_io(path))?;
+                if buf.is_empty() {
+                    0
+                } else {
+                    file_bytes = file_bytes.saturating_add(buf.len() as u64);
+                    if file_bytes > MAX_TEMPLATE_FILE_BYTES {
+                        return Err(TemplateError::FileTooLarge {
+                            path: path.to_string(),
+                            len: file_bytes,
+                            limit: MAX_TEMPLATE_FILE_BYTES,
+                        });
+                    }
+                    let new_len = (content.len() as u64).saturating_add(buf.len() as u64);
+                    if new_len > remaining {
+                        return Err(TemplateError::CacheByteLimit {
+                            cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                            path: path.to_string(),
+                            bytes: new_len,
+                        });
+                    }
+                    content.extend_from_slice(buf);
+                    buf.len()
+                }
+            };
+            if consumed == 0 {
+                break;
+            }
+            reader.consume(consumed);
+        }
+        String::from_utf8(content).map_err(|e| TemplateError::Io {
+            path: path.to_string(),
+            source: io::Error::new(io::ErrorKind::InvalidData, e),
+        })
+    }
+
+    /// Insert under the write lock after a streamed load, re-checking the
+    /// caps against current accounting. Returns the already-cached entry
+    /// when another loader inserted the same path first; in that case this
+    /// load's charge is discarded and never added, so nothing double-counts.
+    fn insert_lines(
+        &self,
+        path: &str,
+        lines: Arc<Vec<String>>,
+    ) -> Result<Arc<Vec<String>>, TemplateError> {
+        let actual = Self::lines_charge(&lines);
+        let mut inner = self.inner.write();
+        if let Some(cached) = inner.lines.get(path) {
+            return Ok(Arc::clone(cached));
+        }
+        Self::check_insert(&inner, path, actual)?;
+        inner.total_bytes = inner.total_bytes.saturating_add(actual);
+        inner.lines.insert(path.to_string(), Arc::clone(&lines));
+        Ok(lines)
+    }
+
+    fn insert_raw(&self, path: &str, content: Arc<str>) -> Result<Arc<str>, TemplateError> {
+        let actual = content.len() as u64;
+        let mut inner = self.inner.write();
+        if let Some(cached) = inner.raw.get(path) {
+            return Ok(Arc::clone(cached));
+        }
+        Self::check_insert(&inner, path, actual)?;
+        inner.total_bytes = inner.total_bytes.saturating_add(actual);
+        inner.raw.insert(path.to_string(), Arc::clone(&content));
         Ok(content)
     }
 
@@ -215,33 +315,10 @@ impl FileCache {
                 return Ok(Arc::clone(lines));
             }
         }
-        let reserved = Self::lines_reserve(Self::metadata_len(path)?);
-        self.reserve(path, reserved)?;
-        let content = match Self::read_bounded(path) {
-            Ok(content) => content,
-            Err(e) => {
-                self.release_reservation(reserved);
-                return Err(e);
-            }
-        };
-        let mut collected: Vec<String> = content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(String::from)
-            .collect();
-        collected.shrink_to_fit();
-        let lines: Arc<Vec<String>> = Arc::new(collected);
-        let actual = Self::lines_charge(&lines);
-
-        let mut inner = self.inner.write();
-        if let Some(cached) = inner.lines.get(path) {
-            let cached = Arc::clone(cached);
-            inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-            return Ok(cached);
-        }
-        Self::settle_reservation(&mut inner, path, reserved, actual)?;
-        inner.lines.insert(path.to_string(), Arc::clone(&lines));
-        Ok(lines)
+        Self::metadata_len(path)?;
+        let remaining = self.remaining_budget(path)?;
+        let lines = Arc::new(Self::load_lines(path, remaining)?);
+        self.insert_lines(path, lines)
     }
 
     /// Get full file contents, loading from disk on first access.
@@ -260,28 +337,10 @@ impl FileCache {
                 return Ok(Arc::clone(content));
             }
         }
-        // Raw reservation is the metadata length itself: the honest charge
-        // of an `Arc<str>` is its byte length.
-        let reserved = Self::metadata_len(path)?;
-        self.reserve(path, reserved)?;
-        let content: Arc<str> = match Self::read_bounded(path) {
-            Ok(content) => content.into(),
-            Err(e) => {
-                self.release_reservation(reserved);
-                return Err(e);
-            }
-        };
-        let actual = content.len() as u64;
-
-        let mut inner = self.inner.write();
-        if let Some(cached) = inner.raw.get(path) {
-            let cached = Arc::clone(cached);
-            inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-            return Ok(cached);
-        }
-        Self::settle_reservation(&mut inner, path, reserved, actual)?;
-        inner.raw.insert(path.to_string(), Arc::clone(&content));
-        Ok(content)
+        Self::metadata_len(path)?;
+        let remaining = self.remaining_budget(path)?;
+        let content: Arc<str> = Self::load_raw(path, remaining)?.into();
+        self.insert_raw(path, content)
     }
 
     /// Check if a file exists on disk.
@@ -290,7 +349,14 @@ impl FileCache {
     }
 
     /// Clear all cached files.
+    ///
+    /// Takes `load_lock` before the inner write lock (the same order every
+    /// loader takes them). A load in flight therefore finishes its insert
+    /// before the clear runs and is emptied by it; a load that starts after
+    /// the clear reads fresh content. No cleared entry can be resurrected
+    /// by an in-flight load.
     pub fn clear(&self) {
+        let _load = self.load_lock.lock();
         let mut inner = self.inner.write();
         inner.lines.clear();
         inner.raw.clear();
@@ -387,9 +453,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
 
         // 2,000,000 one-character lines: 4 MiB of payload, but an honest
-        // charge of roughly 65 bytes per line (Vec slot + String overhead +
-        // slack + capacity) — about 130 MB against a 64 MiB aggregate cap.
-        // A payload-only charge of 2,000,000 bytes would wrongly admit it.
+        // charge of size_of::<String>() (24) + 1 payload byte + 16 slack
+        // = 41 bytes per line — about 82 MB against a 64 MiB aggregate
+        // cap. A payload-only charge of 2,000,000 bytes would wrongly
+        // admit it.
         let over_path = dir.path().join("many-short-lines.txt");
         fs::write(&over_path, "a\n".repeat(2_000_000)).expect("write fixture");
         let over_cache = FileCache::new();
@@ -401,9 +468,9 @@ mod tests {
             "the refusal must name the aggregate byte bound: {err}"
         );
 
-        // Just under: 1,000,000 one-character lines charge 65,000,000 bytes
-        // honestly, and the worst-case reservation for this content is
-        // 66,000,000 bytes, both under the 67,108,864-byte cap.
+        // Just under: 1,000,000 one-character lines charge 41 bytes each
+        // (41,000,000 bytes honestly), under the 67,108,864-byte cap, and
+        // the streamed charge admits them.
         let under_count = 1_000_000usize;
         let under_path = dir.path().join("just-under.txt");
         fs::write(&under_path, "a\n".repeat(under_count)).expect("write fixture");
