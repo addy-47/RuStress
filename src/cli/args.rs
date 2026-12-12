@@ -64,6 +64,10 @@ pub struct Cli {
     pub ramp_down: Option<u64>,
 
     /// Request timeout in seconds
+    ///
+    /// Default 30; maximum 300. A longer timeout holds in-flight permits
+    /// (and their per-request buffers) resident for longer, and delays the
+    /// drain barrier on shutdown.
     #[arg(long)]
     pub timeout: Option<u64>,
 
@@ -86,19 +90,29 @@ pub struct Cli {
     pub out: Option<String>,
 
     /// Max concurrent in-flight requests (open-loop/RPS mode only)
+    ///
+    /// Default 128; maximum 100000. This is the dominant peak-memory term on
+    /// large responses: each in-flight request may retain its read buffer
+    /// (~750 KB measured on 8 MB bodies), so 1000 in-flight requests can reach
+    /// ~750 MB. Raise it deliberately.
     #[arg(long)]
     pub max_concurrency: Option<u32>,
 
     /// Max idle connections retained per host.
     ///
-    /// This is the knob that caps resident memory on large responses. A pooled
-    /// connection keeps its read buffer, so a high value costs roughly
-    /// `value * ~400-800 KB`. Higher values measure connection reuse more
-    /// faithfully by avoiding handshakes; lower values cap memory.
+    /// Default 64; maximum 2000. Retained idle sockets are a secondary memory
+    /// term behind `--max-concurrency`: each retained socket may keep its read
+    /// buffer, so a high value retains more sockets and buffers for reuse.
+    /// Higher values measure connection reuse more faithfully by avoiding
+    /// handshakes.
     #[arg(long)]
     pub pool_max_idle_per_host: Option<u32>,
 
     /// Seconds an unused connection is kept warm
+    ///
+    /// Default 15; maximum 300. A longer value keeps idle sockets (and their
+    /// read buffers) resident longer after a burst; this is secondary to
+    /// `--max-concurrency`.
     #[arg(long)]
     pub pool_idle_timeout: Option<u64>,
 

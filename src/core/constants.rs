@@ -37,8 +37,10 @@ pub const MAX_TRACKED_ERROR_KEYS: usize = 64;
 ///
 /// A template may build a path from a per-request UUID. Without a ceiling the
 /// cache grows by one entry per request — the same unbounded-map failure the
-/// error-key budget prevents. 256 covers ordinary token/body files while
-/// keeping the worst case at a few megabytes.
+/// error-key budget prevents. 256 covers ordinary token/body files. This caps
+/// the entry *count* only: it does not by itself bound bytes (256 entries at
+/// `MAX_TEMPLATE_FILE_BYTES` each would be 16 GiB per map). The aggregate byte
+/// ceiling is `MAX_TEMPLATE_CACHE_TOTAL_BYTES`, shared across both cache maps.
 pub const MAX_CACHED_TEMPLATE_FILES: usize = 256;
 
 /// Largest file the template cache will read into memory.
@@ -46,6 +48,32 @@ pub const MAX_CACHED_TEMPLATE_FILES: usize = 256;
 /// `read_file` and `@file` bodies read target- or user-supplied paths. A large
 /// file would otherwise be materialised in full once per distinct path.
 pub const MAX_TEMPLATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum total bytes retained by the template file cache, across both maps.
+///
+/// One file may be 64 MiB (`MAX_TEMPLATE_FILE_BYTES`), so a per-entry cap alone
+/// still allows 256 x 64 MiB per map. This shared aggregate cap bounds retained
+/// template bytes at 64 MiB whatever the request count or path cardinality:
+/// one maximum-size file, or many small ones. Consumed by the template cache
+/// (ticket 04).
+pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum distinct compiled templates retained in a registry.
+///
+/// Template text may embed per-request values. Without a ceiling the compiled
+/// registry grows by one entry per distinct text, unbounded at 1M requests.
+/// 256 matches the file-cache entry cap and bounds retained compiled templates
+/// independent of request count. Consumed by the template registries
+/// (ticket 04).
+pub const MAX_COMPILED_TEMPLATES: usize = 256;
+
+/// Maximum characters retained from a response body as a diagnostic sample.
+///
+/// Samples exist for report export, not measurement. 200 characters keeps a
+/// sample recognisable while bounding retention: at the 50,000-entry result
+/// ring the worst case is 50,000 x 200 chars (at most ~40 MB as UTF-8),
+/// independent of response-body size and request count.
+pub const MAX_SAMPLE_CHARS: usize = 200;
 
 /// Label used for error keys beyond `MAX_TRACKED_ERROR_KEYS`.
 pub const ERROR_KEY_OVERFLOW_LABEL: &str = "(other)";
@@ -65,6 +93,23 @@ pub const MAX_ALLOWED_USERS: u32 = 100_000;
 
 /// Highest accepted value for `target_rps` in open-loop mode.
 pub const MAX_ALLOWED_RPS: u32 = 1_000_000;
+
+/// Longest accepted think time between closed-loop iterations, in milliseconds.
+///
+/// 300,000 ms (5 minutes) covers any realistic pause between a virtual user's
+/// iterations. An unbounded value would park a virtual user — and the permits
+/// and sockets it may hold — for an arbitrary duration. Think time retains no
+/// per-request state, so this bounds time held, not bytes. Enforced by
+/// `Config::validate` (ticket 05).
+pub const MAX_THINK_TIME_MS: u64 = 300_000;
+
+/// Longest accepted duration for one run stage or the whole run, in seconds.
+///
+/// 604,800 s is 7 days: long enough for a week-long soak, short enough that a
+/// run cannot hold permits, sockets, and the terminal indefinitely, and small
+/// enough that the stage sum cannot overflow `u64`. Enforced by
+/// `Config::validate` on each stage and on the total (ticket 05).
+pub const MAX_DURATION_SECS: u64 = 604_800;
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -100,9 +145,6 @@ pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 300;
 /// exit: it bounds the wait if a future execution path is not. Teardown must
 /// never depend on a task that can run forever.
 pub const DRAIN_GRACE_SECS: u64 = 30;
-
-/// Default think time in milliseconds.
-pub const DEFAULT_THINK_TIME_MS: u64 = 1000;
 
 /// Capacity of the stats-update channel between the engine and its consumer.
 ///
@@ -155,12 +197,6 @@ pub const DEFAULT_MAX_CONCURRENCY: u32 = 128;
 
 /// Max idle connections per host.
 pub const MAX_IDLE_CONNS_PER_HOST: usize = 2_000;
-
-/// Max total idle connections.
-pub const MAX_IDLE_CONNS: usize = 2_000;
-
-/// Max connections per host.
-pub const MAX_CONNS_PER_HOST: usize = 2_000;
 
 /// Default idle connections retained per host.
 ///
