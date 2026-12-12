@@ -53,26 +53,59 @@ async fn a_completed_run_reports_agree_with_its_live_counters() {
         .expect("summary export");
 
     let csv = std::fs::read_to_string(&csv_path).expect("read csv back");
-    let mut lines = csv.lines();
-    let header = lines.next().expect("csv must have a header");
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let headers = reader.headers().expect("csv must have a header");
+    let expected_columns = [
+        "timeStamp",
+        "elapsed",
+        "label",
+        "responseCode",
+        "responseMessage",
+        "threadName",
+        "success",
+        "failureMessage",
+        "bytes",
+        "Latency",
+    ];
     assert_eq!(
-        header,
-        "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,\
-         success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,\
-         IdleTime,Connect",
-        "the JMeter column order is the file's contract with downstream tooling"
+        headers.iter().collect::<Vec<_>>(),
+        expected_columns.to_vec(),
+        "the honest 10-column header is the file's contract with downstream tooling"
     );
-    let rows: Vec<&str> = lines.collect();
+    for removed in [
+        "dataType",
+        "sentBytes",
+        "grpThreads",
+        "allThreads",
+        "URL",
+        "IdleTime",
+        "Connect",
+    ] {
+        assert!(
+            !headers.iter().any(|header| header == removed),
+            "placeholder column {removed} must be absent from the honest header"
+        );
+    }
+    let rows: Vec<csv::StringRecord> = reader
+        .records()
+        .collect::<Result<_, _>>()
+        .expect("every csv row must parse");
     assert_eq!(
         rows.len(),
         results.len(),
         "the CSV must hold one row per retained result"
     );
-    for row in &rows {
-        assert!(
-            row.contains(",200,"),
-            "every row must carry the status the target returned: {row}"
-        );
+    for (row, result) in rows.iter().zip(&results) {
+        assert_eq!(row[0], result.timestamp.timestamp_millis().to_string());
+        assert_eq!(row[1], result.service_time.as_micros().to_string());
+        assert_eq!(row[2], result.query);
+        assert_eq!(row[3], result.status.to_string());
+        assert_eq!(row[4], result.error.clone().unwrap_or_default());
+        assert_eq!(row[5], result.user_id);
+        assert_eq!(row[6], result.success.to_string());
+        assert_eq!(row[7], result.error.clone().unwrap_or_default());
+        assert_eq!(row[8], result.bytes.max(0).to_string());
+        assert_eq!(row[9], result.latency.as_micros().to_string());
     }
 
     let json_text = std::fs::read_to_string(&json_path).expect("read json back");
