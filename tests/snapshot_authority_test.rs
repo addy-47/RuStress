@@ -3,7 +3,7 @@
 //! ============================================================================
 //! Category     : Integration Test
 //! Component    : `rustress::runner::LoadEngine` -> `stats().snapshot()`,
-//!                published snapshot channel frames, `metrics::StatsCollector`
+//!                published snapshot channel frames
 //! Prerequisites: real axum/dummy targets on ephemeral ports
 //! Execution    : cargo test --test snapshot_authority_test
 //! ============================================================================
@@ -13,25 +13,23 @@
 //! frame published on the snapshot channel. Both must agree field for
 //! field, and the snapshot itself must carry measurement_valid.
 //!
-//! measurement_valid does not exist as a typed field on StatsSnapshot yet
-//! (ticket 08 adds it). These tests therefore read it through the
-//! snapshot's public serde form, which compiles today, is red today
-//! (the key is absent), and turns green when the backend lands the field
-//! under its spec-locked name. Expand step for the backend/QA: once the
-//! field exists, add direct `snap.measurement_valid` assertions alongside
-//! the serde ones (see test-baseline-1b.md).
+//! measurement_valid is read through the snapshot's public serde form, as
+//! originally pinned in test-baseline-1b.md; that form is kept unchanged.
+//!
+//! The former direct-StatsCollector tests (success-plus-error derivation
+//! and the truncated-sample marker) were removed when StatsCollector became
+//! pub(crate) (backend baec7f7). Their coverage now lives at the unit seam
+//! in src/metrics/collector.rs: `a_success_flag_with_an_error_counts_as_failure`
+//! and `error_body_sample_is_length_capped`. They are not recreated here:
+//! no executor constructs success=true with an error, so there is no
+//! distinct engine-path coverage to add without duplicating those units.
 
 mod common;
-
-use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
 
-use rustress::core::result::ExperimentResult;
 use rustress::core::snapshot::StatsSnapshot;
-use rustress::metrics::StatsCollector;
-use rustress::runner::executor::TRUNCATION_MARKER;
 
 use common::{Harness, cfg_for, dummy_server, serve};
 
@@ -136,88 +134,4 @@ async fn a_shed_run_snapshot_is_measurement_invalid_on_every_path() {
 
     let frame = last_published_frame(&mut harness);
     assert_paths_agree(&snap, &frame);
-}
-
-fn sample_result(status: u16, success: bool) -> ExperimentResult {
-    ExperimentResult {
-        timestamp: chrono::Utc::now(),
-        latency: Duration::from_millis(11),
-        service_time: Duration::from_millis(10),
-        queue_wait: Duration::from_millis(1),
-        status,
-        success,
-        bytes: 0,
-        user_id: "u-1".to_string(),
-        query: "custom".to_string(),
-        error: None,
-        response_body: None,
-    }
-}
-
-// SCENE:   a result carries success=true together with an error
-// SEAM:    StatsCollector::add (the production aggregation entry every
-//          executor path feeds) -> collector snapshot counters. The
-//          executors never construct this combination, so the collector
-//          is the only seam that can inject it; it must still count it
-//          as a failure, never trust the flag.
-// ASSERTS: success == 0, fail == 1, and the error is still recorded
-// MUTANT:  branch on result.success alone (the 0.1.2 behaviour); the
-//          contradictory result counts as success and `success == 0`
-//          goes red (F-23 defensive derivation, ticket 08)
-#[test]
-fn a_success_flag_with_an_error_counts_as_failure() {
-    let collector = StatsCollector::new();
-    let mut result = sample_result(200, true);
-    result.error = Some("body stream closed".to_string());
-    collector.add(&result);
-
-    let snap = collector.snapshot();
-    assert_eq!(snap.requests, 1);
-    assert_eq!(
-        snap.success, 0,
-        "success && error.is_some() must derive to failure, not success"
-    );
-    assert_eq!(snap.fail, 1);
-    assert_eq!(
-        snap.error_counts.get("body stream closed"),
-        Some(&1),
-        "the error must still be recorded independently"
-    );
-}
-
-// SCENE:   a failing response body exceeds the diagnostic sample cap
-// SEAM:    StatsCollector::add -> snapshot response_samples
-// ASSERTS: the retained sample is the 200-char spec prefix plus exactly
-//          one TRUNCATION_MARKER (never a silent cut)
-// MUTANT:  cut the sample at MAX_SAMPLE_CHARS with no marker (the 0.1.2
-//          behaviour); the sample does not end with the marker and this
-//          test goes red (F-24, ticket 08)
-#[test]
-fn a_truncated_response_sample_carries_one_truncation_marker() {
-    let collector = StatsCollector::new();
-    let mut result = sample_result(500, false);
-    result.error = Some("internal".to_string());
-    result.response_body = Some("x".repeat(5_000));
-    collector.add(&result);
-
-    let snap = collector.snapshot();
-    let sample = snap
-        .response_samples
-        .get(&500)
-        .expect("a 500 with a body must retain a diagnostic sample");
-    assert!(
-        sample.ends_with(TRUNCATION_MARKER),
-        "a truncated sample must say so with the marker, got tail {:?}",
-        &sample[sample.len().saturating_sub(40)..]
-    );
-    assert_eq!(
-        sample.matches(TRUNCATION_MARKER).count(),
-        1,
-        "exactly one truncation marker must be present"
-    );
-    assert_eq!(
-        sample.chars().count(),
-        200 + TRUNCATION_MARKER.chars().count(),
-        "the sample is the 200-char cap (spec literal) plus the marker"
-    );
 }
