@@ -6,8 +6,8 @@ use crate::core::constants::{
     DEFAULT_DURATION_SECS, DEFAULT_MAX_CONCURRENCY, DEFAULT_METHOD, DEFAULT_NUM_USERS,
     DEFAULT_POOL_IDLE_TIMEOUT_SECS, DEFAULT_POOL_MAX_IDLE_PER_HOST, DEFAULT_TARGET_RPS,
     DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_CONCURRENCY, MAX_ALLOWED_RPS, MAX_ALLOWED_USERS,
-    MAX_IDLE_CONNS_PER_HOST, MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
-    MIN_ALLOWED_CONCURRENCY,
+    MAX_DURATION_SECS, MAX_IDLE_CONNS_PER_HOST, MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_HEADERS,
+    MAX_REQUEST_TIMEOUT_SECS, MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
 };
 
 /// Load generation mode.
@@ -23,6 +23,7 @@ pub enum Mode {
 
 /// Load test configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Target URL.
     pub url: String,
@@ -131,7 +132,11 @@ impl Default for Config {
 impl Config {
     /// Total test duration.
     pub fn total_duration(&self) -> Duration {
-        Duration::from_secs(self.ramp_up_secs + self.steady_dur_secs + self.ramp_down_secs)
+        Duration::from_secs(
+            self.ramp_up_secs
+                .saturating_add(self.steady_dur_secs)
+                .saturating_add(self.ramp_down_secs),
+        )
     }
 
     /// Validate configuration, rejecting values that would deadlock the engine
@@ -161,6 +166,30 @@ impl Config {
 
         if self.steady_dur_secs == 0 {
             errors.push("steady_dur_secs must be greater than 0".into());
+        }
+        if self.steady_dur_secs > MAX_DURATION_SECS {
+            errors.push(format!(
+                "steady_dur_secs must be at most {MAX_DURATION_SECS} (got {})",
+                self.steady_dur_secs
+            ));
+        }
+        if self.ramp_up_secs > MAX_DURATION_SECS {
+            errors.push(format!(
+                "ramp_up_secs must be at most {MAX_DURATION_SECS} (got {})",
+                self.ramp_up_secs
+            ));
+        }
+        if self.ramp_down_secs > MAX_DURATION_SECS {
+            errors.push(format!(
+                "ramp_down_secs must be at most {MAX_DURATION_SECS} (got {})",
+                self.ramp_down_secs
+            ));
+        }
+        let total_duration_secs = self.total_duration().as_secs();
+        if total_duration_secs > MAX_DURATION_SECS {
+            errors.push(format!(
+                "total duration (ramp_up_secs + steady_dur_secs + ramp_down_secs) must be at most {MAX_DURATION_SECS} secs (got {total_duration_secs})"
+            ));
         }
 
         // A zero-permit semaphore deadlocks the engine: every request blocks
@@ -203,11 +232,46 @@ impl Config {
             ));
         }
 
-        if self.url.is_empty() && self.command.is_none() {
+        if !is_valid_http_token(&self.method) {
+            errors.push(format!(
+                "method must be a non-empty valid HTTP token (got {})",
+                self.method
+            ));
+        }
+
+        if self.headers.len() > MAX_REQUEST_HEADERS {
+            errors.push(format!(
+                "headers must contain at most {MAX_REQUEST_HEADERS} entries (got {})",
+                self.headers.len()
+            ));
+        }
+
+        if self.think_time_ms > MAX_THINK_TIME_MS {
+            errors.push(format!(
+                "think_time_ms must be at most {MAX_THINK_TIME_MS} (got {})",
+                self.think_time_ms
+            ));
+        }
+
+        // A blank command is not script mode: `Some("")` must not satisfy
+        // the url-or-command requirement or pass validation.
+        let has_command = matches!(&self.command, Some(command) if !command.trim().is_empty());
+        if let Some(command) = &self.command
+            && command.trim().is_empty()
+        {
+            errors.push("command must not be blank".into());
+        }
+
+        if self.url.is_empty() && !has_command {
             errors.push("either url or command must be specified".into());
         } else if !self.url.is_empty() && !has_http_scheme(&self.url) {
             errors.push(format!(
                 "url must be absolute and start with http:// or https:// (got {})",
+                self.url
+            ));
+        } else if !self.url.is_empty() && !has_http_host(&self.url) {
+            errors.push(format!(
+                "url must have a non-empty host after the scheme (got {})",
                 self.url
             ));
         }
@@ -227,6 +291,55 @@ impl Config {
 fn has_http_scheme(url: &str) -> bool {
     let lowered = url.to_ascii_lowercase();
     lowered.starts_with("http://") || lowered.starts_with("https://")
+}
+
+/// Whether a URL has a non-empty host after its `http://`/`https://` scheme.
+///
+/// A bare scheme (`http://` with nothing after it) has no host to request.
+/// Only the authority segment is inspected: userinfo is stripped, and the
+/// host ends at the first `/`, `?`, or `#`.
+fn has_http_host(url: &str) -> bool {
+    let lowered = url.to_ascii_lowercase();
+    let rest = lowered
+        .strip_prefix("https://")
+        .or_else(|| lowered.strip_prefix("http://"));
+    match rest {
+        Some(rest) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.rsplit('@').next().unwrap_or_default().is_empty()
+        }
+        None => false,
+    }
+}
+
+/// Whether a string is a valid HTTP token (RFC 9110 §5.6.2).
+///
+/// Checked with `std` only so `core` stays a leaf with no `http`-crate
+/// dependency; the `tchar` set below is the same set `http::Method`
+/// accepts. Empty strings and strings with separators, whitespace, controls,
+/// or non-ASCII bytes are rejected.
+fn is_valid_http_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 fn default_method() -> String {
@@ -475,5 +588,144 @@ mod tests {
             ..at_min
         };
         assert!(below.validate().is_err());
+    }
+
+    #[test]
+    fn an_unknown_serde_key_is_rejected() {
+        let parsed: Result<Config, _> =
+            serde_json::from_str(r#"{"url":"http://localhost","targt_rps":10}"#);
+        let err = parsed.expect_err("a typo key must fail deserialization");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "the rejection must name the unknown field: {err}"
+        );
+    }
+
+    #[test]
+    fn total_duration_saturates_at_u64_extremes() {
+        let cfg = Config {
+            ramp_up_secs: u64::MAX,
+            steady_dur_secs: u64::MAX,
+            ramp_down_secs: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(cfg.total_duration(), Duration::from_secs(u64::MAX));
+    }
+
+    #[test]
+    fn ticket_05_bounds_reject_past_the_maximum_and_accept_it() {
+        let base = Config {
+            url: "http://localhost:8080".into(),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+
+        let at_max = Config {
+            steady_dur_secs: MAX_DURATION_SECS,
+            think_time_ms: MAX_THINK_TIME_MS,
+            ..base.clone()
+        };
+        assert!(
+            at_max.validate().is_ok(),
+            "each maximum itself must validate: {:?}",
+            at_max.validate()
+        );
+
+        let cases: [(&str, Config); 6] = [
+            (
+                "steady_dur_secs",
+                Config {
+                    steady_dur_secs: MAX_DURATION_SECS + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "ramp_up_secs",
+                Config {
+                    ramp_up_secs: MAX_DURATION_SECS + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "ramp_down_secs",
+                Config {
+                    ramp_down_secs: MAX_DURATION_SECS + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "think_time_ms",
+                Config {
+                    think_time_ms: MAX_THINK_TIME_MS + 1,
+                    ..base.clone()
+                },
+            ),
+            (
+                "method",
+                Config {
+                    method: "GE T".into(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "url",
+                Config {
+                    url: "http://".into(),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (field, cfg) in cases {
+            let errors = cfg
+                .validate()
+                .err()
+                .unwrap_or_else(|| panic!("{field} past its bound must be rejected"));
+            assert!(
+                errors.iter().any(|e| e.contains(field)),
+                "the rejection must name {field}: {errors:?}"
+            );
+        }
+
+        let total_past_max = Config {
+            steady_dur_secs: MAX_DURATION_SECS - 1,
+            ramp_down_secs: 2,
+            ..base.clone()
+        };
+        assert!(
+            total_past_max
+                .validate()
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains("duration"))),
+            "a total past the maximum must be rejected: {:?}",
+            total_past_max.validate()
+        );
+
+        let mut many_headers = base.clone();
+        for i in 0..=MAX_REQUEST_HEADERS {
+            many_headers
+                .headers
+                .insert(format!("X-Extra-{i}"), "v".into());
+        }
+        assert!(
+            many_headers
+                .validate()
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains("header"))),
+            "more than {MAX_REQUEST_HEADERS} headers must be rejected"
+        );
+
+        let blank_command = Config {
+            url: String::new(),
+            command: Some("   ".into()),
+            ..base
+        };
+        assert!(
+            blank_command
+                .validate()
+                .err()
+                .is_some_and(|e| e.iter().any(|m| m.contains("command"))),
+            "a blank command must be rejected: {:?}",
+            blank_command.validate()
+        );
     }
 }

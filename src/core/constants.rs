@@ -121,6 +121,16 @@ pub const MAX_THINK_TIME_MS: u64 = 300_000;
 /// `Config::validate` on each stage and on the total (ticket 05).
 pub const MAX_DURATION_SECS: u64 = 604_800;
 
+/// Maximum number of request headers accepted in one configuration.
+///
+/// 128 covers ordinary header sets (auth, cookies, tracing, content headers)
+/// with room to spare. The header map is retained for the whole run and
+/// rendered per request, so an unbounded count would let a config file grow
+/// per-request work and retained state without limit. This bounds the entry
+/// count only; entry sizes keep their existing per-value handling. Enforced
+/// by `Config::validate` (ticket 05).
+pub const MAX_REQUEST_HEADERS: usize = 128;
+
 // ---------------------------------------------------------------------------
 // Defaults
 // ---------------------------------------------------------------------------
