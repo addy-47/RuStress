@@ -1,5 +1,6 @@
 use crate::core::constants::{
-    ERROR_KEY_OVERFLOW_LABEL, MAX_SAMPLE_CHARS, MAX_TRACKED_ERROR_KEYS, TRUNCATION_MARKER,
+    ERROR_KEY_OVERFLOW_LABEL, HTTP_STATUS_COUNT, HTTP_STATUS_MIN, MAX_SAMPLE_CHARS,
+    MAX_TRACKED_ERROR_KEYS, TRUNCATION_MARKER,
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -44,11 +45,6 @@ pub(crate) struct StatsCollector {
     error_counts: Mutex<IndexMap<String, u64>>,
     response_samples: Mutex<IndexMap<u16, String>>,
 }
-
-/// Lowest HTTP status code with a lock-free counter slot.
-const HTTP_STATUS_MIN: u16 = 100;
-/// Number of lock-free HTTP status counters (codes 100..=599).
-const HTTP_STATUS_COUNT: usize = 500;
 
 impl StatsCollector {
     /// Create a new stats collector with zeroed counters.

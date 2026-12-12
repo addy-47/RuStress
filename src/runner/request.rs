@@ -142,15 +142,21 @@ impl PreparedRequest {
         engine: &TemplateEngine,
         ctx: &TemplateContext,
     ) -> Result<RequestBuilder, String> {
-        let url = match &self.url_template {
-            Some(tpl) => render(tpl, engine, ctx)?,
-            None => self.static_url.clone(),
+        // Borrow the static URL in place: a rendered `String` exists only
+        // for a templated URL, so the static path clones nothing.
+        let rendered_url;
+        let url: &str = match &self.url_template {
+            Some(tpl) => {
+                rendered_url = render(tpl, engine, ctx)?;
+                &rendered_url
+            }
+            None => self.static_url.as_str(),
         };
         if url.is_empty() {
             return Err("request url is empty".to_string());
         }
 
-        let mut request = client.request(self.method.clone(), &url);
+        let mut request = client.request(self.method.clone(), url);
 
         for (name, value) in &self.static_headers {
             request = request.header(name.clone(), value.clone());

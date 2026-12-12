@@ -83,7 +83,11 @@ static ALLOCATOR: Counting = Counting;
 ///
 /// A plain success fold allocates nothing beyond construction: atomic
 /// counters, a lock-free status slot, and one sharded histogram record.
-const CEILING_PLAIN_FOLD_DELTA_ALLOCS: f64 = 1.0;
+/// The ceiling is therefore exactly zero; a delta below -1.0 also fails
+/// (see `report_delta`), because it means the baseline drifted or the
+/// construction was elided in one measurement but not the other, masking
+/// a real fold allocation.
+const CEILING_PLAIN_FOLD_DELTA_ALLOCS: f64 = 0.0;
 
 /// An error fold may spend at most one extra allocation (a first-time key
 /// insert or overflow-bucket creation); the steady state allocates none.
@@ -170,10 +174,12 @@ fn report_delta(stage: &str, ns: f64, allocs: f64, baseline_allocs: f64, ceiling
         "{stage:<44} {ns:>12.1} {allocs:>12.2} {baseline_allocs:>12.2} {delta:>10.2} {ceiling_delta:>10.0}"
     );
     assert!(
-        delta.is_finite() && delta <= ceiling_delta,
+        delta.is_finite() && delta <= ceiling_delta && delta >= -1.0,
         "{stage}: fold delta {delta:.2} allocs/op (raw {allocs:.2}, construction baseline \
-         {baseline_allocs:.2}) exceeds the ceiling of {ceiling_delta:.0}. A per-request \
-         allocation has appeared on a path that runs once per request."
+         {baseline_allocs:.2}) is outside the allowed band (-1.0..={ceiling_delta:.0}). \
+         Above the ceiling a per-request allocation has appeared on a path that runs \
+         once per request; below -1.0 the baseline has drifted or construction was \
+         elided in one measurement, which would mask a real allocation."
     );
 }
 

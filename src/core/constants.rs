@@ -265,3 +265,22 @@ pub const PROGRESS_UPDATE_INTERVAL_MS: u64 = 200;
 pub const HISTOGRAM_LOW_US: u64 = 1;
 pub const HISTOGRAM_HIGH_US: u64 = 600_000_000;
 pub const HISTOGRAM_SIGFIGS: u8 = 3;
+
+/// Number of histogram shards.
+///
+/// 16 covers a typical tokio worker pool (workers ≈ CPUs) with headroom, while
+/// keeping the snapshot-time merge to 16 adds on a 100 ms tick — trivial next
+/// to the 100 ms of recording it summarises. Memory is fixed: 16 HDR count
+/// arrays, independent of request count.
+pub const HISTOGRAM_SHARDS: usize = 16;
+
+/// Lowest HTTP status code with a lock-free counter slot.
+///
+/// Real HTTP codes span 100..=599. That range gets one atomic counter per
+/// code in the stats collector, so the common case records with no lock and
+/// no allocation; out-of-range codes (script exit codes, boundary probes)
+/// fall back to a cold mutex map.
+pub const HTTP_STATUS_MIN: u16 = 100;
+
+/// Number of lock-free HTTP status counters (codes 100..=599).
+pub const HTTP_STATUS_COUNT: usize = 500;

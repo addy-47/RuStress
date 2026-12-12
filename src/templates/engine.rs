@@ -13,19 +13,25 @@ use crate::core::constants::MAX_COMPILED_TEMPLATES;
 /// Pre-parsed template ready for execution.
 pub type ParsedTemplate = Arc<String>;
 
+/// Next per-engine identity, handed out once at `TemplateEngine::new`.
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// An eagerly compiled template handle.
 ///
 /// `name` is the registered name in the compiling engine's environment;
 /// cloning the handle costs two `Arc` refcounts, so a request plan can
 /// store one handle per templated part and render it per request without
 /// re-preprocessing or re-hashing the source. `source` (the processed
-/// text) is retained only so rendering against a *different* engine —
-/// where `name` does not exist — can compile-once there instead of
-/// failing; the production path always renders on the compiling engine.
+/// text) and `engine_id` are retained so rendering against a *different*
+/// engine can compile-once there instead of trusting `name`: names are
+/// per-engine counters (`__compiled_0`, …), so engine B may have a
+/// different template under the same name. The production path always
+/// renders on the compiling engine.
 #[derive(Debug, Clone)]
 pub struct CompiledTemplate {
     source: Arc<str>,
     name: Arc<str>,
+    engine_id: u64,
 }
 
 impl CompiledTemplate {
@@ -35,8 +41,17 @@ impl CompiledTemplate {
     }
 
     /// Render this compiled template with `ctx`.
+    ///
+    /// On the owning engine the registered name is trusted. On a foreign
+    /// engine the name is never trusted (it may name a different template
+    /// there); the source is compiled once into that engine instead.
     pub fn render(&self, engine: &TemplateEngine, ctx: &TemplateContext) -> anyhow::Result<String> {
-        engine.render_compiled(&self.name, &self.source, ctx)
+        if self.engine_id == engine.engine_id {
+            engine.render_compiled(&self.name, &self.source, ctx)
+        } else {
+            let registered = engine.compile_once(&self.source)?;
+            engine.render_named(&registered, ctx)
+        }
     }
 }
 
@@ -82,6 +97,8 @@ pub struct TemplateEngine {
     templates: RwLock<HashMap<String, ParsedTemplate>>,
     /// Disambiguates generated template names.
     next_id: AtomicU64,
+    /// This engine's identity, stamped into every handle it compiles.
+    engine_id: u64,
 }
 
 impl TemplateEngine {
@@ -96,6 +113,7 @@ impl TemplateEngine {
             compiled: RwLock::new(HashMap::new()),
             templates: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(0),
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -115,6 +133,7 @@ impl TemplateEngine {
         Ok(CompiledTemplate {
             source: Arc::from(processed.as_ref()),
             name,
+            engine_id: self.engine_id,
         })
     }
 
@@ -340,27 +359,54 @@ impl TemplateEngine {
     /// left verbatim. Returns a borrow when no alias is present, so the
     /// common template pays no allocation at compile time.
     fn preprocess(input: &str) -> Cow<'_, str> {
+        let bytes = input.as_bytes();
         let mut output: Option<String> = None;
         let mut copied_up_to = 0usize;
         let mut search_from = 0usize;
-        while let Some(rel) = input[search_from..].find("{{") {
-            let start = search_from + rel;
-            let Some(end_rel) = input[start + 2..].find("}}") else {
+        while search_from < bytes.len() {
+            let Some(rel) = input[search_from..].find('{') else {
                 break;
             };
-            let end = start + 2 + end_rel;
-            let replacement = match input[start + 2..end].trim() {
-                "userID" => Some("{{ user_id }}"),
-                "uuid" | "requestID" => Some("{{ uuid() }}"),
-                _ => None,
-            };
-            if let Some(replacement) = replacement {
-                let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                buf.push_str(&input[copied_up_to..start]);
-                buf.push_str(replacement);
-                copied_up_to = end + 2;
+            let start = search_from + rel;
+            match bytes.get(start + 1) {
+                Some(b'#') => {
+                    // Comment: contents are not directives, never rewritten.
+                    match Self::find_subslice(bytes, b"#}", start + 2) {
+                        Some(end) => search_from = end + 2,
+                        None => break,
+                    }
+                }
+                Some(b'%') => {
+                    if let Some(after_raw) = Self::tag_keyword_end(bytes, start, b"raw") {
+                        // Raw block: contents are literal text, never rewritten.
+                        match Self::find_endraw_end(bytes, after_raw) {
+                            Some(end) => search_from = end,
+                            None => break,
+                        }
+                    } else {
+                        search_from = start + 2;
+                    }
+                }
+                Some(b'{') => {
+                    let Some(end_rel) = input[start + 2..].find("}}") else {
+                        break;
+                    };
+                    let end = start + 2 + end_rel;
+                    let replacement = match input[start + 2..end].trim() {
+                        "userID" => Some("{{ user_id }}"),
+                        "uuid" | "requestID" => Some("{{ uuid() }}"),
+                        _ => None,
+                    };
+                    if let Some(replacement) = replacement {
+                        let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                        buf.push_str(&input[copied_up_to..start]);
+                        buf.push_str(replacement);
+                        copied_up_to = end + 2;
+                    }
+                    search_from = end + 2;
+                }
+                _ => search_from = start + 1,
             }
-            search_from = end + 2;
         }
         match output {
             Some(mut buf) => {
@@ -371,6 +417,58 @@ impl TemplateEngine {
         }
     }
 
+    /// Find `needle` in `bytes` at or after `from`; returns its start index.
+    fn find_subslice(bytes: &[u8], needle: &[u8; 2], from: usize) -> Option<usize> {
+        if from >= bytes.len() {
+            return None;
+        }
+        bytes[from..]
+            .windows(2)
+            .position(|w| w == needle)
+            .map(|rel| from + rel)
+    }
+
+    /// If the `{% ... %}` tag at `tag_start` is exactly `keyword`
+    /// (whitespace-control dashes and inner whitespace allowed), return the
+    /// index just past its closing `%}`.
+    fn tag_keyword_end(bytes: &[u8], tag_start: usize, keyword: &[u8]) -> Option<usize> {
+        let mut pos = tag_start + 2;
+        if pos < bytes.len() && bytes[pos] == b'-' {
+            pos += 1;
+        }
+        pos = Self::skip_inline_ws(bytes, pos);
+        let start = pos;
+        while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        if &bytes[start..pos] != keyword {
+            return None;
+        }
+        pos = Self::skip_inline_ws(bytes, pos);
+        if pos < bytes.len() && bytes[pos] == b'-' {
+            pos += 1;
+            pos = Self::skip_inline_ws(bytes, pos);
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'%' && bytes[pos + 1] == b'}' {
+            Some(pos + 2)
+        } else {
+            None
+        }
+    }
+
+    /// Find the `{% endraw %}` closing a raw block opened before `from`;
+    /// returns the index just past its closing `%}`.
+    fn find_endraw_end(bytes: &[u8], from: usize) -> Option<usize> {
+        let mut pos = from;
+        while let Some(start) = Self::find_subslice(bytes, b"{%", pos) {
+            if let Some(end) = Self::tag_keyword_end(bytes, start, b"endraw") {
+                return Some(end);
+            }
+            pos = start + 2;
+        }
+        None
+    }
+
     /// Reject literal degenerate directive arguments at compile time:
     /// `random_int(min, max)` with integer literals and `min >= max`, and
     /// `random_choice([])` with an empty list literal.
@@ -379,28 +477,59 @@ impl TemplateEngine {
     /// behind minijinja's `unstable_machinery` feature, which this crate
     /// does not enable and this ticket must not change (`Cargo.toml` is
     /// out of bounds). The scan only looks inside `{{ ... }}` / `{% ... %}`
-    /// blocks, skips quoted strings, and only judges arguments that are
+    /// blocks, skips quoted strings, `{# ... #}` comments and
+    /// `{% raw %}...{% endraw %}` blocks, ignores identifiers preceded by
+    /// `.` or an identifier character, and only judges arguments that are
     /// plain integer / empty-list literals; every other form is left to
     /// the render-time errors in the registered functions.
     fn validate_literals(source: &str) -> anyhow::Result<()> {
         let bytes = source.as_bytes();
         let mut i = 0usize;
-        // Closing delimiter of the block we are inside: `}}` or `%}`.
-        let mut close: Option<[u8; 2]> = None;
+        while i < bytes.len() {
+            if bytes[i] != b'{' || i + 1 >= bytes.len() {
+                i += 1;
+                continue;
+            }
+            match bytes[i + 1] {
+                b'#' => {
+                    // Comment: contents are not judged.
+                    match Self::find_subslice(bytes, b"#}", i + 2) {
+                        Some(end) => i = end + 2,
+                        None => break,
+                    }
+                }
+                b'%' => {
+                    if let Some(after_raw) = Self::tag_keyword_end(bytes, i, b"raw") {
+                        // Raw block: contents are literal text, not judged.
+                        match Self::find_endraw_end(bytes, after_raw) {
+                            Some(end) => i = end,
+                            None => break,
+                        }
+                    } else {
+                        i = Self::scan_block(source, i + 2, *b"%}")?;
+                    }
+                }
+                b'{' => {
+                    i = Self::scan_block(source, i + 2, *b"}}")?;
+                }
+                _ => i += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan one `{{ ... }}` / `{% ... %}` block starting at `start`, judging
+    /// literal `random_int` / `random_choice` calls. Returns the index just
+    /// past the closing delimiter (or the end of input if unterminated, in
+    /// which case the template parse in `compile_once` reports the error).
+    ///
+    /// An identifier preceded by `.` or an identifier character is not the
+    /// global function (e.g. `ns.random_int(...)` method-style or glued
+    /// text), so it is not judged here.
+    fn scan_block(source: &str, mut i: usize, delim: [u8; 2]) -> anyhow::Result<usize> {
+        let bytes = source.as_bytes();
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
-            let Some(delim) = close else {
-                if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    close = Some(*b"}}");
-                    i += 2;
-                } else if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                    close = Some(*b"%}");
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            };
             if let Some(q) = quote {
                 if bytes[i] == b'\\' {
                     i += 2;
@@ -413,9 +542,7 @@ impl TemplateEngine {
                 continue;
             }
             if bytes[i] == delim[0] && i + 1 < bytes.len() && bytes[i + 1] == delim[1] {
-                close = None;
-                i += 2;
-                continue;
+                return Ok(i + 2);
             }
             if bytes[i] == b'\'' || bytes[i] == b'"' {
                 quote = Some(bytes[i]);
@@ -427,16 +554,22 @@ impl TemplateEngine {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                match &source[start..i] {
-                    "random_int" => Self::check_random_int_literal(bytes, i)?,
-                    "random_choice" => Self::check_random_choice_literal(bytes, i)?,
-                    _ => {}
+                let preceded = start > 0
+                    && (bytes[start - 1] == b'.'
+                        || bytes[start - 1].is_ascii_alphanumeric()
+                        || bytes[start - 1] == b'_');
+                if !preceded {
+                    match &source[start..i] {
+                        "random_int" => Self::check_random_int_literal(bytes, i)?,
+                        "random_choice" => Self::check_random_choice_literal(bytes, i)?,
+                        _ => {}
+                    }
                 }
                 continue;
             }
             i += 1;
         }
-        Ok(())
+        Ok(bytes.len())
     }
 
     /// Skip ASCII whitespace starting at `pos`.
@@ -449,6 +582,10 @@ impl TemplateEngine {
 
     /// Parse an integer literal at `pos`; `None` means the argument is not
     /// a plain integer literal (identifier, expression, float, ...).
+    ///
+    /// A literal counts only when the character after the digits (after
+    /// optional whitespace) is `,` or `)`. Anything else, e.g. `5+1` or
+    /// `5.0`, is an expression, not a literal, and is not judged here.
     fn int_literal_at(bytes: &[u8], pos: usize) -> Option<(i128, usize)> {
         let mut i = Self::skip_inline_ws(bytes, pos);
         let negative = i < bytes.len() && bytes[i] == b'-';
@@ -466,10 +603,10 @@ impl TemplateEngine {
         if i == digits_start {
             return None;
         }
-        // Reject floats and glued identifiers: `5.0`, `5x` are not literals.
-        if i < bytes.len()
-            && (bytes[i] == b'.' || bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-        {
+        // Only `,` or `)` (after optional whitespace) proves the digits are
+        // a whole argument: `5+1`, `5.0`, `5x` are expressions, not literals.
+        let after = Self::skip_inline_ws(bytes, i);
+        if after >= bytes.len() || (bytes[after] != b',' && bytes[after] != b')') {
             return None;
         }
         Some((if negative { -value } else { value }, i))
@@ -584,6 +721,65 @@ mod tests {
             .expect("non-literal args are not judged at compile");
         let ctx = TemplateContext::new("user-9".to_string());
         assert!(dynamic.render(&engine, &ctx).is_err());
+    }
+
+    /// Names are per-engine counters: engine B's `__compiled_0` is a
+    /// different template than engine A's. Rendering A's handle on B must
+    /// return A's text, never B's template silently.
+    #[test]
+    fn a_handle_rendered_on_a_foreign_engine_uses_its_own_source() {
+        let engine_a = TemplateEngine::new();
+        let engine_b = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-1".to_string());
+
+        let from_a = engine_a.compile("A:{{ user_id }}").expect("compile on A");
+        // B compiles a different template first, taking the same name.
+        let from_b = engine_b.compile("B:{{ user_id }}").expect("compile on B");
+        assert_eq!(from_a.name(), from_b.name(), "names collide by design");
+
+        assert_eq!(from_a.render(&engine_b, &ctx).expect("render"), "A:user-1");
+        assert_eq!(from_b.render(&engine_a, &ctx).expect("render"), "B:user-1");
+        // Owning-engine rendering is unchanged.
+        assert_eq!(from_a.render(&engine_a, &ctx).expect("render"), "A:user-1");
+    }
+
+    #[test]
+    fn raw_and_comment_contents_are_not_judged_or_rewritten() {
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-9".to_string());
+
+        let raw = engine
+            .compile("{% raw %}{{ random_int(5, 5) }}{% endraw %}")
+            .expect("degenerate call inside raw is literal text");
+        assert_eq!(
+            raw.render(&engine, &ctx).expect("render"),
+            "{{ random_int(5, 5) }}"
+        );
+
+        // The alias inside raw stays literal; the one after is rewritten.
+        let mixed = engine
+            .compile("{% raw %}{{ userID }}{% endraw %}{{ userID }}")
+            .expect("compile raw plus alias");
+        assert_eq!(
+            mixed.render(&engine, &ctx).expect("render"),
+            "{{ userID }}user-9"
+        );
+
+        let commented = engine
+            .compile("{# {{ random_int(5, 5) }} {{ userID }} #}ok")
+            .expect("degenerate call inside a comment is not judged");
+        assert_eq!(commented.render(&engine, &ctx).expect("render"), "ok");
+    }
+
+    #[test]
+    fn qualified_and_expression_arguments_are_not_judged_as_literals() {
+        let engine = TemplateEngine::new();
+        // Method-style call: the name is preceded by `.`, not the global fn.
+        assert!(engine.compile("{{ ns.random_int(5, 5) }}").is_ok());
+        // `5+1` is an expression, not a literal max: not rejected.
+        assert!(engine.compile("{{ random_int(5, 5+1) }}").is_ok());
+        // The plain literal form is still rejected.
+        assert!(engine.compile("{{ random_int(5, 5) }}").is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::core::constants::{MAX_CAPTURED_BODY_BYTES, MAX_DRAINED_BODY_BYTES};
 use crate::core::result::ExperimentResult;
 use crate::runner::request::PreparedRequest;
 use crate::runner::stats::RunStats;
-use crate::templates::{TemplateContext, TemplateEngine};
+use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
 /// Appended to a captured body that was cut short at the capture cap, so a
 /// truncated diagnostic is never mistaken for a complete one.
@@ -180,9 +180,15 @@ async fn read_response(mut response: Response) -> HttpOutcome {
 }
 
 /// Execute a single shell command via `sh -c` and fold the outcome into `stats`.
+///
+/// `script_template` is the command compiled once at engine construction
+/// (`Some` only when the command contains a directive); per request it is
+/// rendered on the owning engine, never recompiled. A bad script template
+/// therefore fails engine construction, not the first request.
 pub async fn execute_script(
     cfg: &Config,
     engine: &TemplateEngine,
+    script_template: Option<&CompiledTemplate>,
     ctx: &TemplateContext,
     scheduled: Instant,
     stats: &RunStats,
@@ -195,11 +201,8 @@ pub async fn execute_script(
     // A render error must fail the request. Falling back to the raw text would
     // hand an unrendered `{{ ... }}` string to `sh -c` and could run a command
     // the user never asked for, with no error recorded.
-    let command = if raw.contains("{{") {
-        // Same single compile+render path as HTTP templates; a compile
-        // failure (broken syntax / bad literals) fails the request the
-        // same way a render failure does, never by running raw text.
-        match engine.compile(raw).and_then(|t| t.render(engine, ctx)) {
+    let command = match script_template {
+        Some(template) => match template.render(engine, ctx) {
             Ok(rendered) => rendered,
             Err(e) => {
                 record_script_failure(
@@ -211,9 +214,8 @@ pub async fn execute_script(
                 );
                 return;
             }
-        }
-    } else {
-        raw.to_string()
+        },
+        None => raw.to_string(),
     };
 
     // A script has the same whole-request timeout as an HTTP exchange. Without

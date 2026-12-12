@@ -1,16 +1,10 @@
-use crate::core::constants::{HISTOGRAM_HIGH_US, HISTOGRAM_LOW_US, HISTOGRAM_SIGFIGS};
+use crate::core::constants::{
+    HISTOGRAM_HIGH_US, HISTOGRAM_LOW_US, HISTOGRAM_SHARDS, HISTOGRAM_SIGFIGS,
+};
 use hdrhistogram::Histogram;
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Number of histogram shards.
-///
-/// 16 covers a typical tokio worker pool (workers ≈ CPUs) with headroom, while
-/// keeping the snapshot-time merge to 16 adds on a 100 ms tick — trivial next
-/// to the 100 ms of recording it summarises. Memory is fixed: 16 HDR count
-/// arrays, independent of request count.
-const HISTOGRAM_SHARDS: usize = 16;
 
 /// Next shard index handed to a thread on its first record.
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -94,11 +88,22 @@ impl LatencyHistogram {
     ///
     /// Passing 50.0 instead of 0.5 clamps every percentile to the maximum —
     /// the P0 quantile-scale bug this API must not invite again.
+    ///
+    /// Each call merges every shard, so reads through `PercentileExt`
+    /// (p50/p90/p95/p99/…) are expensive per call and torn across calls:
+    /// separate calls can observe different merged images while recording
+    /// continues. Prefer one batch read ([`Self::snapshot_percentiles_ms`])
+    /// when several percentiles are needed together.
     pub fn value_at_quantile(&self, quantile: f64) -> u64 {
         self.merged().value_at_quantile(quantile)
     }
 
     /// Read p50, p90, p95, p99, max, and mean (ms) from one merged image.
+    ///
+    /// This is the batch read: one merge serves every percentile, so the
+    /// figures are mutually consistent. Per-percentile `PercentileExt`
+    /// calls each pay a full merge and can be torn across calls (see
+    /// [`Self::value_at_quantile`]).
     pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
         let hist = self.merged();
         (
@@ -292,5 +297,63 @@ mod tests {
             "mean was {}",
             hist.mean_ms()
         );
+    }
+
+    /// Threads recording disjoint value ranges must merge to the same
+    /// percentiles as one histogram fed the same values single-threaded.
+    /// The oracle is that single-threaded histogram; tolerance is one HDR
+    /// bucket width (3 significant figures), not exact equality, so shard
+    /// assignment can never be the reason this test is written.
+    #[test]
+    fn multithreaded_disjoint_ranges_match_single_threaded_oracle() {
+        fn values_for(thread: u64) -> Vec<u64> {
+            // Disjoint ranges: thread t owns [t*10_000, t*10_000 + 1_000) us
+            // in 100 us steps, repeated thrice.
+            let base = thread * 10_000;
+            (0..10)
+                .map(|i| base + 1_000 + i * 100)
+                .flat_map(|v| [v; 3])
+                .collect()
+        }
+
+        let oracle = LatencyHistogram::new();
+        for thread in 0..4u64 {
+            for value in values_for(thread) {
+                oracle.record(value);
+            }
+        }
+
+        let hist = Arc::new(LatencyHistogram::new());
+        let recorders: Vec<_> = (0..4u64)
+            .map(|thread| {
+                let hist = Arc::clone(&hist);
+                std::thread::spawn(move || {
+                    for value in values_for(thread) {
+                        hist.record(value);
+                    }
+                })
+            })
+            .collect();
+        for recorder in recorders {
+            recorder.join().unwrap();
+        }
+
+        assert_eq!(hist.len(), oracle.len());
+        for (label, actual, expected) in [
+            ("p50", hist.p50_ms(), oracle.p50_ms()),
+            ("p90", hist.p90_ms(), oracle.p90_ms()),
+            ("p95", hist.p95_ms(), oracle.p95_ms()),
+            ("p99", hist.p99_ms(), oracle.p99_ms()),
+            ("mean", hist.mean_ms(), oracle.mean_ms()),
+        ] {
+            // 3 sig figs: allow 1% of the expected value, floored at 0.01 ms.
+            let tolerance = (expected * 0.01).max(0.01);
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{label}: multithreaded merge gave {actual} ms, oracle {expected} ms",
+            );
+        }
+        assert_eq!(hist.min(), oracle.min());
+        assert_eq!(hist.max(), oracle.max());
     }
 }
