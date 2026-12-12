@@ -1,19 +1,18 @@
-use crate::core::constants::{ERROR_KEY_OVERFLOW_LABEL, MAX_TRACKED_ERROR_KEYS};
+use crate::core::constants::{ERROR_KEY_OVERFLOW_LABEL, MAX_SAMPLE_CHARS, MAX_TRACKED_ERROR_KEYS};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::core::result::ExperimentResult;
 use crate::core::snapshot::StatsSnapshot;
 use crate::metrics::histogram::LatencyHistogram;
-use crate::metrics::percentiles::PercentileExt;
 
 /// Thread-safe stats accumulator for load test metrics.
 ///
 /// Uses atomic counters for the hot path and mutex-protected maps
 /// for status code and error tracking. Every map has a bounded key space so
 /// that memory is a function of configuration, not of request count.
-pub struct StatsCollector {
+pub(crate) struct StatsCollector {
     // Atomic counters — lock-free hot path.
     requests: AtomicU64,
     success: AtomicU64,
@@ -21,10 +20,18 @@ pub struct StatsCollector {
     bytes: AtomicU64,
     total_queue_wait_micros: AtomicU64,
 
+    // Run counters — owned here so snapshot() is complete and never zeroed.
+    inflight: AtomicI64,
+    dropped_scheduled: AtomicU64,
+    dropped_results: AtomicU64,
+
     // Histograms — mutex-protected.
     service_time: LatencyHistogram,
 
-    // Maps — mutex-protected.
+    // Maps — mutex-protected. Caps: error_counts holds at most
+    // MAX_TRACKED_ERROR_KEYS named keys plus the (other) overflow bucket;
+    // status_codes and response_samples are keyed by u16 status (plus key 0
+    // for error samples), so distinct keys are bounded by the key type.
     status_codes: Mutex<IndexMap<u16, u64>>,
     error_counts: Mutex<IndexMap<String, u64>>,
     response_samples: Mutex<IndexMap<u16, String>>,
@@ -32,13 +39,16 @@ pub struct StatsCollector {
 
 impl StatsCollector {
     /// Create a new stats collector with zeroed counters.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             requests: AtomicU64::new(0),
             success: AtomicU64::new(0),
             fail: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             total_queue_wait_micros: AtomicU64::new(0),
+            inflight: AtomicI64::new(0),
+            dropped_scheduled: AtomicU64::new(0),
+            dropped_results: AtomicU64::new(0),
             service_time: LatencyHistogram::new(),
             status_codes: Mutex::new(IndexMap::new()),
             error_counts: Mutex::new(IndexMap::new()),
@@ -51,14 +61,15 @@ impl StatsCollector {
     /// This is the hot-path method called after every request completes. It
     /// takes the result struct rather than nine positional arguments so that
     /// adding a measurement cannot silently reorder call sites.
-    pub fn add(&self, result: &ExperimentResult) {
+    pub(crate) fn add(&self, result: &ExperimentResult) {
         let status_code = result.status;
         let error = result.error.as_deref();
         let response_body = result.response_body.as_deref();
 
-        // Atomic counters — no lock needed.
+        // Atomic counters — no lock needed. Success derives defensively: a
+        // result carrying both the success flag and an error is a failure.
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if result.success {
+        if result.success && error.is_none() {
             self.success.fetch_add(1, Ordering::Relaxed);
         } else {
             self.fail.fetch_add(1, Ordering::Relaxed);
@@ -77,10 +88,13 @@ impl StatsCollector {
         // Status and error are recorded independently, not either/or. A
         // transport failure has no status (0) but does have an error; a
         // response that failed mid-body has BOTH a real observed status and an
-        // error. Branching on one suppressed the other.
+        // error. Branching on one suppressed the other. Each guard drops
+        // before the samples lock is taken, so locks never nest.
         if status_code != 0 {
-            let mut codes = self.status_codes.lock();
-            *codes.entry(status_code).or_insert(0) += 1;
+            {
+                let mut codes = self.status_codes.lock();
+                *codes.entry(status_code).or_insert(0) += 1;
+            }
 
             if status_code >= 400
                 && let Some(body) = response_body
@@ -93,9 +107,11 @@ impl StatsCollector {
         }
 
         if let Some(err) = error {
-            let mut errors = self.error_counts.lock();
-            let key = bounded_error_key(&errors, err);
-            *errors.entry(key).or_insert(0) += 1;
+            {
+                let mut errors = self.error_counts.lock();
+                let key = bounded_error_key(&errors, err);
+                *errors.entry(key).or_insert(0) += 1;
+            }
 
             if let Some(body) = response_body {
                 let mut samples = self.response_samples.lock();
@@ -104,23 +120,65 @@ impl StatsCollector {
         }
     }
 
+    /// Count a request the scheduler admitted to the runtime.
+    pub(crate) fn inc_inflight(&self) {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Release one admitted request.
+    pub(crate) fn dec_inflight(&self) {
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Current in-flight count.
+    pub(crate) fn inflight_count(&self) -> i64 {
+        self.inflight.load(Ordering::SeqCst)
+    }
+
+    /// Count shed requests in one atomic operation.
+    pub(crate) fn record_scheduled_drops(&self, count: u64) {
+        if count > 0 {
+            self.dropped_scheduled.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Total scheduler-side drops for this run.
+    pub(crate) fn dropped_scheduled_count(&self) -> u64 {
+        self.dropped_scheduled.load(Ordering::Relaxed)
+    }
+
+    /// Count one result evicted from the retention ring.
+    pub(crate) fn record_result_eviction(&self) {
+        self.dropped_results.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Get a snapshot of current stats for the TUI.
-    pub fn snapshot(&self) -> StatsSnapshot {
+    pub(crate) fn snapshot(&self) -> StatsSnapshot {
+        let (
+            p50_service_ms,
+            p90_service_ms,
+            p95_service_ms,
+            p99_service_ms,
+            max_service_ms,
+            mean_service_ms,
+        ) = self.service_time.snapshot_percentiles_ms();
+        let dropped_scheduled = self.dropped_scheduled.load(Ordering::Relaxed);
         StatsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             success: self.success.load(Ordering::Relaxed),
             fail: self.fail.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
-            inflight: 0, // Set by runner
-            p50_service_ms: self.service_time.p50_ms(),
-            p90_service_ms: self.service_time.p90_ms(),
-            p95_service_ms: self.service_time.p95_ms(),
-            p99_service_ms: self.service_time.p99_ms(),
-            max_service_ms: self.service_time.max_ms(),
-            mean_service_ms: self.service_time.mean_ms(),
+            inflight: self.inflight.load(Ordering::SeqCst),
+            p50_service_ms,
+            p90_service_ms,
+            p95_service_ms,
+            p99_service_ms,
+            max_service_ms,
+            mean_service_ms,
             avg_queue_wait_ms: self.avg_queue_wait_ms(),
-            dropped_scheduled: 0,
-            dropped_results: 0,
+            dropped_scheduled,
+            dropped_results: self.dropped_results.load(Ordering::Relaxed),
+            measurement_valid: dropped_scheduled == 0,
             status_codes: self.status_codes.lock().clone(),
             error_counts: self.error_counts.lock().clone(),
             response_samples: self.response_samples.lock().clone(),
@@ -128,48 +186,13 @@ impl StatsCollector {
     }
 
     /// Average queue wait time in milliseconds.
-    pub fn avg_queue_wait_ms(&self) -> f64 {
+    pub(crate) fn avg_queue_wait_ms(&self) -> f64 {
         let total_micros = self.total_queue_wait_micros.load(Ordering::Relaxed);
         let count = self.requests.load(Ordering::Relaxed);
         if count == 0 {
             return 0.0;
         }
         (total_micros as f64 / count as f64) / 1000.0
-    }
-
-    /// Total request count.
-    pub fn request_count(&self) -> u64 {
-        self.requests.load(Ordering::Relaxed)
-    }
-
-    /// Success count.
-    pub fn success_count(&self) -> u64 {
-        self.success.load(Ordering::Relaxed)
-    }
-
-    /// Failure count.
-    pub fn fail_count(&self) -> u64 {
-        self.fail.load(Ordering::Relaxed)
-    }
-
-    /// Total bytes transferred.
-    pub fn total_bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
-    }
-
-    /// Reset all counters to zero.
-    pub fn reset(&self) {
-        self.requests.store(0, Ordering::Relaxed);
-        self.success.store(0, Ordering::Relaxed);
-        self.fail.store(0, Ordering::Relaxed);
-        self.bytes.store(0, Ordering::Relaxed);
-        self.total_queue_wait_micros.store(0, Ordering::Relaxed);
-
-        self.service_time.reset();
-
-        self.status_codes.lock().clear();
-        self.error_counts.lock().clear();
-        self.response_samples.lock().clear();
     }
 }
 
@@ -179,13 +202,20 @@ impl Default for StatsCollector {
     }
 }
 
-/// Truncate a captured body to a diagnostic-sized sample.
-fn sample_of(body: &str) -> String {
-    body.chars().take(MAX_SAMPLE_CHARS).collect()
-}
+/// Marker appended when a sample is truncated. Must match
+/// `runner::executor::TRUNCATION_MARKER`; kept local so this leaf module
+/// does not import upward from the runner feature.
+const TRUNCATION_MARKER: &str = "\n...[truncated]";
 
-/// Maximum characters retained from a response body for diagnostics.
-const MAX_SAMPLE_CHARS: usize = 200;
+/// Truncate a captured body to a diagnostic-sized sample, marking truncation.
+fn sample_of(body: &str) -> String {
+    if body.chars().count() <= MAX_SAMPLE_CHARS {
+        return body.to_string();
+    }
+    let mut sample: String = body.chars().take(MAX_SAMPLE_CHARS).collect();
+    sample.push_str(TRUNCATION_MARKER);
+    sample
+}
 
 /// Map an error message onto a bounded key space.
 ///
@@ -324,7 +354,44 @@ mod tests {
 
         let snap = collector.snapshot();
         let sample = snap.response_samples.get(&0).unwrap();
-        assert!(sample.chars().count() <= 200);
+        assert!(
+            sample.ends_with(TRUNCATION_MARKER),
+            "a truncated sample must carry the marker"
+        );
+        assert_eq!(
+            sample.chars().count(),
+            MAX_SAMPLE_CHARS + TRUNCATION_MARKER.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_success_flag_with_an_error_counts_as_failure() {
+        let collector = StatsCollector::new();
+        let mut r = result(200, true);
+        r.error = Some("body stream closed".into());
+
+        collector.add(&r);
+
+        let snap = collector.snapshot();
+        assert_eq!(snap.success, 0);
+        assert_eq!(snap.fail, 1);
+        assert_eq!(snap.error_counts.get("body stream closed"), Some(&1));
+    }
+
+    #[test]
+    fn snapshot_reports_run_counters_and_validity() {
+        let collector = StatsCollector::new();
+        assert!(collector.snapshot().measurement_valid);
+
+        collector.inc_inflight();
+        collector.record_scheduled_drops(3);
+        collector.record_result_eviction();
+
+        let snap = collector.snapshot();
+        assert_eq!(snap.inflight, 1);
+        assert_eq!(snap.dropped_scheduled, 3);
+        assert_eq!(snap.dropped_results, 1);
+        assert!(!snap.measurement_valid);
     }
 
     #[test]
@@ -342,19 +409,6 @@ mod tests {
     #[test]
     fn avg_queue_wait_is_zero_with_no_requests() {
         assert_eq!(StatsCollector::new().avg_queue_wait_ms(), 0.0);
-    }
-
-    #[test]
-    fn reset_clears_counters_and_maps() {
-        let collector = StatsCollector::new();
-        collector.add(&result(200, true));
-        collector.reset();
-
-        let snap = collector.snapshot();
-        assert_eq!(snap.requests, 0);
-        assert_eq!(snap.success, 0);
-        assert!(snap.status_codes.is_empty());
-        assert!(snap.error_counts.is_empty());
     }
 
     #[test]
@@ -537,7 +591,7 @@ mod tests {
         collector.add(&r);
 
         assert_eq!(
-            collector.total_bytes(),
+            collector.snapshot().bytes,
             0,
             "a negative byte count must not be added, or the throughput figure \
              under-reports in a way nobody can explain"

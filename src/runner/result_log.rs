@@ -39,13 +39,18 @@ impl ResultLog {
     }
 
     /// Append a result, evicting the oldest entry when at capacity.
-    pub fn push(&self, result: ExperimentResult) {
+    ///
+    /// Returns true when an entry was evicted, so the snapshot owner can
+    /// count the eviction at the moment it happens.
+    pub fn push(&self, result: ExperimentResult) -> bool {
         let mut inner = self.inner.lock();
-        if inner.buf.len() == self.capacity {
+        let evicted = inner.buf.len() == self.capacity;
+        if evicted {
             inner.buf.pop_front();
             inner.dropped += 1;
         }
         inner.buf.push_back(result);
+        evicted
     }
 
     /// Copy the retained results, oldest first.

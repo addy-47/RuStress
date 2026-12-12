@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
 
@@ -14,13 +13,8 @@ use crate::runner::result_log::ResultLog;
 /// fixed-capacity [`ResultLog`], so total memory is bounded by the configured
 /// retention capacity regardless of how many requests execute.
 pub struct RunStats {
-    pub collector: Arc<StatsCollector>,
+    pub(crate) collector: Arc<StatsCollector>,
     pub results: ResultLog,
-    pub inflight: Arc<AtomicI64>,
-    /// Requests the scheduler could not dispatch because the concurrency
-    /// ceiling was saturated. Non-zero means the generator, not the target,
-    /// was the bottleneck.
-    pub dropped_scheduled: Arc<AtomicU64>,
     updates: mpsc::Sender<StatsSnapshot>,
 }
 
@@ -29,8 +23,6 @@ impl RunStats {
         Self {
             collector: Arc::new(StatsCollector::new()),
             results: ResultLog::default(),
-            inflight: Arc::new(AtomicI64::new(0)),
-            dropped_scheduled: Arc::new(AtomicU64::new(0)),
             updates,
         }
     }
@@ -41,15 +33,15 @@ impl RunStats {
     /// begins executing. Counting at task start would make queued tasks
     /// invisible to the drain barrier, and the run would abandon them.
     pub fn inc_inflight(&self) {
-        self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.collector.inc_inflight();
     }
 
     pub fn dec_inflight(&self) {
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        self.collector.dec_inflight();
     }
 
     pub fn inflight_count(&self) -> i64 {
-        self.inflight.load(Ordering::SeqCst)
+        self.collector.inflight_count()
     }
 
     /// Count a request the scheduler could not dispatch due to saturation.
@@ -64,30 +56,25 @@ impl RunStats {
     /// RPS, and one `fetch_add` per slot would spin on the scheduler task
     /// itself — manufacturing the very slip it is accounting for.
     pub fn record_scheduled_drops(&self, count: u64) {
-        if count > 0 {
-            self.dropped_scheduled.fetch_add(count, Ordering::Relaxed);
-        }
+        self.collector.record_scheduled_drops(count);
     }
 
     /// Total scheduler-side drops for this run.
     pub fn dropped_scheduled_count(&self) -> u64 {
-        self.dropped_scheduled.load(Ordering::Relaxed)
+        self.collector.dropped_scheduled_count()
     }
 
     /// Fold a completed request into both aggregate counters and the result log.
     pub fn record(&self, result: ExperimentResult) {
         self.collector.add(&result);
-        self.results.push(result);
+        if self.results.push(result) {
+            self.collector.record_result_eviction();
+        }
     }
 
-    /// Build a snapshot for the TUI, including live in-flight, drop, and
-    /// eviction counts.
+    /// Build a snapshot for the TUI from the single snapshot owner.
     pub fn snapshot(&self) -> StatsSnapshot {
-        let mut snap = self.collector.snapshot();
-        snap.inflight = self.inflight_count();
-        snap.dropped_scheduled = self.dropped_scheduled_count();
-        snap.dropped_results = self.results.dropped_from_front();
-        snap
+        self.collector.snapshot()
     }
 
     /// Retained per-request results, oldest first.

@@ -47,6 +47,19 @@ impl LatencyHistogram {
         hist.value_at_quantile(quantile)
     }
 
+    /// Read p50, p90, p95, p99, max, and mean (ms) under one lock acquisition.
+    pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
+        let hist = self.inner.lock();
+        (
+            hist.value_at_quantile(0.50) as f64 / 1000.0,
+            hist.value_at_quantile(0.90) as f64 / 1000.0,
+            hist.value_at_quantile(0.95) as f64 / 1000.0,
+            hist.value_at_quantile(0.99) as f64 / 1000.0,
+            hist.max() as f64 / 1000.0,
+            hist.mean() / 1000.0,
+        )
+    }
+
     /// Get the mean value in microseconds.
     pub fn mean(&self) -> f64 {
         let hist = self.inner.lock();

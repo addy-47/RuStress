@@ -17,6 +17,13 @@ pub struct StatsSnapshot {
     /// Per-request results evicted from the retention ring buffer.
     pub dropped_results: u64,
 
+    /// Whether the run's latency figures describe the target.
+    ///
+    /// Set once by the single snapshot owner from `dropped_scheduled == 0`.
+    /// A non-zero value means the generator shed work, so the percentiles
+    /// measure the generator as much as the target.
+    pub measurement_valid: bool,
+
     /// Pre-calculated service-time percentiles, in milliseconds.
     pub p50_service_ms: f64,
     pub p90_service_ms: f64,
@@ -48,6 +55,7 @@ impl Default for StatsSnapshot {
             inflight: 0,
             dropped_scheduled: 0,
             dropped_results: 0,
+            measurement_valid: true,
             p50_service_ms: 0.0,
             p90_service_ms: 0.0,
             p95_service_ms: 0.0,
