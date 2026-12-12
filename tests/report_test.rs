@@ -18,9 +18,12 @@
 mod common;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::export::{export_csv, export_json, export_summary};
+use tokio::process::Command;
 
 use common::{Harness, cfg_for, dummy_server};
 
@@ -215,4 +218,172 @@ fn an_over_capacity_run_reports_counters_not_the_retained_window() {
     assert_eq!(summary["p99_us"], 120_000);
     assert_eq!(summary["max_us"], 900_000);
     assert_eq!(summary["measurement_valid"], true);
+}
+
+/// Spawn the real binary (the `cli_output_test.rs` harness pattern).
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustress"))
+}
+
+/// Bound every subprocess: a hung target must fail the test, not the suite.
+async fn binary_output(cmd: &mut Command) -> std::process::Output {
+    tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .expect("the CLI must finish within 30s")
+        .expect("spawn the CLI")
+}
+
+/// The value printed after `label` on its report line, parsed as a count.
+fn printed_count(output: &str, label: &str) -> u64 {
+    output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(label))
+        .next()
+        .unwrap_or_else(|| panic!("report output must carry a '{label}' line: {output}"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("'{label}' must be followed by a count: {output}"))
+}
+
+/// The one exported file in `dir` whose name ends with `suffix`.
+fn exported_file(dir: &Path, suffix: &str) -> PathBuf {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read export dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one exported file must end with {suffix}: {found:?}"
+    );
+    found.pop().expect("count asserted above")
+}
+
+// SCENE:   operator runs a headless load test with --out against the dummy
+//          /error route, then summarises the exported CSV with `report -i`
+// SEAM:    real binary headless run -> exported CSV/summary.json on disk ->
+//          real binary `report -i <csv>` -> printed Total/Success/Failed
+// ASSERTS: the report's Total Requests/Success/Failed equal the summary.json
+//          counters (total_requests/total_success/total_fail) from the same
+//          run, and the /error mix produced both successes and failures so
+//          neither count is vacuous; summary.json is the oracle because the
+//          dummy's 500/429/200 split is random, so no count is hardcoded
+// MUTANT:  restore positional column indices in report_from_csv
+//          (success = column 7, error = column 8); on the honest 10-column
+//          export column 7 is failureMessage, so every row counts as failed
+//          and the printed Success diverges from total_success
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_counts_agree_with_summary_json_after_a_headless_run() {
+    let server = dummy_server().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let prefix = dir.path().join("roundtrip");
+
+    let out = binary_output(binary().args([
+        "--url",
+        &server.url("/error"),
+        "--rate",
+        "100",
+        "--duration",
+        "1",
+        "--quiet",
+        "--out",
+        prefix.to_str().unwrap(),
+    ]))
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the headless run must complete: stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let csv_path = exported_file(dir.path(), ".csv");
+    let summary_path = exported_file(dir.path(), "_summary.json");
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&summary_path).expect("read summary back"))
+            .expect("summary must be valid JSON");
+    let total = summary["total_requests"]
+        .as_u64()
+        .expect("total_requests must be an integer");
+    let success = summary["total_success"]
+        .as_u64()
+        .expect("total_success must be an integer");
+    let fail = summary["total_fail"]
+        .as_u64()
+        .expect("total_fail must be an integer");
+    assert!(total > 0, "the run must have executed requests: {summary}");
+    assert!(
+        success > 0,
+        "the /error mix must yield successes, otherwise the comparison is vacuous: {summary}"
+    );
+    assert!(
+        fail > 0,
+        "the /error mix must yield failures, otherwise the comparison is vacuous: {summary}"
+    );
+
+    let report = binary_output(binary().args(["report", "-i", csv_path.to_str().unwrap()])).await;
+    assert_eq!(
+        report.status.code(),
+        Some(0),
+        "the report run must complete: stderr: {}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&report.stdout);
+    assert_eq!(printed_count(&stdout, "Total Requests:"), total, "{stdout}");
+    assert_eq!(printed_count(&stdout, "Success:"), success, "{stdout}");
+    assert_eq!(printed_count(&stdout, "Failed:"), fail, "{stdout}");
+}
+
+// SCENE:   operator summarises a CSV written by the pre-0.1.3 exporter
+//          (the 17-column JMeter layout) with `report -i`
+// SEAM:    real binary `report -i <legacy.csv>` -> printed Total/Success/
+//          Failed and Errors lines, over a hand-written fixture with known
+//          rows (3 successes, 2 failures carrying distinct error text)
+// ASSERTS: Total is 5, Success is 3, Failed is 2, and both failure messages
+//          appear in the Errors section — the counts come from the columns
+//          named `success`/`failureMessage`, wherever they sit in the row
+// MUTANT:  read success/error positionally (columns 7/8, the 10-column
+//          indices); in the 17-column layout column 7 is dataType ("text"),
+//          so all 5 rows count as failed and the errors read as byte counts
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_reads_the_legacy_17_column_layout_by_header_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let csv_path = dir.path().join("legacy.csv");
+    std::fs::write(
+        &csv_path,
+        concat!(
+            "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect\n",
+            "1700000000000,1000,alpha,200,,user-1,text,true,,512,0,1,1,http://127.0.0.1/alpha,1100,0,3\n",
+            "1700000001000,2000,beta,200,,user-2,text,true,,256,0,1,1,http://127.0.0.1/beta,2100,0,3\n",
+            "1700000002000,3000,gamma,500,boom-gamma,user-3,text,false,boom-gamma,128,0,1,1,http://127.0.0.1/gamma,3100,0,3\n",
+            "1700000003000,4000,delta,429,boom-delta,user-4,text,false,boom-delta,129,0,1,1,http://127.0.0.1/delta,4100,0,3\n",
+            "1700000004000,5000,epsilon,200,,user-5,text,true,,999,0,1,1,http://127.0.0.1/epsilon,5100,0,3\n",
+        ),
+    )
+    .expect("write legacy csv fixture");
+
+    let report = binary_output(binary().args(["report", "-i", csv_path.to_str().unwrap()])).await;
+    assert_eq!(
+        report.status.code(),
+        Some(0),
+        "the report run must complete: stderr: {}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&report.stdout);
+    assert_eq!(printed_count(&stdout, "Total Requests:"), 5, "{stdout}");
+    assert_eq!(printed_count(&stdout, "Success:"), 3, "{stdout}");
+    assert_eq!(printed_count(&stdout, "Failed:"), 2, "{stdout}");
+    assert!(
+        stdout.contains("boom-gamma"),
+        "the gamma failureMessage must reach the Errors section: {stdout}"
+    );
+    assert!(
+        stdout.contains("boom-delta"),
+        "the delta failureMessage must reach the Errors section: {stdout}"
+    );
 }

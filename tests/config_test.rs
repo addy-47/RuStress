@@ -300,15 +300,21 @@ fn the_boundary_values_of_every_bound_are_accepted() {
 // SCENE:   operator's config file declares body/out_prefix/url/rate and the
 //          CLI names none of them
 // SEAM:    public Config TOML deserialization of the real file on disk
+//          (serde pin only: this proves the file's fields deserialize; it
+//          cannot prove the CLI layer keeps them, which is pinned at the
+//          binary seam by
+//          `config_file_values_reach_the_wire_and_disk_at_the_binary_seam`)
 // ASSERTS: every file-declared field below survives unchanged and validates
 // MUTANT:  default body/out_prefix to None on load (0.1.2 erasure); both
 //          read back None and this test goes red
-/// A config file's body and output prefix survive a CLI run that names neither.
+/// Serde pin: a config file's fields survive TOML deserialization.
 ///
-/// Regression guard for the silent-erasure bug: `--config load.toml` used to
-/// send bodyless requests and export nothing while reporting a clean run.
+/// Regression guard for the silent-erasure bug at the serde seam:
+/// `--config load.toml` used to send bodyless requests and export nothing
+/// while reporting a clean run. The binary seam that actually erased them
+/// (`Cli::build_config`) is pinned separately, at the binary seam, below.
 #[test]
-fn config_file_body_and_out_prefix_survive_a_cli_run_that_passes_neither() {
+fn config_file_fields_survive_toml_deserialization() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = write_load_profile(dir.path());
 
@@ -438,6 +444,94 @@ async fn an_explicit_flag_overrides_the_config_file() {
     assert!(
         exported_cli_run,
         "the CLI --out cli-run prefix must name the exported artifacts"
+    );
+}
+
+// SCENE:   operator's config file sets url/body/out_prefix/method/rate/
+//          duration and the CLI passes --config <file> with NEITHER --body
+//          NOR --out (nor --url)
+// SEAM:    real binary `--config load.toml` -> capture server on the wire
+//          and the exported artifacts in the working directory
+// ASSERTS: every wire request is POST /x carrying exactly the file's body,
+//          and artifacts named with the file's out_prefix (`file-run_*.csv`,
+//          `file-run_*_summary.json`) are written — the file's url, body and
+//          out_prefix all survive the CLI layer end to end
+// MUTANT:  in Cli::build_config assign cfg.body = self.body (and
+//          cfg.out_prefix = self.out) unconditionally — the CLI-layer
+//          erasure defect: absent flags overwrite the file's body/out_prefix
+//          with None, the wire body is empty and no file-run artifacts
+//          appear (reviewer P1-2, Batch 1D)
+/// Config-file values reach the wire and disk when the CLI names neither.
+///
+/// The serde pin above proves the file deserializes; this pins the layer
+/// that actually erased the fields after deserialization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_file_values_reach_the_wire_and_disk_at_the_binary_seam() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).expect("create work dir");
+
+    let seen = WireSeen::default();
+    let server = wire_server(seen.clone()).await;
+    let file_url = server.url("/x");
+
+    let config_path = dir.path().join("load.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "url = \"{file_url}\"\n\
+             method = \"POST\"\n\
+             body = \"from-file-body\"\n\
+             target_rps = 20\n\
+             steady_dur_secs = 1\n\
+             out_prefix = \"file-run\"\n"
+        ),
+    )
+    .expect("write config file");
+
+    let out = binary_output(
+        binary()
+            .args(["--config", config_path.to_str().unwrap(), "--quiet"])
+            .current_dir(&work),
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the config-file run must complete: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let wire = wire_seen(&seen);
+    assert!(
+        !wire.is_empty(),
+        "the config-file run must reach the target"
+    );
+    for (method, uri, _headers, body) in &wire {
+        assert_eq!(method, "POST", "the file's method must reach the wire");
+        assert_eq!(uri, "/x", "the file's url path must reach the wire");
+        assert_eq!(
+            body, "from-file-body",
+            "the file's body must reach the wire when --body is absent"
+        );
+    }
+
+    let names: Vec<String> = std::fs::read_dir(&work)
+        .expect("read work dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("file-run_") && name.ends_with(".csv")),
+        "the file's out_prefix must name the exported CSV: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("file-run_") && name.ends_with("_summary.json")),
+        "the file's out_prefix must name the exported summary: {names:?}"
     );
 }
 
@@ -658,6 +752,44 @@ fn a_header_without_a_colon_is_rejected_with_exit_2() {
     assert!(
         stderr.contains("header") || stderr.contains("x-bare"),
         "the diagnostic must name the malformed header: {stderr}"
+    );
+}
+
+// SCENE:   operator passes --rate 0 with a url (RPS mode, zero rate)
+// SEAM:    real binary -> process exit code, stderr diagnostic, stdout
+// ASSERTS: the run exits exactly 2, stderr carries the validation message
+//          ("invalid configuration:" naming target_rps), and stdout carries
+//          no summary — the rejected run measured nothing and must not
+//          present results. The valid-run exit 0 control is already pinned
+//          in cli_output_test.rs (`quiet_emits_the_summary_without_preamble_or_ansi`)
+// MUTANT:  delete the RunnerError::Config arm in main; the rejection falls
+//          through to the default anyhow exit 1 and this test goes red
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_rate_exits_2_with_the_validation_message_and_no_summary() {
+    let out =
+        binary_output(binary().args(["--url", "http://127.0.0.1:9/x", "--rate", "0", "--quiet"]))
+            .await;
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "an invalid configuration must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid configuration:"),
+        "stderr must carry the config diagnostic: {stderr}"
+    );
+    assert!(
+        stderr.contains("target_rps must be greater than 0 in RPS mode"),
+        "stderr must name the violated bound: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("RESULTS"),
+        "a rejected run must print no summary on stdout: {stdout}"
     );
 }
 
