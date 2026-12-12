@@ -1,18 +1,10 @@
-//! ============================================================================
-//! scheduling_test — open-loop honesty, saturation, drain, cancellation
-//! ============================================================================
-//! Category     : Integration Test
-//! Component    : `runner::engine` (schedule, shed, drain) + `runner::stats`
-//! Prerequisites: none (real axum targets on OS-assigned ephemeral ports)
-//! Execution    : cargo test --test scheduling_test
-//! Metrics      : requests executed, requests shed, in-flight high-water mark,
-//!                retained results, wall-clock duration
-//! ============================================================================
+//! engine_scheduling_test — schedule, shed, cancel, snapshot authority
 //!
-//! A load generator that reports a rate it did not achieve is worse than one
-//! that reports nothing. These tests pin the four claims the engine makes about
-//! its own behaviour: it executes what it scheduled, it says so when it cannot,
-//! it finishes the work it counted, and it stops when told to.
+//! Category     : Integration Test
+//! Component    : `runner::engine` (schedule, shed, drain, cancel) +
+//!                `runner::stats` snapshot channel
+//! Prerequisites: none (real axum/dummy targets on ephemeral ports)
+//! Execution    : cargo test --test engine_scheduling_test
 
 mod common;
 
@@ -25,8 +17,9 @@ use axum::routing::get;
 use tokio::time::sleep;
 
 use rustress::core::config::{Config, Mode};
+use rustress::core::snapshot::StatsSnapshot;
 
-use common::{Harness, TestServer, cfg_for, serve};
+use common::{Harness, TestServer, cfg_for, dummy_server, last_published_frame, serve};
 
 /// Latency of the deliberately slow fixture. Bounded so a drain can never be
 /// unbounded; the crate's own `/slow` is 1-2 s of jitter, which would make this
@@ -70,6 +63,46 @@ fn start_inflight_sampler(
     })
 }
 
+/// The snapshot's measurement_valid as exposed by its serde form.
+fn measurement_valid_of(snap: &StatsSnapshot) -> serde_json::Value {
+    serde_json::to_value(snap).expect("snapshot serializes")["measurement_valid"].clone()
+}
+
+/// Same run, two access paths: field-for-field equality of run counters.
+fn assert_paths_agree(authoritative: &StatsSnapshot, frame: &StatsSnapshot) {
+    assert_eq!(
+        frame.requests, authoritative.requests,
+        "requests differ by path"
+    );
+    assert_eq!(
+        frame.success, authoritative.success,
+        "success differs by path"
+    );
+    assert_eq!(frame.fail, authoritative.fail, "fail differs by path");
+    assert_eq!(frame.bytes, authoritative.bytes, "bytes differ by path");
+    assert_eq!(
+        frame.dropped_scheduled, authoritative.dropped_scheduled,
+        "dropped_scheduled differs by path"
+    );
+    assert_eq!(
+        frame.dropped_results, authoritative.dropped_results,
+        "dropped_results differs by path"
+    );
+    assert_eq!(
+        frame.measurement_valid, authoritative.measurement_valid,
+        "typed measurement_valid differs by path"
+    );
+    assert_eq!(
+        measurement_valid_of(frame),
+        measurement_valid_of(authoritative),
+        "measurement_valid differs by path"
+    );
+}
+
+// SCENE:   operator runs open loop at 100 rps for 2 s against an instant target
+// SEAM:    LoadEngine::run (RPS mode) -> snapshot counters + retained results
+// ASSERTS: executed requests are within +/-15% of 200, dropped_scheduled == 0, and inflight returns to 0
+// MUTANT:  double the dispatch period in the RPS scheduler; only ~100 of 200 requests execute and the count goes red
 /// The open loop executes the rate it was asked for, within a stated tolerance.
 ///
 /// Catches a scheduler that drifts, dispatches on a fixed sleep instead of a
@@ -119,6 +152,10 @@ async fn open_loop_executes_the_requested_rate() {
     );
 }
 
+// SCENE:   operator saturates the generator (200 rps, ceiling 2) against a 300 ms target
+// SEAM:    LoadEngine::run (RPS mode) -> shed counter + sampled inflight high-water mark
+// ASSERTS: dropped_scheduled > 0, executed < shed, and the observed inflight peak equals the ceiling exactly
+// MUTANT:  queue instead of shedding when no permit is free; dropped_scheduled stays 0 and latency absorbs the generator limit
 /// A saturated generator sheds, says so, and never exceeds its ceiling.
 ///
 /// Catches the three ways open-loop honesty breaks: queueing instead of
@@ -181,6 +218,10 @@ async fn a_saturated_generator_sheds_and_holds_the_concurrency_ceiling() {
     );
 }
 
+// SCENE:   operator runs the same slow target with ample permits (10 rps, ceiling 64)
+// SEAM:    LoadEngine::run (RPS mode) -> snapshot dropped_scheduled
+// ASSERTS: requests > 0 and dropped_scheduled == 0 despite the slow target
+// MUTANT:  count every dispatch against a slow target as shed; dropped_scheduled goes non-zero and validity is permanently false
 /// The shed counter is not simply always non-zero.
 ///
 /// Catches a drop counter that increments unconditionally, or a ceiling check
@@ -214,6 +255,10 @@ async fn spare_concurrency_sheds_nothing_on_the_same_slow_target() {
     assert_eq!(snapshot.inflight, 0, "run() must drain before returning");
 }
 
+// SCENE:   operator cancels a 100 rps run after 300 ms against a fast target
+// SEAM:    LoadEngine::run (RPS mode) -> cancellation token -> drain barrier -> snapshot
+// ASSERTS: run returns promptly, inflight == 0, one retained result per counted request, and requests are frozen at quiescence (poll inflight==0, then equality read)
+// MUTANT:  bypass the drain barrier on cancellation; inflight stays non-zero after run() returns
 /// Cancelling mid-run stops scheduling, drains, and leaves nothing running.
 ///
 /// Catches an engine that abandons admitted work on cancellation (the drain
@@ -263,15 +308,30 @@ async fn cancellation_stops_scheduling_and_drains_cleanly() {
         "every request counted before cancellation must have completed and been retained"
     );
 
+    // Quiescence proof: run() has returned (drained), so poll with a deadline
+    // until inflight == 0, then take two back-to-back reads that must agree.
+    // No fixed sleep stands in for the drain barrier.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.snapshot().inflight != 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        harness.snapshot().inflight,
+        0,
+        "inflight must drain to zero"
+    );
     let settled = harness.snapshot().requests;
-    sleep(Duration::from_millis(250)).await;
     assert_eq!(
         harness.snapshot().requests,
         settled,
-        "no request may still be in flight after run() returns"
+        "no request may still be counted after run() drained to inflight == 0"
     );
 }
 
+// SCENE:   operator cancels the token before a run starts
+// SEAM:    LoadEngine::run (RPS mode) -> pre-cancelled token -> snapshot
+// ASSERTS: run returns in < 2 s with inflight == 0 and dropped_scheduled == 0
+// MUTANT:  check the token only after the dispatch loop; the full schedule runs before cancellation is noticed
 /// Cancelling before the first dispatch still returns cleanly.
 ///
 /// Catches a cancellation check placed only after the dispatch loop, which
@@ -304,6 +364,10 @@ async fn cancellation_before_the_first_tick_terminates_immediately() {
     );
 }
 
+// SCENE:   a closed-loop Users run completes against a stalled target
+// SEAM:    LoadEngine::run (Users mode) -> snapshot channel final frame
+// ASSERTS: the last published frame's requests equal the authoritative snapshot counters
+// MUTANT:  stop the stats ticker before joining the user handles with no final frame; the last frame undercounts
 /// Closed-loop mode ends on a frame that contains the final counters.
 ///
 /// The stats ticker stops on cancellation, which happens before Users-mode
@@ -326,10 +390,7 @@ async fn users_mode_publishes_a_final_frame_after_drain() {
     harness.run().await;
 
     let counters = harness.snapshot();
-    let mut latest = rustress::StatsSnapshot::default();
-    while let Ok(frame) = harness.updates.try_recv() {
-        latest = frame;
-    }
+    let latest = common::last_published_frame(&mut harness);
 
     assert!(
         counters.requests > 0,
@@ -386,4 +447,155 @@ async fn cancelling_a_run_parked_in_a_long_low_rps_sleep_returns_immediately() {
         snapshot.inflight, 0,
         "run() must drain admitted work before returning on cancellation"
     );
+}
+
+// SCENE:   operator runs a script command that hangs for 30 s with a 1 s request timeout
+// SEAM:    LoadEngine script mode -> executor timeout kill -> snapshot fail + error keys
+// ASSERTS: run ends promptly, every attempt fails, and an error key names the timeout
+// MUTANT:  never kill the timed-out script child; the drain barrier waits out the hang
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hanging_script_is_killed_by_the_request_timeout() {
+    let cfg = Config {
+        command: Some("sleep 30".to_string()),
+        target_rps: 2,
+        steady_dur_secs: 1,
+        timeout_secs: 1,
+        ..Default::default()
+    };
+    let harness = Harness::new(cfg).expect("a script run needs no target url");
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(12), harness.run())
+        .await
+        .expect("a timed-out script must not hold the drain barrier");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "the run took {elapsed:?}; a hung child kept the terminal alive"
+    );
+
+    let snap = harness.snapshot();
+    assert!(snap.requests > 0, "the script must have been attempted");
+    assert_eq!(
+        snap.fail, snap.requests,
+        "a timed-out script is a failure, not a success: {snap:?}"
+    );
+    assert!(
+        snap.error_counts.keys().any(|k| k.contains("timed out")),
+        "the abort must be diagnosable: {:?}",
+        snap.error_counts
+    );
+}
+
+// SCENE:   operator cancels a run while a request is parked 30 s in flight
+// SEAM:    LoadEngine::run -> cancellation token -> executor abort -> snapshot
+// ASSERTS: run ends promptly, the cancelled request is counted as failed with a 'cancelled' error key
+// MUTANT:  ignore the cancellation token inside the executor await; the run waits for the target timeout
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_request_in_flight_ends_the_run_promptly() {
+    let server = serve(Router::new().route(
+        "/forever",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            "ok"
+        }),
+    ))
+    .await;
+    let harness = Harness::new(cfg_for(&server.url("/forever"))).expect("engine");
+
+    let started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        harness.run_cancelling_after(Duration::from_millis(300)),
+    )
+    .await
+    .expect("cancellation must stop an in-flight request");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "cancellation took {elapsed:?}; the run waited for the target's timeout"
+    );
+
+    let snap = harness.snapshot();
+    assert!(
+        snap.fail > 0,
+        "the cancelled in-flight request must still be counted: {snap:?}"
+    );
+    assert!(
+        snap.error_counts.keys().any(|k| k.contains("cancelled")),
+        "a cancelled request must be labelled: {:?}",
+        snap.error_counts
+    );
+}
+
+// SCENE:   operator runs a valid load test against a fast target
+// SEAM:    LoadEngine run -> RunStats::snapshot() and the final published
+//          channel frame
+// ASSERTS: both paths agree on every run counter, dropped_scheduled is 0,
+//          requests > 0 (upstream not silent), and measurement_valid is
+//          present as `true` on the snapshot's public form
+// MUTANT:  zero the run fields in the collector snapshot (the 0.1.2
+//          behaviour) or leave measurement_valid off the snapshot; the
+//          present-and-true assertion goes red (F-09/F-11, ticket 08)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_valid_run_snapshot_is_measurement_valid_on_every_path() {
+    let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
+    let mut harness = Harness::new(cfg_for(&server.url("/fast"))).expect("engine");
+    harness.run().await;
+
+    let snap = harness.snapshot();
+    assert!(snap.requests > 0, "the run must have executed requests");
+    assert_eq!(snap.dropped_scheduled, 0, "a fast target sheds nothing");
+    assert_eq!(
+        measurement_valid_of(&snap),
+        serde_json::Value::Bool(true),
+        "a run with no shed requests is measurement-valid and the snapshot \
+         must say so itself: {snap:?}"
+    );
+    assert!(
+        snap.measurement_valid,
+        "the typed measurement_valid field must agree with the serde form: {snap:?}"
+    );
+
+    let frame = last_published_frame(&mut harness);
+    assert_paths_agree(&snap, &frame);
+}
+
+// SCENE:   operator saturates the generator against a slow target
+// SEAM:    LoadEngine run -> RunStats::snapshot() and the final published
+//          channel frame
+// ASSERTS: dropped_scheduled > 0 on the authoritative snapshot and both
+//          paths agree, and measurement_valid is present as `false`
+// MUTANT:  derive validity in each consumer instead of the snapshot, or
+//          zero dropped_scheduled on one path; the paths disagree or the
+//          present-and-false assertion goes red (F-09/F-11, ticket 08)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shed_run_snapshot_is_measurement_invalid_on_every_path() {
+    let server = dummy_server().await;
+    let mut cfg = cfg_for(&server.url("/slow"));
+    cfg.target_rps = 10_000;
+    cfg.max_concurrency = 1;
+    let mut harness = Harness::new(cfg).expect("engine");
+    harness.run().await;
+
+    let snap = harness.snapshot();
+    assert!(
+        snap.dropped_scheduled > 0,
+        "the saturated fixture must actually shed: {snap:?}"
+    );
+    assert_eq!(
+        measurement_valid_of(&snap),
+        serde_json::Value::Bool(false),
+        "a shed run is measurement-invalid and the snapshot must say so \
+         itself: {snap:?}"
+    );
+    assert!(
+        !snap.measurement_valid,
+        "the typed measurement_valid field must agree with the serde form: {snap:?}"
+    );
+
+    let frame = last_published_frame(&mut harness);
+    assert_paths_agree(&snap, &frame);
 }

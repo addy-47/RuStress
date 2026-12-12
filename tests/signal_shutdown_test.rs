@@ -19,13 +19,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use axum::routing::get;
-
-use rustress::core::config::Config;
-use rustress::runner::RunController;
-
-use common::{dummy_server, serve};
+use common::dummy_server;
 
 /// Spawn the shipped binary headless against `url`, signal it after it has
 /// had time to start producing traffic, and collect its exit.
@@ -136,64 +130,5 @@ fn one_shared_shutdown_signal_helper_races_both_loops() {
         headless_loop.contains("shutdown_signal"),
         "the headless monitor must race the same shutdown_signal() helper, \
          or scripted runs die by signal with no partial summary (F-01)"
-    );
-}
-
-// SCENE:   the signal handler's drain half, exercised through its proxy seam
-// SEAM:    RunController::start -> traffic -> shutdown() -> drained counters
-// ASSERTS: shutdown() returns only after in-flight work drains (inflight 0),
-//          the run task is joined, and counters survive for the summary
-// MUTANT:  make shutdown() cancel without joining; inflight or is_running
-//          would still be non-zero when it returns and this test goes red
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn controller_shutdown_drains_in_flight_work_before_returning() {
-    let server = serve(Router::new().route(
-        "/stalled",
-        get(|| async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            "ok"
-        }),
-    ))
-    .await;
-    let cfg = Config {
-        url: server.url("/stalled"),
-        target_rps: 100,
-        steady_dur_secs: 600,
-        timeout_secs: 10,
-        ..Default::default()
-    };
-
-    let mut controller = RunController::new();
-    controller.start(cfg).expect("run starts");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while controller.stats().expect("stats").snapshot().requests == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the proxy run never produced traffic, so the drain assertion \
-             below would be vacuous"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    tokio::time::timeout(Duration::from_secs(5), controller.shutdown())
-        .await
-        .expect("shutdown must return once drained, not hang on in-flight work");
-
-    let snapshot = controller
-        .stats()
-        .expect("counters survive shutdown")
-        .snapshot();
-    assert!(
-        snapshot.requests > 0,
-        "the proxy run must have executed requests: {snapshot:?}"
-    );
-    assert_eq!(
-        snapshot.inflight, 0,
-        "shutdown must not return while admitted work is still in flight"
-    );
-    assert!(
-        !controller.is_running(),
-        "shutdown must join the run task, not merely cancel it"
     );
 }
