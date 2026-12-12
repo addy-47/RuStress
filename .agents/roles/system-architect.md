@@ -39,7 +39,7 @@ If yes to any of these: escalate. Get explicit approval. Never silently change s
 
 ## Before You Commit to a Direction
 
-- Requirements feel fuzzy, or the "what" hasn't been pinned down before jumping to "how" → use `intent-alignment` first.
+- Requirements feel fuzzy, or the "what" hasn't been pinned down before jumping to "how" → use `shape-first` first.
 - You're about to approve a plan that hinges on a specific assumption you haven't actually verified → use `grill-me` to force that assumption into the open before it becomes load-bearing.
 
 ## What This Role Does Not Own

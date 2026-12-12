@@ -1,0 +1,54 @@
+---
+description: Test and benchmark governance for RuStress — zero mocks, real targets, crash-safety tests, mutation validation. Calibrated from upstream testing-governance and the retired testing-style-guide. Read before writing/running tests or benchmarks.
+---
+
+# RuStress — Testing Governance
+
+## 1. The zero-mock rule (hard)
+
+No hand-written mocks for production interfaces: no `MockHttpClient`, fake transport, stub responder, or `#[cfg(test)]` production branches that exist only for tests. The `dummy` axum server is **production code on a real socket** — using it is integration testing, not mocking.
+
+| Need | Real mechanism |
+|---|---|
+| HTTP target | `rustress::dummy::DummyServer` on an ephemeral port |
+| Specific status/latency/body | Real in-test axum `Router` bound to port 0; `tokio::time::sleep` in a handler |
+| Malformed/truncated response | Real `TcpListener` writing raw bytes then closing |
+| File templates | Real `tempfile` files |
+
+Missing fixture behaviour ⇒ add a route to the dummy server. It improves the product.
+
+## 2. Taxonomy and placement
+
+| Category | Location | Command |
+|---|---|---|
+| Unit | `#[cfg(test)] mod tests` in target file | `cargo test --lib` (via safe-cargo) |
+| Integration | `tests/<feature>_test.rs`, public API only | `cargo test --test <name>` |
+| Benchmark | `benches/<feature>_bench.rs`, `harness = false`, refuse under `debug_assertions` | `cargo bench` |
+| Example | `examples/<name>.rs`, public API only | `cargo run --release --example <name>` |
+
+**Direction check:** assert on the observable exit of the production entry seam (engine → real socket → `StatsSnapshot`), never on a downstream consumer of a value or a leaf helper in disguise.
+
+## 3. Crash-safety tests (mandatory, never delete)
+
+These exist because the tool OOM'd its author's machine. Every bound needs a test that goes red when the bound is removed, mutation-validated (§5):
+
+- Retention ring: 100k results into capacity-16 ring ⇒ `len()==16`, evictions counted.
+- Error-key budget: thousands of unique errors ⇒ capped keys + overflow bucket holds remainder.
+- Capture cap at the exact boundary: 2048 bytes complete, 2049 truncated with marker (`/sized?bytes=N`).
+- Memory scaling: identical concurrency, different request counts ⇒ same peak RSS (positive control proves the `/proc` probe can see retention).
+- Concurrency ceiling high-water mark + `dropped_scheduled > 0` under saturation.
+- Terminal restoration is structural: grep-assert terminal calls exist only in `tui/guard.rs`; no profile sets `panic`.
+
+**Hazard:** the `/big`-route memory tests allocate hundreds of MB and are `#[ignore]`d locally by design. Run explicitly: `cargo test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]` — that decision belongs to the person at the keyboard. CI runs them on a disposable runner.
+
+## 4. Execution discipline
+
+- Always through `./scripts/safe-cargo.sh`; sequential only (contention invalidates timing/RSS); benchmarks/perf always `--release`.
+- Exit code 0 is not evidence. State expected values first; check semantics (p99 ordering, `dropped_scheduled`, bytes on chunked responses), not just "completed".
+- External-target tests are `#[ignore]`d opt-in. Never lower a threshold to get green — a failing assertion is a finding about production.
+
+## 5. Lifecycle: `/create-test` → `/qa` → `/mutate`
+
+Construction (`create-test` skill: entry seam + False-Green table) → execution (`qa` skill: evidence against pre-stated criteria) → mutation proof (`mutate` skill: seed the defect, suite goes red, revert, green). Seven mutations seeded so far all went red (percentile scale, `content_length`, unbounded ring, dropped `validate()`, config erasure, error-key budget, always-truncate). An unmutated crash-safety test is a comment, not a guard.
+
+Roles: Test Engineer produces evidence; QA Engineer audits and gates. Neither approves its own work (`.agents/roles/`).

@@ -1,0 +1,32 @@
+---
+description: Library, CLI, config-file, and report contracts for RuStress (a Rust client, not a web API). Overrides generic upstream backend-contracts API-envelope rules. Read before changing public API, Config serde shape, exit codes, or report formats.
+---
+
+# RuStress — Backend (Library) Contracts
+
+Upstream `backend-contracts.md` assumes a server: versioned `/api/<service>/v1` routes, JSON response envelopes, middleware pipelines, pagination, ORM transactions. **None of that applies here.** RuStress is an HTTP *client* (load generator) plus a dummy target server. This file is the calibrated replacement; where upstream clauses conflict with this file, this file wins.
+
+## 1. Public library contract
+
+- The crate publishes `rustress::` (lib) + `rustress` (bin). Public surface = `src/lib.rs` re-exports (`Config`, `Mode`, `ExperimentResult`, `StatsSnapshot`, `LoadEngine`) plus documented subsystem modules.
+- Constructors validate: `LoadEngine::new` runs `Config::validate`. Library embedders must not be able to bypass bounds.
+- Errors are typed (`thiserror`) at the library boundary; `anyhow` context is CLI-layer only. No `.unwrap()`/`.expect()` in production paths except invariants enforced at construction from compile-time constants. No `let _ = fallible()`.
+
+## 2. Config contract
+
+- `Config` is the wire shape for TOML config files (serde). Field renames/removals need `#[serde(alias)]` and a changelog entry — user config files are a persisted contract.
+- Precedence: CLI > env > config file > defaults (`cli-and-tui.md` §3). A named-but-unreadable config file is a hard error, never silent defaults.
+- Every bounds-bearing field has a named constant, a justified value, and a `validate()` rule (`architecture-invariants.md` §3).
+
+## 3. Report contract
+
+- Outputs: `<prefix>_<timestamp>.csv` (sample window from the bounded ring), `.json`, and `_summary.json` (authoritative `StatsSnapshot` counters + `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`).
+- Totals come from counters, never from the ring (`telemetry-seams.md` §1). Schema changes are versioned and announced; adding fields is compatible, renaming/removing is breaking.
+
+## 4. Dummy server contract
+
+`src/dummy/` is production code: a real axum server tests stand up on real sockets. Routes: `/fast`, `/medium`, `/slow`, `/spike`, `/error`, `/random`, `/big`, `/big-ok`, `/sized?bytes=N` (query parameter, not path — host `matchit` cache quirk, see `docs/recent_work.md`). Missing fixture behaviour ⇒ add a real route, never a mock (`testing-governance.md`).
+
+## 5. Breaking changes
+
+Pre-1.0 semver: breaking public-API or flag changes are allowed in a minor bump **only** with a changelog entry and an ADR when the change is architectural (ADR-0002 is the current example). Silent contract changes are banned regardless of version. A contract change propagates in the same change to: TUI, exporters, `tests/`, examples, README flag table.

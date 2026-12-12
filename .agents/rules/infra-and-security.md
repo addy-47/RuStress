@@ -1,0 +1,42 @@
+---
+description: Build-host safety, target threat model, secret handling, and resource sandboxing for RuStress. Calibrated from upstream infra-and-security (no Docker/cloud topology here). Read before changing build scripts, CI, sandbox limits, or anything that handles target-supplied data or credentials.
+---
+
+# RuStress — Infra, Build Safety & Security
+
+There is no `infra/`, no Docker, no cloud deployment: the deployment target is a single desktop binary (`PRODUCT.md`). Upstream container/cloud clauses do not apply. The real "infrastructure" risks are the build host and the untrusted target.
+
+## 1. Build memory safety (P0)
+
+- **Every cargo invocation goes through `./scripts/safe-cargo.sh`** (cgroup v2 `MemoryMax`, 6G default). An uncapped release build OOM-killed this 15GB/8-core host twice. `.cargo/config.toml` pins `jobs = 2` — do not raise it.
+- Exit 137/143 from the wrapper = the failsafe firing, not a bug. Lower jobs before raising memory; confirm headroom with `free -g` first. Never run a build, a benchmark, and the load generator concurrently — verification is sequential.
+- This rule binds subagents too. No agent raises the cap or job count on its own initiative.
+
+## 2. Threat model: the target is hostile by default
+
+A load generator points at servers it does not control. Assume every response is adversarial:
+
+| Surface | Rule |
+|---|---|
+| Response bodies | Streamed, counted, never materialised; capture capped (2KB) with explicit truncation marker |
+| Error text | Key space capped (64) + overflow bucket; a unique string per request must not grow a map |
+| Template files | Paths may be target-influenced (`{{ read_file(...) }}`); cache capped (256 files, 64MB/file) |
+| URLs/headers | Validated at construction; control characters rejected (`--cookie` parser is the model) |
+| Anything per-request | Bounded by a named constant (§3 of `architecture-invariants.md`) or it does not ship |
+
+## 3. Sandbox / resource ceiling
+
+Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. The 0.1.3 decision (your pick over the recommended watchdog): OS-enforced `rlimit` on a **child worker process** under a terminal-owning supervisor — see ADR-0001 and `docs/future/cli-and-sandbox-spec.md`. Hard invariants:
+
+- A limit kill must never skip terminal restoration (`cli-and-tui.md` §5). Never `rlimit` the supervisor process itself.
+- `RLIMIT_RSS` is unenforced on modern Linux; use `RLIMIT_AS` (+ CPU time) on the child and say so in `--help`.
+- Library embedders get the in-process watchdog path; the supervisor pattern is a binary concern.
+
+## 4. Secrets
+
+- Header/cookie values are credentials (auth tokens, session cookies). Never log them, never include them in reports, errors, or `tracing` spans. Parse errors name the flag, not the value.
+- No secret lives in the repo. Tokens used in examples are placeholders (`abc123`).
+
+## 5. Release hygiene
+
+`cargo publish` excludes `.agents/`, `docs/` is not shipped either (check `exclude` in `Cargo.toml` when adding top-level paths). `cargo doc --no-deps` warning-free and clippy `-D warnings` clean before publishing (see `stack-conventions.md`).

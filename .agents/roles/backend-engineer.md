@@ -53,7 +53,7 @@ Before implementing any step, state:
 After each step run:
 
 ```bash
-cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test --all-targets
+./scripts/safe-cargo.sh fmt --check; ./scripts/safe-cargo.sh clippy --all-targets -- -D warnings; ./scripts/safe-cargo.sh test --all-targets; ./scripts/safe-cargo.sh test --doc
 ```
 
 No warnings left unreviewed. If a bound is introduced, it needs a name in `core/constants.rs`, a justifying comment, a validation rule in `Config::validate`, and a crash-safety test.

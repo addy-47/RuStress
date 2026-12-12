@@ -1,13 +1,11 @@
 name: CI
 
-# Verification runs on every push to a branch and on every pull request.
-# Publishing is gated separately, below, to `refs/tags/v*` only.
+# Verification and publishing run only when a version tag is pushed.
+# Branch pushes and pull requests do not trigger CI.
 on:
   push:
-    branches: [master, main]
     tags:
       - 'v*'
-  pull_request:
 
 env:
   CARGO_TERM_COLOR: always
