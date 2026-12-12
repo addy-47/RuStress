@@ -1,8 +1,12 @@
+mod cli;
+
 use anyhow::Result;
 use clap::Parser;
-use rustress::cli::args::{Cli, Commands};
-use rustress::cli::commands;
+use rustress::RunnerError;
 use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
+
+use cli::commands;
+use cli::{Cli, Commands};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -13,7 +17,7 @@ async fn main() -> Result<()> {
         Some(Commands::Report { input }) => commands::report::run(&input),
         None => {
             let quiet = cli.quiet;
-            let cfg = cli.into_config();
+            let cfg = cli.build_config();
 
             if cfg.url.is_empty() && cfg.command.is_none() {
                 commands::tui_mode::run_tui(cfg).await
@@ -37,8 +41,12 @@ async fn main() -> Result<()> {
     // `.context(...)` wrapping a marker cannot silently degrade 130 to 1.
     match result {
         Err(e)
-            if e.chain()
-                .any(|cause| cause.downcast_ref::<SignalShutdown>().is_some()) =>
+            if e.chain().any(|cause| {
+                cause.downcast_ref::<SignalShutdown>().is_some()
+                    || cause
+                        .downcast_ref::<RunnerError>()
+                        .is_some_and(|err| matches!(err, RunnerError::SignalShutdown))
+            }) =>
         {
             std::process::exit(130);
         }

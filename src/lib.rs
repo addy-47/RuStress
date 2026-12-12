@@ -15,7 +15,9 @@
 //! | [`tui`] | Interactive ratatui dashboard |
 //! | [`export`] | CSV / JSON / summary report writers |
 //! | [`dummy`] | Built-in target HTTP server for self-testing |
-//! | [`cli`] | Argument definitions and subcommand dispatch |
+//!
+//! The `cli` module is binary-only: it is declared in `main.rs`, not here,
+//! so library embedders cannot reach the argument/dispatch surface.
 //!
 //! # Example
 //!
@@ -24,7 +26,7 @@
 //! use rustress::runner::LoadEngine;
 //! use tokio::sync::mpsc;
 //!
-//! # async fn run() -> anyhow::Result<()> {
+//! # async fn run() -> Result<(), rustress::RunnerError> {
 //! let cfg = Config {
 //!     url: "http://127.0.0.1:8080/fast".into(),
 //!     target_rps: 200,
@@ -38,7 +40,6 @@
 //! # }
 //! ```
 
-pub mod cli;
 pub mod core;
 pub mod dummy;
 pub mod export;
@@ -48,6 +49,7 @@ pub mod templates;
 pub mod tui;
 
 pub use core::config::{Config, Mode};
+pub use core::error::{ConfigError, ExportError, RunnerError, TemplateError};
 pub use core::result::ExperimentResult;
 pub use core::snapshot::StatsSnapshot;
-pub use runner::LoadEngine;
+pub use runner::{LoadEngine, RunController};

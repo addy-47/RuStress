@@ -1,3 +1,4 @@
+use crate::core::error::ExportError;
 use crate::core::snapshot::StatsSnapshot;
 use serde_json::json;
 
@@ -8,7 +9,11 @@ use serde_json::json;
 /// ring instead would emit a second, different set of numbers for any run
 /// longer than the ring, with nothing marking the file as partial. The
 /// retention counts are included so the artifact states what it is.
-pub fn export_summary(results_len: usize, snap: &StatsSnapshot, path: &str) -> anyhow::Result<()> {
+pub fn export_summary(
+    results_len: usize,
+    snap: &StatsSnapshot,
+    path: &str,
+) -> Result<(), ExportError> {
     let summary = json!({
         "total_requests": snap.requests,
         "total_success": snap.success,
@@ -24,7 +29,12 @@ pub fn export_summary(results_len: usize, snap: &StatsSnapshot, path: &str) -> a
         "max_us": (snap.max_service_ms * 1000.0) as u64,
     });
 
-    std::fs::write(path, serde_json::to_string_pretty(&summary)?)?;
+    let text =
+        serde_json::to_string_pretty(&summary).map_err(|e| ExportError::Json(e.to_string()))?;
+    std::fs::write(path, text.as_bytes()).map_err(|source| ExportError::Io {
+        path: path.to_string(),
+        source,
+    })?;
     Ok(())
 }
 

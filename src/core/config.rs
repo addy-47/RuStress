@@ -9,6 +9,7 @@ use crate::core::constants::{
     MAX_DURATION_SECS, MAX_IDLE_CONNS_PER_HOST, MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_HEADERS,
     MAX_REQUEST_TIMEOUT_SECS, MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
 };
+use crate::core::error::ConfigError;
 
 /// Load generation mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +142,7 @@ impl Config {
 
     /// Validate configuration, rejecting values that would deadlock the engine
     /// or exhaust host resources.
-    pub fn validate(&self) -> Result<(), Vec<String>> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         let mut errors = Vec::new();
 
         if self.mode == Mode::Rps && self.target_rps == 0 {
@@ -279,7 +280,7 @@ impl Config {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(errors)
+            Err(ConfigError::Invalid(errors))
         }
     }
 }
@@ -502,7 +503,9 @@ mod tests {
         };
         let errors = cfg
             .validate()
-            .expect_err("a zero-permit semaphore must be rejected");
+            .expect_err("a zero-permit semaphore must be rejected")
+            .messages()
+            .to_vec();
         assert_eq!(
             errors.len(),
             1,
@@ -657,7 +660,9 @@ mod tests {
             let errors = cfg
                 .validate()
                 .err()
-                .unwrap_or_else(|| panic!("{field} one past its maximum must be rejected"));
+                .unwrap_or_else(|| panic!("{field} one past its maximum must be rejected"))
+                .messages()
+                .to_vec();
             assert!(
                 errors.iter().any(|e| e.contains(field)),
                 "the rejection must name {field}: {errors:?}"
@@ -771,7 +776,9 @@ mod tests {
             let errors = cfg
                 .validate()
                 .err()
-                .unwrap_or_else(|| panic!("{field} past its bound must be rejected"));
+                .unwrap_or_else(|| panic!("{field} past its bound must be rejected"))
+                .messages()
+                .to_vec();
             assert!(
                 errors.iter().any(|e| e.contains(field)),
                 "the rejection must name {field}: {errors:?}"
@@ -787,7 +794,7 @@ mod tests {
             total_past_max
                 .validate()
                 .err()
-                .is_some_and(|e| e.iter().any(|m| m.contains("duration"))),
+                .is_some_and(|e| e.messages().iter().any(|m| m.contains("duration"))),
             "a total past the maximum must be rejected: {:?}",
             total_past_max.validate()
         );
@@ -802,7 +809,7 @@ mod tests {
             many_headers
                 .validate()
                 .err()
-                .is_some_and(|e| e.iter().any(|m| m.contains("header"))),
+                .is_some_and(|e| e.messages().iter().any(|m| m.contains("header"))),
             "more than {MAX_REQUEST_HEADERS} headers must be rejected"
         );
 
@@ -815,7 +822,7 @@ mod tests {
             blank_command
                 .validate()
                 .err()
-                .is_some_and(|e| e.iter().any(|m| m.contains("command"))),
+                .is_some_and(|e| e.messages().iter().any(|m| m.contains("command"))),
             "a blank command must be rejected: {:?}",
             blank_command.validate()
         );

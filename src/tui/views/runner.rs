@@ -10,6 +10,7 @@ use tui_input::backend::crossterm::EventHandler;
 
 use super::helpers::vertical_chunks;
 use crate::core::config::{Config, Mode};
+use crate::core::error::ConfigError;
 use crate::tui::theme::Theme;
 
 /// Configuration form field indices.
@@ -408,7 +409,7 @@ impl RunnerView {
     ///
     /// No value is silently replaced with a default: a run must never execute
     /// against numbers the operator did not enter.
-    pub fn get_config(&self) -> Result<Config, Vec<String>> {
+    pub fn get_config(&self) -> Result<Config, ConfigError> {
         let url = self.inputs[0].1.value().to_string();
         let method = self.inputs[1].1.value().to_string();
         let headers_raw = self.inputs[2].1.value();
@@ -430,26 +431,26 @@ impl RunnerView {
         };
         let target = match parse_field("Target", target_raw, &mut errors) {
             Some(value) => value,
-            None => return Err(errors),
+            None => return Err(ConfigError::Invalid(errors)),
         };
         let duration = match parse_field("Duration", duration_raw, &mut errors) {
             Some(value) => value,
-            None => return Err(errors),
+            None => return Err(ConfigError::Invalid(errors)),
         };
         let ramp_up = match parse_field("Ramp Up", ramp_up_raw, &mut errors) {
             Some(value) => value,
-            None => return Err(errors),
+            None => return Err(ConfigError::Invalid(errors)),
         };
         let ramp_down = match parse_field("Ramp Down", ramp_down_raw, &mut errors) {
             Some(value) => value,
-            None => return Err(errors),
+            None => return Err(ConfigError::Invalid(errors)),
         };
         let think_time = match parse_field("Think Time", think_time_raw, &mut errors) {
             Some(value) => value,
-            None => return Err(errors),
+            None => return Err(ConfigError::Invalid(errors)),
         };
         if !errors.is_empty() {
-            return Err(errors);
+            return Err(ConfigError::Invalid(errors));
         }
 
         let mode = if self.load_mode == "users" {
@@ -719,7 +720,10 @@ mod tests {
             .get_config()
             .expect_err("a header without ':' must fail");
         assert!(
-            errors.iter().any(|e| e.contains("Authorization")),
+            errors
+                .messages()
+                .iter()
+                .any(|e| e.contains("Authorization")),
             "{errors:?}"
         );
     }
@@ -729,6 +733,9 @@ mod tests {
         let mut view = RunnerView::new(Config::default());
         view.inputs[6].1 = Input::new("abc".to_string());
         let errors = view.get_config().expect_err("a bad duration must fail");
-        assert!(errors.iter().any(|e| e.contains("Duration")), "{errors:?}");
+        assert!(
+            errors.messages().iter().any(|e| e.contains("Duration")),
+            "{errors:?}"
+        );
     }
 }

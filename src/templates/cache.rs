@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::core::constants::{
     MAX_CACHED_TEMPLATE_FILES, MAX_TEMPLATE_CACHE_TOTAL_BYTES, MAX_TEMPLATE_FILE_BYTES,
 };
+use crate::core::error::TemplateError;
 
 /// All file-cache state behind one lock, so the shared entry cap and the
 /// shared aggregate byte cap cannot drift apart between the two maps.
@@ -50,14 +51,19 @@ impl FileCache {
     ///
     /// Runs outside any lock, before the file is read. The length feeds the
     /// reservation taken before any bytes are materialised.
-    fn metadata_len(path: &str) -> anyhow::Result<u64> {
+    fn metadata_len(path: &str) -> Result<u64, TemplateError> {
         let len = fs::metadata(path)
-            .map_err(|e| anyhow::anyhow!("failed to read metadata for '{path}': {e}"))?
+            .map_err(|source| TemplateError::Metadata {
+                path: path.to_string(),
+                source,
+            })?
             .len();
         if len > MAX_TEMPLATE_FILE_BYTES {
-            anyhow::bail!(
-                "template file '{path}' is {len} bytes, above the {MAX_TEMPLATE_FILE_BYTES} byte limit"
-            );
+            return Err(TemplateError::FileTooLarge {
+                path: path.to_string(),
+                len,
+                limit: MAX_TEMPLATE_FILE_BYTES,
+            });
         }
         Ok(len)
     }
@@ -98,7 +104,7 @@ impl FileCache {
     /// Reserve `reserved` bytes against the aggregate cap under the lock,
     /// before any file bytes are read. The single-loader lock guarantees at
     /// most one live reservation, so the entry check cannot be raced.
-    fn reserve(&self, path: &str, reserved: u64) -> anyhow::Result<()> {
+    fn reserve(&self, path: &str, reserved: u64) -> Result<(), TemplateError> {
         let mut inner = self.inner.write();
         Self::check_insert(&inner, path, reserved)?;
         inner.total_bytes = inner.total_bytes.saturating_add(reserved);
@@ -121,21 +127,23 @@ impl FileCache {
         path: &str,
         reserved: u64,
         actual: u64,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), TemplateError> {
         let without_reservation = inner.total_bytes.saturating_sub(reserved);
         let entry_count = inner.lines.len() + inner.raw.len();
         if entry_count >= MAX_CACHED_TEMPLATE_FILES {
             inner.total_bytes = without_reservation;
-            anyhow::bail!(
-                "template file cache is full ({MAX_CACHED_TEMPLATE_FILES} entries); refusing '{path}'"
-            );
+            return Err(TemplateError::CacheFull {
+                cap: MAX_CACHED_TEMPLATE_FILES,
+                path: path.to_string(),
+            });
         }
         if without_reservation.saturating_add(actual) > MAX_TEMPLATE_CACHE_TOTAL_BYTES {
             inner.total_bytes = without_reservation;
-            anyhow::bail!(
-                "template file cache byte limit ({MAX_TEMPLATE_CACHE_TOTAL_BYTES} bytes) \
-                 exceeded by '{path}' ({actual} bytes)"
-            );
+            return Err(TemplateError::CacheByteLimit {
+                cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                path: path.to_string(),
+                bytes: actual,
+            });
         }
         inner.total_bytes = without_reservation.saturating_add(actual);
         Ok(())
@@ -146,18 +154,23 @@ impl FileCache {
     /// The `take` bound closes the gap between the metadata check and the
     /// read: a file that grows in between is refused, not materialised
     /// without limit. Runs outside any lock.
-    fn read_bounded(path: &str) -> anyhow::Result<String> {
-        let file = fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("failed to read file '{path}': {e}"))?;
+    fn read_bounded(path: &str) -> Result<String, TemplateError> {
+        let map_io = |source| TemplateError::Io {
+            path: path.to_string(),
+            source,
+        };
+        let file = fs::File::open(path).map_err(map_io)?;
         let mut content = String::new();
         file.take(MAX_TEMPLATE_FILE_BYTES + 1)
             .read_to_string(&mut content)
-            .map_err(|e| anyhow::anyhow!("failed to read file '{path}': {e}"))?;
+            .map_err(map_io)?;
         let len = content.len() as u64;
         if len > MAX_TEMPLATE_FILE_BYTES {
-            anyhow::bail!(
-                "template file '{path}' is {len} bytes, above the {MAX_TEMPLATE_FILE_BYTES} byte limit"
-            );
+            return Err(TemplateError::FileTooLarge {
+                path: path.to_string(),
+                len,
+                limit: MAX_TEMPLATE_FILE_BYTES,
+            });
         }
         Ok(content)
     }
@@ -165,24 +178,26 @@ impl FileCache {
     /// Refuse a new entry that would break the shared entry cap or the
     /// shared aggregate byte cap. Called under the write lock at insert
     /// time, so the accounting cannot race another insertion.
-    fn check_insert(inner: &CacheInner, path: &str, entry_bytes: u64) -> anyhow::Result<()> {
+    fn check_insert(inner: &CacheInner, path: &str, entry_bytes: u64) -> Result<(), TemplateError> {
         let entry_count = inner.lines.len() + inner.raw.len();
         if entry_count >= MAX_CACHED_TEMPLATE_FILES {
-            anyhow::bail!(
-                "template file cache is full ({MAX_CACHED_TEMPLATE_FILES} entries); refusing '{path}'"
-            );
+            return Err(TemplateError::CacheFull {
+                cap: MAX_CACHED_TEMPLATE_FILES,
+                path: path.to_string(),
+            });
         }
         if inner.total_bytes.saturating_add(entry_bytes) > MAX_TEMPLATE_CACHE_TOTAL_BYTES {
-            anyhow::bail!(
-                "template file cache byte limit ({MAX_TEMPLATE_CACHE_TOTAL_BYTES} bytes) \
-                 exceeded by '{path}' ({entry_bytes} bytes)"
-            );
+            return Err(TemplateError::CacheByteLimit {
+                cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                path: path.to_string(),
+                bytes: entry_bytes,
+            });
         }
         Ok(())
     }
 
     /// Get lines from a file, loading from disk on first access.
-    pub fn get_lines(&self, path: &str) -> anyhow::Result<Arc<Vec<String>>> {
+    pub fn get_lines(&self, path: &str) -> Result<Arc<Vec<String>>, TemplateError> {
         {
             let inner = self.inner.read();
             if let Some(lines) = inner.lines.get(path) {
@@ -230,7 +245,7 @@ impl FileCache {
     }
 
     /// Get full file contents, loading from disk on first access.
-    pub fn get_raw(&self, path: &str) -> anyhow::Result<Arc<str>> {
+    pub fn get_raw(&self, path: &str) -> Result<Arc<str>, TemplateError> {
         {
             let inner = self.inner.read();
             if let Some(content) = inner.raw.get(path) {

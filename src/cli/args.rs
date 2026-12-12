@@ -1,6 +1,6 @@
-use crate::core::config::{Config, Mode};
-use crate::core::constants::VERSION;
 use clap::{Parser, Subcommand};
+use rustress::core::config::{Config, Mode};
+use rustress::core::constants::VERSION;
 
 const HELP_BANNER: &str = concat!(
     "\x1b[38;2;196;248;245m██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗\x1b[0m\n",
@@ -153,7 +153,7 @@ pub enum Commands {
 
 impl Cli {
     /// Load config from file if specified, then override with CLI flags.
-    pub fn into_config(&self) -> Config {
+    pub fn build_config(&self) -> Config {
         // Start with defaults or load from file
         let mut cfg = match self.config {
             Some(ref path) => match load_config_file(path) {

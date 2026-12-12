@@ -92,7 +92,7 @@ impl LatencyHistogram {
     /// Each call merges every shard, so reads through `PercentileExt`
     /// (p50/p90/p95/p99/…) are expensive per call and torn across calls:
     /// separate calls can observe different merged images while recording
-    /// continues. Prefer one batch read ([`Self::snapshot_percentiles_ms`])
+    /// continues. Prefer one batch read (`Self::snapshot_percentiles_ms`)
     /// when several percentiles are needed together.
     pub fn value_at_quantile(&self, quantile: f64) -> u64 {
         self.merged().value_at_quantile(quantile)

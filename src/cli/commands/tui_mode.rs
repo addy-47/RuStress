@@ -1,6 +1,6 @@
-use crate::core::config::Config;
-use crate::core::snapshot::StatsSnapshot;
-use crate::runner::controller::MeasurementInvalid;
+use rustress::core::config::Config;
+use rustress::core::snapshot::StatsSnapshot;
+use rustress::runner::controller::MeasurementInvalid;
 
 /// Run the interactive TUI.
 ///
@@ -9,7 +9,7 @@ use crate::runner::controller::MeasurementInvalid;
 /// and printed a summary of zero requests -- the dashboard's "RUNNING" state
 /// had no traffic behind it.
 pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
-    let stats = crate::tui::run_tui(cfg).await?;
+    let stats = rustress::tui::run_tui(cfg).await?;
 
     // Report from the authoritative counters. The retention ring holds at most
     // RESULT_RING_CAPACITY samples, so deriving totals from it would print

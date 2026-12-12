@@ -1,11 +1,9 @@
-// `bytes` is not a direct dependency and Cargo.toml is out of bounds for
-// this ticket; `axum::body::Bytes` is the `bytes::Bytes` re-export, i.e.
-// the identical type.
-use axum::body::Bytes;
+use bytes::Bytes;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder};
 
 use crate::core::config::Config;
+use crate::core::error::RunnerError;
 
 use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
@@ -45,9 +43,9 @@ impl PreparedRequest {
     /// per-request file lookup and the hazard of splicing an arbitrary path
     /// into a template literal. A missing file is reported at construction
     /// instead of silently producing empty bodies mid-run.
-    pub fn new(cfg: &Config, engine: &TemplateEngine) -> anyhow::Result<Self> {
+    pub fn new(cfg: &Config, engine: &TemplateEngine) -> Result<Self, RunnerError> {
         let method = reqwest::Method::from_bytes(cfg.method.as_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid HTTP method '{}'", cfg.method))?;
+            .map_err(|_| RunnerError::InvalidMethod(cfg.method.clone()))?;
 
         // Eager compile: broken syntax and literal degenerate directives
         // fail construction (startup), before any request is sent.
@@ -55,7 +53,7 @@ impl PreparedRequest {
             true => Some(
                 engine
                     .compile(&cfg.url)
-                    .map_err(|e| anyhow::anyhow!("failed to compile url template: {e}"))?,
+                    .map_err(|source| RunnerError::UrlTemplate { source })?,
             ),
             false => None,
         };
@@ -64,24 +62,27 @@ impl PreparedRequest {
             None => cfg.url.clone(),
         };
 
-        let (static_body, body_template) = match cfg.body.as_deref() {
-            None | Some("") => (None, None),
-            Some(body) if body.starts_with('@') => {
-                let path = body.strip_prefix('@').unwrap_or(body);
-                let contents = engine
-                    .file_cache()
-                    .get_raw(path)
-                    .map_err(|e| anyhow::anyhow!("failed to load body file '{path}': {e}"))?;
-                // An empty `@file` carries no body at all: no bytes and no
-                // injected Content-Type, exactly like an empty inline body.
-                if contents.is_empty() {
-                    (None, None)
-                } else {
-                    split_template(engine, &contents)?
+        let (static_body, body_template) =
+            match cfg.body.as_deref() {
+                None | Some("") => (None, None),
+                Some(body) if body.starts_with('@') => {
+                    let path = body.strip_prefix('@').unwrap_or(body);
+                    let contents = engine.file_cache().get_raw(path).map_err(|source| {
+                        RunnerError::BodyFile {
+                            path: path.to_string(),
+                            source,
+                        }
+                    })?;
+                    // An empty `@file` carries no body at all: no bytes and no
+                    // injected Content-Type, exactly like an empty inline body.
+                    if contents.is_empty() {
+                        (None, None)
+                    } else {
+                        split_template(engine, &contents)?
+                    }
                 }
-            }
-            Some(body) => split_template(engine, body)?,
-        };
+                Some(body) => split_template(engine, body)?,
+            };
 
         let mut has_content_type = false;
         let mut static_headers = Vec::with_capacity(cfg.headers.len());
@@ -91,20 +92,27 @@ impl PreparedRequest {
             // Silently dropping a malformed header means an auth header never
             // reaches the target and every request 401s with no explanation.
             let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| anyhow::anyhow!("invalid header name '{name}'"))?;
+                .map_err(|_| RunnerError::InvalidHeaderName { name: name.clone() })?;
             if header_name == reqwest::header::CONTENT_TYPE {
                 has_content_type = true;
             }
             if has_template(value) {
-                let compiled = engine.compile(value).map_err(|e| {
-                    anyhow::anyhow!("failed to compile header '{name}' template: {e}")
-                })?;
+                let compiled =
+                    engine
+                        .compile(value)
+                        .map_err(|source| RunnerError::HeaderTemplate {
+                            name: name.clone(),
+                            source,
+                        })?;
                 templated_headers.push((header_name, compiled));
             } else {
                 // Control characters and other invalid bytes are rejected
                 // here, once, instead of failing every request build.
-                let header_value = HeaderValue::from_str(value)
-                    .map_err(|e| anyhow::anyhow!("invalid header value for '{name}': {e}"))?;
+                let header_value =
+                    HeaderValue::from_str(value).map_err(|e| RunnerError::InvalidHeaderValue {
+                        name: name.clone(),
+                        message: e.to_string(),
+                    })?;
                 static_headers.push((header_name, header_value));
             }
         }
@@ -141,7 +149,7 @@ impl PreparedRequest {
         client: &Client,
         engine: &TemplateEngine,
         ctx: &TemplateContext,
-    ) -> Result<RequestBuilder, String> {
+    ) -> Result<RequestBuilder, RunnerError> {
         // Borrow the static URL in place: a rendered `String` exists only
         // for a templated URL, so the static path clones nothing.
         let rendered_url;
@@ -153,7 +161,7 @@ impl PreparedRequest {
             None => self.static_url.as_str(),
         };
         if url.is_empty() {
-            return Err("request url is empty".to_string());
+            return Err(RunnerError::EmptyUrl);
         }
 
         let mut request = client.request(self.method.clone(), url);
@@ -194,26 +202,26 @@ fn has_template(value: &str) -> bool {
 fn split_template(
     engine: &TemplateEngine,
     body: &str,
-) -> anyhow::Result<(Option<Bytes>, Option<CompiledTemplate>)> {
+) -> Result<(Option<Bytes>, Option<CompiledTemplate>), RunnerError> {
     if has_template(body) {
         let compiled = engine
             .compile(body)
-            .map_err(|e| anyhow::anyhow!("failed to compile body template: {e}"))?;
+            .map_err(|source| RunnerError::BodyTemplate { source })?;
         Ok((None, Some(compiled)))
     } else {
         Ok((Some(Bytes::copy_from_slice(body.as_bytes())), None))
     }
 }
 
-/// Render a compiled template, mapping failures onto an error string.
+/// Render a compiled template, mapping failures onto `RunnerError`.
 fn render(
     template: &CompiledTemplate,
     engine: &TemplateEngine,
     ctx: &TemplateContext,
-) -> Result<String, String> {
+) -> Result<String, RunnerError> {
     template
         .render(engine, ctx)
-        .map_err(|e| format!("template render failed: {e}"))
+        .map_err(|source| RunnerError::Render { source })
 }
 
 #[cfg(test)]
@@ -369,7 +377,7 @@ mod tests {
         let err = p
             .build(&client, &engine(), &TemplateContext::default())
             .unwrap_err();
-        assert!(err.contains("empty"));
+        assert!(err.to_string().contains("empty"));
     }
 
     #[test]

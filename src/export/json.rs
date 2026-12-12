@@ -1,9 +1,14 @@
+use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
 /// Write the full result set to a pretty-printed JSON file.
-pub fn export_json(results: &[ExperimentResult], path: &str) -> anyhow::Result<()> {
-    let json = serde_json::to_string_pretty(results)?;
-    std::fs::write(path, json.as_bytes())?;
+pub fn export_json(results: &[ExperimentResult], path: &str) -> Result<(), ExportError> {
+    let json =
+        serde_json::to_string_pretty(results).map_err(|e| ExportError::Json(e.to_string()))?;
+    std::fs::write(path, json.as_bytes()).map_err(|source| ExportError::Io {
+        path: path.to_string(),
+        source,
+    })?;
     Ok(())
 }
 

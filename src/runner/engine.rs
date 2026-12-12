@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::core::config::{Config, Mode};
 use crate::core::constants::{DRAIN_GRACE_SECS, STATS_UPDATE_INTERVAL_MS};
+use crate::core::error::RunnerError;
 use crate::runner::client::build_client;
 use crate::runner::executor::{execute_http, execute_script};
 use crate::runner::ramp::current_rps;
@@ -53,7 +54,7 @@ impl LoadEngine {
     pub fn new(
         cfg: Config,
         updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, RunnerError> {
         let retain_results = cfg.out_prefix.is_some();
         Self::build(cfg, updates, retain_results)
     }
@@ -68,7 +69,7 @@ impl LoadEngine {
         cfg: Config,
         updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
         retain_results: bool,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, RunnerError> {
         Self::build(cfg, updates, retain_results)
     }
 
@@ -76,13 +77,11 @@ impl LoadEngine {
         cfg: Config,
         updates: tokio::sync::mpsc::Sender<crate::core::snapshot::StatsSnapshot>,
         retain_results: bool,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, RunnerError> {
         // Validation lives here, not in the CLI, so that a library embedder
         // cannot bypass it. Without this call every bound in `Config` is inert
         // and an out-of-range `num_users` reaches `run_users` unbounded.
-        if let Err(errors) = cfg.validate() {
-            anyhow::bail!("invalid configuration:\n  - {}", errors.join("\n  - "));
-        }
+        cfg.validate()?;
         // Retention precedence: an export prefix always retains per-request
         // results, whatever the explicit flag says.
         let retain_results = retain_results || cfg.out_prefix.is_some();
@@ -97,7 +96,7 @@ impl LoadEngine {
             Some(command) if command.contains("{{") => Some(
                 template_engine
                     .compile(command)
-                    .map_err(|e| anyhow::anyhow!("failed to compile script template: {e}"))?,
+                    .map_err(|source| RunnerError::ScriptTemplate { source })?,
             ),
             _ => None,
         };

@@ -3,6 +3,8 @@ use rand::Rng;
 use std::time::Duration;
 use tracing::info;
 
+use crate::core::error::RunnerError;
+
 /// Built-in test HTTP server with varied endpoints for load testing.
 pub struct DummyServer {
     port: u16,
@@ -39,7 +41,7 @@ impl DummyServer {
             .with_state(())
     }
 
-    pub async fn run(&self) -> anyhow::Result<()> {
+    pub async fn run(&self) -> Result<(), RunnerError> {
         let app = Self::router();
 
         let addr = format!("0.0.0.0:{}", self.port);

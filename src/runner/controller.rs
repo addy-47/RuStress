@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::config::Config;
 use crate::core::constants::STATS_CHANNEL_CAPACITY;
+use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::LoadEngine;
 use crate::runner::stats::RunStats;
@@ -235,13 +236,13 @@ impl RunController {
     /// Returns the configuration error rather than aborting, so a bad value
     /// entered in the dashboard surfaces in the status line instead of killing
     /// the process.
-    pub fn start(&mut self, cfg: Config) -> Result<(), Vec<String>> {
+    pub fn start(&mut self, cfg: Config) -> Result<(), RunnerError> {
         if self.is_running() {
-            return Err(vec!["a run is already in progress".to_string()]);
+            return Err(RunnerError::AlreadyRunning);
         }
 
         let (tx, rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
-        let engine = LoadEngine::new(cfg, tx).map_err(|e| vec![e.to_string()])?;
+        let engine = LoadEngine::new(cfg, tx)?;
         let stats = Arc::clone(engine.stats());
         let cancel = CancellationToken::new();
 

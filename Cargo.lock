@@ -1696,6 +1696,7 @@ version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "clap",
  "clap_complete",

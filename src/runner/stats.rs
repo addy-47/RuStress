@@ -9,7 +9,7 @@ use crate::runner::result_log::ResultLog;
 
 /// Shared, thread-safe metric state for a single load run.
 ///
-/// Aggregate counters live in [`StatsCollector`]. Per-request results are
+/// Aggregate counters live in `StatsCollector`. Per-request results are
 /// retained in a fixed-capacity [`ResultLog`] only when retention was
 /// requested at construction (exporting runs); otherwise `record` pays no
 /// ring lock and no clone per request. The log is a private field: letting

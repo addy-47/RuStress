@@ -4,6 +4,7 @@ use reqwest::Client;
 
 use crate::core::config::Config;
 use crate::core::constants::{DEFAULT_TIMEOUT_SECS, MAX_IDLE_CONNS_PER_HOST};
+use crate::core::error::RunnerError;
 
 /// Build the HTTP client used for load generation.
 ///
@@ -37,7 +38,7 @@ use crate::core::constants::{DEFAULT_TIMEOUT_SECS, MAX_IDLE_CONNS_PER_HOST};
 /// cannot measure TLS handshake rejection, and a target with an expired
 /// certificate reports 200s here. Expose this as a flag rather than leaving it
 /// implicit when adding a TLS-sensitive measurement mode.
-pub fn build_client(cfg: &Config) -> anyhow::Result<Client> {
+pub fn build_client(cfg: &Config) -> Result<Client, RunnerError> {
     let timeout = if cfg.timeout_secs > 0 {
         Duration::from_secs(cfg.timeout_secs)
     } else {
@@ -57,5 +58,5 @@ pub fn build_client(cfg: &Config) -> anyhow::Result<Client> {
         .gzip(true)
         .brotli(true)
         .build()
-        .map_err(|e| anyhow::anyhow!("failed to build HTTP client: {e}"))
+        .map_err(|e| RunnerError::ClientBuild(e.to_string()))
 }

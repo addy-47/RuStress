@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::cache::FileCache;
 use super::context::TemplateContext;
 use crate::core::constants::MAX_COMPILED_TEMPLATES;
+use crate::core::error::TemplateError;
 
 /// Pre-parsed template ready for execution.
 pub type ParsedTemplate = Arc<String>;
@@ -45,7 +46,11 @@ impl CompiledTemplate {
     /// On the owning engine the registered name is trusted. On a foreign
     /// engine the name is never trusted (it may name a different template
     /// there); the source is compiled once into that engine instead.
-    pub fn render(&self, engine: &TemplateEngine, ctx: &TemplateContext) -> anyhow::Result<String> {
+    pub fn render(
+        &self,
+        engine: &TemplateEngine,
+        ctx: &TemplateContext,
+    ) -> Result<String, TemplateError> {
         if self.engine_id == engine.engine_id {
             engine.render_compiled(&self.name, &self.source, ctx)
         } else {
@@ -126,7 +131,7 @@ impl TemplateEngine {
     /// `random_choice([])` fail here, at startup, never at first render.
     /// Non-literal arguments cannot be judged here; the functions
     /// themselves return explicit render errors for those.
-    pub fn compile(&self, raw: &str) -> anyhow::Result<CompiledTemplate> {
+    pub fn compile(&self, raw: &str) -> Result<CompiledTemplate, TemplateError> {
         let processed = Self::preprocess(raw);
         Self::validate_literals(&processed)?;
         let name = self.compile_once(&processed)?;
@@ -144,7 +149,7 @@ impl TemplateEngine {
         name: &str,
         source: &str,
         ctx: &TemplateContext,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, TemplateError> {
         {
             let env = self.env.read();
             if let Ok(tmpl) = env.get_template(name) {
@@ -152,7 +157,7 @@ impl TemplateEngine {
                     .render(minijinja::context! {
                         user_id => &ctx.user_id,
                     })
-                    .map_err(|e| anyhow::anyhow!("failed to render template: {e}"));
+                    .map_err(|e| TemplateError::Render(e.to_string()));
             }
         }
         let registered = self.compile_once(source)?;
@@ -161,7 +166,7 @@ impl TemplateEngine {
 
     /// Compile `source` into the environment if it is not already compiled, and
     /// return the name it is registered under.
-    fn compile_once(&self, source: &str) -> anyhow::Result<Arc<str>> {
+    fn compile_once(&self, source: &str) -> Result<Arc<str>, TemplateError> {
         if let Some(name) = self.compiled.read().get(source) {
             return Ok(Arc::clone(name));
         }
@@ -173,10 +178,9 @@ impl TemplateEngine {
             return Ok(Arc::clone(name));
         }
         if compiled.len() >= MAX_COMPILED_TEMPLATES {
-            anyhow::bail!(
-                "compiled template registry is full ({MAX_COMPILED_TEMPLATES} templates); \
-                 refusing a new distinct template"
-            );
+            return Err(TemplateError::CompiledFull {
+                cap: MAX_COMPILED_TEMPLATES,
+            });
         }
 
         // The environment is `Environment<'static>`, so both the name and the
@@ -190,7 +194,7 @@ impl TemplateEngine {
         self.env
             .write()
             .add_template_owned(name.to_string(), source.to_string())
-            .map_err(|e| anyhow::anyhow!("failed to parse template: {e}"))?;
+            .map_err(|e| TemplateError::Parse(e.to_string()))?;
 
         compiled.insert(source.to_string(), Arc::clone(&name));
 
@@ -198,20 +202,20 @@ impl TemplateEngine {
     }
 
     /// Render an already-compiled template.
-    fn render_named(&self, name: &str, ctx: &TemplateContext) -> anyhow::Result<String> {
+    fn render_named(&self, name: &str, ctx: &TemplateContext) -> Result<String, TemplateError> {
         let env = self.env.read();
         let tmpl = env
             .get_template(name)
-            .map_err(|e| anyhow::anyhow!("failed to get template: {e}"))?;
+            .map_err(|e| TemplateError::Get(e.to_string()))?;
 
         tmpl.render(minijinja::context! {
             user_id => &ctx.user_id,
         })
-        .map_err(|e| anyhow::anyhow!("failed to render template: {e}"))
+        .map_err(|e| TemplateError::Render(e.to_string()))
     }
 
     /// Parse and store a template by name.
-    pub fn parse(&self, name: &str, text: &str) -> anyhow::Result<ParsedTemplate> {
+    pub fn parse(&self, name: &str, text: &str) -> Result<ParsedTemplate, TemplateError> {
         // Preprocess once (same pass as `compile`), then validate literals.
         let processed = Self::preprocess(text).into_owned();
         Self::validate_literals(&processed)?;
@@ -221,16 +225,19 @@ impl TemplateEngine {
         // Replacing an existing name is not a new entry and stays allowed.
         let mut templates = self.templates.write();
         if !templates.contains_key(name) && templates.len() >= MAX_COMPILED_TEMPLATES {
-            anyhow::bail!(
-                "parsed template registry is full ({MAX_COMPILED_TEMPLATES} templates); \
-                 refusing '{name}'"
-            );
+            return Err(TemplateError::ParsedFull {
+                cap: MAX_COMPILED_TEMPLATES,
+                name: name.to_string(),
+            });
         }
 
         self.env
             .write()
             .add_template_owned(name.to_string(), processed.clone())
-            .map_err(|e| anyhow::anyhow!("failed to parse template '{name}': {e}"))?;
+            .map_err(|e| TemplateError::ParseNamed {
+                name: name.to_string(),
+                message: e.to_string(),
+            })?;
 
         let tpl = Arc::new(processed);
         templates.insert(name.to_string(), Arc::clone(&tpl));
@@ -250,7 +257,7 @@ impl TemplateEngine {
         &self,
         template: &ParsedTemplate,
         ctx: &TemplateContext,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String, TemplateError> {
         self.compile(template.as_str())?.render(self, ctx)
     }
 
@@ -260,7 +267,7 @@ impl TemplateEngine {
     /// runner; it delegates to [`compile`](Self::compile) plus render, the
     /// same single path the runner uses with precompiled handles. Prefer
     /// `compile` once and render many times on any hot path.
-    pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> anyhow::Result<String> {
+    pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> Result<String, TemplateError> {
         self.compile(text)?.render(self, ctx)
     }
 
@@ -482,7 +489,7 @@ impl TemplateEngine {
     /// `.` or an identifier character, and only judges arguments that are
     /// plain integer / empty-list literals; every other form is left to
     /// the render-time errors in the registered functions.
-    fn validate_literals(source: &str) -> anyhow::Result<()> {
+    fn validate_literals(source: &str) -> Result<(), TemplateError> {
         let bytes = source.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -526,7 +533,7 @@ impl TemplateEngine {
     /// An identifier preceded by `.` or an identifier character is not the
     /// global function (e.g. `ns.random_int(...)` method-style or glued
     /// text), so it is not judged here.
-    fn scan_block(source: &str, mut i: usize, delim: [u8; 2]) -> anyhow::Result<usize> {
+    fn scan_block(source: &str, mut i: usize, delim: [u8; 2]) -> Result<usize, TemplateError> {
         let bytes = source.as_bytes();
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
@@ -614,7 +621,7 @@ impl TemplateEngine {
 
     /// Bail when a `random_int` call has two integer-literal args and
     /// `min >= max`. `after_name` is just past the function name.
-    fn check_random_int_literal(bytes: &[u8], after_name: usize) -> anyhow::Result<()> {
+    fn check_random_int_literal(bytes: &[u8], after_name: usize) -> Result<(), TemplateError> {
         let mut pos = Self::skip_inline_ws(bytes, after_name);
         if pos >= bytes.len() || bytes[pos] != b'(' {
             return Ok(());
@@ -631,14 +638,16 @@ impl TemplateEngine {
             return Ok(());
         };
         if min >= max {
-            anyhow::bail!("random_int requires min < max, got literal min={min}, max={max}");
+            return Err(TemplateError::InvalidLiteral(format!(
+                "random_int requires min < max, got literal min={min}, max={max}"
+            )));
         }
         Ok(())
     }
 
     /// Bail when a `random_choice` call has an empty list literal.
     /// `after_name` is just past the function name.
-    fn check_random_choice_literal(bytes: &[u8], after_name: usize) -> anyhow::Result<()> {
+    fn check_random_choice_literal(bytes: &[u8], after_name: usize) -> Result<(), TemplateError> {
         let mut pos = Self::skip_inline_ws(bytes, after_name);
         if pos >= bytes.len() || bytes[pos] != b'(' {
             return Ok(());
@@ -649,7 +658,9 @@ impl TemplateEngine {
         }
         pos = Self::skip_inline_ws(bytes, pos + 1);
         if pos < bytes.len() && bytes[pos] == b']' {
-            anyhow::bail!("random_choice requires a non-empty list, got literal []");
+            return Err(TemplateError::InvalidLiteral(
+                "random_choice requires a non-empty list, got literal []".to_string(),
+            ));
         }
         Ok(())
     }
@@ -665,7 +676,7 @@ impl Default for TemplateEngine {
 ///
 /// Swallowing it would send a body missing its data while the run reports a
 /// clean result — the silent-fallback class the style guide forbids.
-fn template_file_error(err: anyhow::Error) -> minijinja::Error {
+fn template_file_error(err: TemplateError) -> minijinja::Error {
     minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
 }
 

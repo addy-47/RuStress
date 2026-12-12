@@ -9,9 +9,10 @@ use super::EventLoop;
 use super::TerminalGuard;
 use super::Theme;
 use crate::core::config::Config;
+use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::RunController;
-use crate::runner::controller::{ShutdownSignals, SignalShutdown};
+use crate::runner::controller::ShutdownSignals;
 use crate::tui::views::helpers::vertical_chunks;
 use crate::tui::views::{DashboardView, RunnerView};
 
@@ -114,7 +115,8 @@ impl App {
                     let config = match self.runner_view.get_config() {
                         Ok(cfg) => cfg,
                         Err(errors) => {
-                            self.status_msg = Some(format!("cannot start: {}", errors.join("; ")));
+                            self.status_msg =
+                                Some(format!("cannot start: {}", errors.messages().join("; ")));
                             return false;
                         }
                     };
@@ -128,7 +130,7 @@ impl App {
                             self.view = AppView::Dashboard;
                         }
                         Err(errors) => {
-                            self.status_msg = Some(format!("cannot start: {}", errors.join("; ")));
+                            self.status_msg = Some(format!("cannot start: {errors}"));
                         }
                     }
                     return false;
@@ -356,7 +358,7 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
 
 pub async fn run_tui(
     cfg: Config,
-) -> anyhow::Result<Option<std::sync::Arc<crate::runner::RunStats>>> {
+) -> Result<Option<std::sync::Arc<crate::runner::RunStats>>, RunnerError> {
     // Register the process-signal streams eagerly, before the terminal is
     // taken over: on Unix, `signal()` installs the handler at creation, so a
     // SIGINT/SIGTERM landing during guard entry is captured, not fatal.
@@ -474,7 +476,7 @@ pub async fn run_tui(
     if force_quit {
         drop(terminal);
         drop(guard);
-        return Err(SignalShutdown.into());
+        return Err(RunnerError::SignalShutdown);
     }
 
     let stats = app.controller.stats().cloned();
@@ -485,7 +487,7 @@ pub async fn run_tui(
     // outranks it because that run already failed on its own terms.
     match draw_error {
         Some(e) => Err(e.into()),
-        None if signalled => Err(SignalShutdown.into()),
+        None if signalled => Err(RunnerError::SignalShutdown),
         None => Ok(stats),
     }
 }

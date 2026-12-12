@@ -45,13 +45,13 @@ pub async fn execute_http(
 
     let request = match prepared.build(client, engine, ctx) {
         Ok(request) => request,
-        Err(message) => {
+        Err(e) => {
             stats.record(failed_outcome(
                 actual_start,
                 scheduled,
                 ctx,
                 0,
-                message,
+                e.to_string(),
                 None,
             ));
             return;

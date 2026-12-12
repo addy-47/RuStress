@@ -7,7 +7,7 @@ use crate::core::result::ExperimentResult;
 /// Fixed-capacity, overwrite-oldest log of per-request results.
 ///
 /// Retained results exist solely so that CSV/JSON report export has samples to
-/// write. Aggregate accuracy is owned by [`crate::metrics::StatsCollector`],
+/// write. Aggregate accuracy is owned by `crate::metrics::StatsCollector`,
 /// which is unbounded-count but O(1) in memory. This buffer deliberately trades
 /// report completeness for a hard memory ceiling: resident memory is a function
 /// of `capacity`, never of how many requests were executed.

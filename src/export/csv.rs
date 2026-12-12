@@ -1,3 +1,4 @@
+use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
 /// JMeter-compatible CSV column order.
@@ -22,9 +23,10 @@ const JMETER_HEADER: [&str; 17] = [
 ];
 
 /// Write results to a JMeter-compatible CSV file.
-pub fn export_csv(results: &[ExperimentResult], path: &str) -> anyhow::Result<()> {
-    let mut wtr = csv::Writer::from_path(path)?;
-    wtr.write_record(JMETER_HEADER)?;
+pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), ExportError> {
+    let mut wtr = csv::Writer::from_path(path).map_err(|e| ExportError::Csv(e.to_string()))?;
+    wtr.write_record(JMETER_HEADER)
+        .map_err(|e| ExportError::Csv(e.to_string()))?;
 
     for r in results {
         let message = r.error.clone().unwrap_or_default();
@@ -46,10 +48,11 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> anyhow::Result<()
             r.latency.as_micros().to_string(),
             "0".to_string(),
             "0".to_string(),
-        ])?;
+        ])
+        .map_err(|e| ExportError::Csv(e.to_string()))?;
     }
 
-    wtr.flush()?;
+    wtr.flush().map_err(|e| ExportError::Csv(e.to_string()))?;
     Ok(())
 }
 

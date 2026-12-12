@@ -1,9 +1,9 @@
-use crate::core::config::Config;
-use crate::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
-use crate::core::snapshot::StatsSnapshot;
-use crate::runner::LoadEngine;
-use crate::runner::controller::{MeasurementInvalid, ShutdownSignals, SignalShutdown};
 use indicatif::{ProgressBar, ProgressStyle};
+use rustress::core::config::Config;
+use rustress::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
+use rustress::core::snapshot::StatsSnapshot;
+use rustress::runner::LoadEngine;
+use rustress::runner::controller::{MeasurementInvalid, ShutdownSignals, SignalShutdown};
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,13 +24,13 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // non-TTY, so it is suppressed there even without --quiet. The preamble
     // is plain text and is removed only by --quiet.
     if !quiet && std::io::stdout().is_terminal() {
-        println!("{}", crate::tui::banner());
+        println!("{}", rustress::tui::banner());
     }
     if !quiet {
         println!("  URL:          {}", cfg.url);
         println!("  Method:       {}", cfg.method);
         println!("  Mode:         {:?}", cfg.mode);
-        if cfg.mode == crate::core::config::Mode::Rps {
+        if cfg.mode == rustress::core::config::Mode::Rps {
             println!("  Target RPS:   {}", cfg.target_rps);
         } else {
             println!("  Users:        {}", cfg.num_users);
@@ -255,7 +255,7 @@ fn print_summary(snap: &StatsSnapshot) {
 }
 
 fn export_reports(
-    results: &[crate::core::result::ExperimentResult],
+    results: &[rustress::core::result::ExperimentResult],
     snap: &StatsSnapshot,
     prefix: &str,
 ) -> anyhow::Result<()> {
@@ -264,17 +264,17 @@ fn export_reports(
 
     // CSV
     let csv_path = format!("{}.csv", base);
-    crate::export::export_csv(results, &csv_path)?;
+    rustress::export::export_csv(results, &csv_path)?;
     println!("  Exported: {}", csv_path);
 
     // JSON
     let json_path = format!("{}.json", base);
-    crate::export::export_json(results, &json_path)?;
+    rustress::export::export_json(results, &json_path)?;
     println!("  Exported: {}", json_path);
 
     // Summary
     let summary_path = format!("{}_summary.json", base);
-    crate::export::export_summary(results.len(), snap, &summary_path)?;
+    rustress::export::export_summary(results.len(), snap, &summary_path)?;
     println!("  Exported: {}", summary_path);
 
     Ok(())
