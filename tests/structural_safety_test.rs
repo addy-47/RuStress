@@ -23,8 +23,6 @@
 //! These assertions are grep-based on purpose. The property is about the shape
 //! of the source, so the source is what must be read.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 
 /// Every `.rs` file under `src/`, sorted for a stable failure message.
@@ -74,6 +72,10 @@ fn call_sites(needle: &str) -> Vec<(String, usize, String)> {
 /// Catches any module that enables raw mode or the alternate screen directly.
 /// The failure this prevents is not a failing test: it is a user whose shell
 /// echoes nothing and ignores Ctrl-C after the tool exits.
+// SCENE:   a module reaches for the terminal outside the guard
+// SEAM:    source grep over src/ for raw-mode/alternate-screen call sites
+// ASSERTS: enable_raw_mode, EnterAlternateScreen and EnableMouseCapture appear only in src/tui/guard.rs
+// MUTANT:  move a takeover call into the TUI loop; a call site outside guard.rs goes red
 #[test]
 fn terminal_takeover_is_confined_to_the_tui_guard() {
     const FORBIDDEN: [&str; 3] = [
@@ -101,6 +103,10 @@ fn terminal_takeover_is_confined_to_the_tui_guard() {
 /// Catches a refactor that "tidies up" the guard by calling the restore sequence
 /// at the end of the run function, which is exactly the shape that leaves the
 /// terminal broken on any `?`, panic, or early return.
+// SCENE:   the TUI exits by any path, including panic unwind
+// SEAM:    structural read of src/tui/guard.rs
+// ASSERTS: TerminalGuard restores in impl Drop (disable_raw_mode + LeaveAlternateScreen)
+// MUTANT:  replace Drop teardown with a trailing restore call; the impl Drop assertion goes red
 #[test]
 fn the_terminal_guard_restores_from_drop() {
     let guard =
@@ -122,6 +128,10 @@ fn the_terminal_guard_restores_from_drop() {
 ///
 /// `panic = "abort"` skips destructors, which is the mechanism the terminal
 /// guard depends on. It must be absent from every profile, not just release.
+// SCENE:   a panic unwinds through the TUI
+// SEAM:    structural read of Cargo.toml profiles
+// ASSERTS: no profile sets panic = abort
+// MUTANT:  add panic = "abort" to a profile; the per-line assertion goes red
 #[test]
 fn no_profile_aborts_on_panic() {
     let manifest =
@@ -147,6 +157,10 @@ fn no_profile_aborts_on_panic() {
 ///
 /// `Dummy` is deliberately absent from the prefix list: `dummy::DummyServer` is
 /// a real HTTP server, which is the whole point of it.
+// SCENE:   someone adds a mock collaborator to src/
+// SEAM:    source grep over src/ type definitions
+// ASSERTS: no Mock/Fake/Stub type or test-only cfg appears in production sources
+// MUTANT:  add a MockHttpClient struct to src/; the offence list goes red
 #[test]
 fn the_production_crate_defines_no_mock_or_fake_types() {
     const BANNED_PREFIXES: [&str; 3] = ["Mock", "Fake", "Stub"];
@@ -201,6 +215,10 @@ fn the_production_crate_defines_no_mock_or_fake_types() {
 ///
 /// The Zero-Mock Rule covers `tests/` and `benches/`: a mock added to a test
 /// makes that test meaningless while leaving the rest of the suite green.
+// SCENE:   someone adds a mock collaborator to tests/ or benches/
+// SEAM:    source grep over tests/ and benches/
+// ASSERTS: no Mock/Fake/Stub type is defined in the test suite
+// MUTANT:  add a FakeTransport struct to tests/; the offence list goes red
 #[test]
 fn the_test_suite_defines_no_mock_collaborators() {
     const BANNED_PREFIXES: [&str; 3] = ["Mock", "Fake", "Stub"];
@@ -254,6 +272,10 @@ fn the_test_suite_defines_no_mock_collaborators() {
 /// A bound that lives inline in `runner/engine.rs` or `runner/executor.rs` is a
 /// bound nobody can find, change, or write a test against — which is how an
 /// unbounded `Vec` gets reintroduced.
+// SCENE:   a memory bound is reintroduced as an inline literal
+// SEAM:    source grep of the bounded call sites for their named constants
+// ASSERTS: result_log, collector, executor and engine read their bounds from named constants
+// MUTANT:  replace MAX_CAPTURED_BODY_BYTES with 2048 in executor.rs; the named-constant assertion goes red
 #[test]
 fn memory_bounds_are_named_constants_not_inline_literals() {
     const BOUNDED_CALL_SITES: [(&str, &str); 4] = [
@@ -270,6 +292,93 @@ fn memory_bounds_are_named_constants_not_inline_literals() {
             text.contains(needle),
             "{file} must derive its behaviour from `{needle}` rather than an inline \
              literal, so the bound has a name, a justification, and a test"
+        );
+    }
+}
+
+fn headless_source() -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/commands/headless.rs"),
+    )
+    .expect("read headless command source")
+}
+
+// SCENE:   the load engine finishes before the configured duration elapses
+// SEAM:    src/cli/commands/headless.rs monitor loop (structural: no
+//          production trigger finishes the engine early through a public
+//          seam, so the break has no observable binary behaviour today)
+// ASSERTS: the monitor loop checks engine_handle.is_finished() and breaks,
+//          instead of waiting out the full timer before cancelling an
+//          already-finished engine
+// MUTANT:  delete the is_finished() break from the monitor loop; the loop
+//          again only exits on elapsed >= total_dur and this test goes
+//          red (F-25, ticket 09)
+#[test]
+fn the_headless_monitor_breaks_when_the_engine_handle_finishes() {
+    let source = headless_source();
+    assert!(
+        source.contains("engine_handle.is_finished()"),
+        "the headless monitor must break when the engine handle finishes; \
+         waiting out the timer for a finished engine reports a stale \
+         progress bar and delays the summary/exit code (F-25)"
+    );
+}
+
+// SCENE:   both interactive and headless loops react to process signals
+// SEAM:    one shared `shutdown_signal()` helper -> TUI loop and headless loop (structural)
+// ASSERTS: `shutdown_signal` is named in both `src/tui/app.rs` and
+//          `src/cli/commands/headless.rs` (spec-locked helper name)
+// MUTANT:  wire the helper into only one loop; the other loop's assertion goes red
+#[test]
+fn one_shared_shutdown_signal_helper_races_both_loops() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tui_loop = std::fs::read_to_string(root.join("src/tui/app.rs")).expect("read tui app");
+    let headless_loop =
+        std::fs::read_to_string(root.join("src/cli/commands/headless.rs")).expect("read headless");
+
+    assert!(
+        tui_loop.contains("shutdown_signal"),
+        "the TUI loop must race a shared shutdown_signal() helper; a Ctrl+C          key event alone does not restore the terminal on SIGTERM (F-01)"
+    );
+    assert!(
+        headless_loop.contains("shutdown_signal"),
+        "the headless monitor must race the same shutdown_signal() helper,          or scripted runs die by signal with no partial summary (F-01)"
+    );
+}
+
+// SCENE:   embedder reads core::constants for the bounds that protect memory
+// SEAM:    src/core/constants.rs source (structural: a deleted constant has
+//          no runtime behaviour to observe)
+// ASSERTS: the three dead constants are gone, and MAX_THINK_TIME_MS,
+//          MAX_COMPILED_TEMPLATES, MAX_TEMPLATE_CACHE_TOTAL_BYTES and
+//          MAX_SAMPLE_CHARS are defined as named constants
+// MUTANT:  re-add a dead constant definition or delete a live one; the
+//          matching presence/absence assertion goes red (F-22)
+#[test]
+fn phase1_bounds_are_named_and_dead_constants_are_deleted() {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/constants.rs"),
+    )
+    .expect("read constants");
+    for dead in [
+        "MAX_IDLE_CONNS:",
+        "MAX_CONNS_PER_HOST:",
+        "DEFAULT_THINK_TIME_MS:",
+    ] {
+        assert!(
+            !source.contains(&format!("pub const {dead}")),
+            "{dead} is a declared-but-unwired bound; it must be deleted (F-22, F-04)"
+        );
+    }
+    for bound in [
+        "MAX_THINK_TIME_MS:",
+        "MAX_COMPILED_TEMPLATES:",
+        "MAX_TEMPLATE_CACHE_TOTAL_BYTES:",
+        "MAX_SAMPLE_CHARS:",
+    ] {
+        assert!(
+            source.contains(&format!("pub const {bound}")),
+            "{bound} must exist as a named constant in core/constants.rs"
         );
     }
 }
