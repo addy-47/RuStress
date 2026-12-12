@@ -340,3 +340,50 @@ async fn users_mode_publishes_a_final_frame_after_drain() {
         "the last frame must not undercount a completed Users-mode run"
     );
 }
+
+// SCENE:   operator cancels a run parked in a very long open-loop sleep
+// SEAM:    LoadEngine::run (RPS mode) -> sleep_until -> cancelled() branch
+// ASSERTS: cancelling during the ~600 s period sleep returns in well under
+//          one period, with in-flight work drained to zero
+// MUTANT:  remove the `cancelled()` branch from the sleep; the scheduler
+//          stays parked until the sleep elapses and the 7 s deadline fires
+#[tokio::test]
+async fn cancelling_a_run_parked_in_a_long_low_rps_sleep_returns_immediately() {
+    // A 600 s ramp to 1 RPS crosses the 0.001 RPS idle threshold at ~0.6 s,
+    // after which the dispatch period is ~600 s: the scheduler parks in
+    // sleep_until for minutes unless cancellation interrupts the sleep.
+    let server = latency_server().await;
+    let mut cfg = cfg_for(&server.url("/fast"));
+    cfg.target_rps = 1;
+    cfg.ramp_up_secs = 600;
+    cfg.steady_dur_secs = 600;
+    cfg.max_concurrency = 8;
+    let harness = Harness::new(cfg).expect("config should construct an engine");
+
+    let started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(7),
+        harness.run_cancelling_after(Duration::from_millis(2_500)),
+    )
+    .await
+    .expect(
+        "cancelling during a minutes-long sleep must return at once; \
+         waiting out the period is the low-RPS hang (ticket 02)",
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "cancellation took {elapsed:?} against a ~600 s period"
+    );
+    let snapshot = harness.snapshot();
+    assert!(
+        snapshot.requests > 0,
+        "the run must have dispatched at least the slot at the threshold \
+         crossing before parking: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.inflight, 0,
+        "run() must drain admitted work before returning on cancellation"
+    );
+}
