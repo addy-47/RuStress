@@ -9,7 +9,6 @@ use crate::core::constants::{DRAIN_GRACE_SECS, STATS_UPDATE_INTERVAL_MS};
 use crate::core::error::RunnerError;
 use crate::runner::client::build_client;
 use crate::runner::executor::{execute_http, execute_script};
-use crate::runner::ramp::current_rps;
 use crate::runner::request::PreparedRequest;
 use crate::runner::stats::{InflightGuard, RunStats};
 use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
