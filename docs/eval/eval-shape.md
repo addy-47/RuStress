@@ -1,7 +1,7 @@
 # Eval Shape — implementation plan for the 0.1.2 vs 0.1.3 A/B eval
 
-- **Status:** Proposed 2026-12-12 alongside `eval-card-0.1.2-vs-0.1.3.md`. Implementation starts only after lead sign-off of the card.
-- **Card:** `docs/eval/eval-card-0.1.2-vs-0.1.3.md` (pillars, thresholds, statistics).
+- **Status:** Proposed 2026-12-12 alongside `eval-card.md`. Implementation starts only after lead sign-off of the card.
+- **Card:** `docs/eval/eval-card.md` (pillars, thresholds, statistics).
 
 ## Harness shape
 

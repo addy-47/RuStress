@@ -2,9 +2,9 @@
 
 Behavioural contracts for RuStress. Naming: `<concept>-spec.md`, by concept (architecture, tui, cli, core-config, …); the version a spec describes lives in its header, not its filename. A spec is written before the plan (`create-spec` → `create-plan` → `create-tickets`); code that contradicts a spec is defective until the spec is amended.
 
-## Phase 1 target specs (0.1.3, spec as SSOT)
+## Specs (source of truth)
 
-Status flipped 2026-12-12 by the Phase 1 retro: these specs described 0.1.2 code (`docs/0.1.2-spec-vs-rules-audit.md`, F-01–F-44). Each seam spec now opens with a **Phase 1 target** block; where block and body conflict, the block wins and the body text is a defect ticket. Specs are the source of truth for 0.1.3 hardening; code conforms to them. When a ticket lands, its spec body sections that described the old defect are updated in the same ticket where feasible, and always before the 0.1.3 release gate.
+Each spec states the current behavioural contract in one voice. Code that contradicts a spec is defective until the spec is amended (see Spec Alignment Invariant in `AGENTS.md`). Pre-rewrite audit history is preserved in git history and `docs/work_log.md`.
 
 | Spec | Covers |
 | :--- | :--- |
@@ -17,8 +17,6 @@ Status flipped 2026-12-12 by the Phase 1 retro: these specs described 0.1.2 code
 | [tui-spec.md](tui-spec.md) | TerminalGuard, form, dashboard, keys, redraw, drain on quit |
 | [export-dummy-spec.md](export-dummy-spec.md) | CSV/JSON/summary writers, dummy routes, public library surface |
 
-Audit of these specs against `.agents/rules/`: [`../0.1.2-spec-vs-rules-audit.md`](../0.1.2-spec-vs-rules-audit.md) (F-01…F-44).
-
 ## Future work (not specs of current code)
 
-Phase 2 feature documents (sandbox ceiling, flag renames, thresholds, `--json`) live in `docs/`, never here. `docs/specs/` holds the Phase 1 target contract plus the still-accurate body of each seam spec. The future spec governs post-0.1.3 work; its `RLIMIT_AS` row is superseded by the ADR-0001 amendment (cgroup v2 primary).
+Phase 2 feature documents (sandbox ceiling, flag renames, thresholds, `--json`) live in `docs/`, never here. `docs/specs/` holds only current contracts. The future spec governs Phase 2 work; its `RLIMIT_AS` row is superseded by the ADR-0001 amendment (cgroup v2 primary).

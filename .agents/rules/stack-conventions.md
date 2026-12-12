@@ -39,23 +39,15 @@ Decide once at construction (`PreparedRequest::new`): method parsing, header val
 - File named after its parent module; catch-all modules (`utils`, `models`, `helpers`).
 - `unsafe` outside `tui/guard.rs` without an ADR; `println!` diagnostics in library code (use `tracing`).
 
-## 6. Mechanical review gates (retro, 2026-12-12)
+## 6. Mechanical review gates
 
-Prose rules failed 44 times in 0.1.2. The reviewer runs these greps on every diff; each hit needs a fix or a written exception:
+Mechanical checks live in `scripts/lint-gates.sh` (wired into `make check` and CI), not in reviewer memory. Run it on every diff; a FAIL needs a fix or a written, ticketed exception in the script header. The script encodes the old grep table (executor `expect(`, swallowed joins, cache clones, `pub mod cli`, `anyhow` leakage, dead constants, unguarded sleeps, `content_length()`, latency mislabels) — extend the script, never a prose checklist, when a new mechanical class appears.
 
-| Grep | Catches |
-|---|---|
-| `expect(` in `src/runner/executor.rs` script path | F-07 panic on piped stdio |
-| `let _ =` on `JoinHandle`/channel results in `engine.rs`, `controller.rs`, `headless.rs` | F-25 swallowed task panics — log `JoinError` with `tracing::error!` |
-| `lines.clone()` / full-collection clone per request in `templates/cache.rs` | per-request deep clone — return `Arc<Vec<String>>` |
-| `pub mod cli` in `src/lib.rs` | binary-only CLI leak (F-18 area) |
-| `anyhow` in library signatures (`src/core`, `src/runner`, `src/metrics`, `src/templates`, `src/export`) | untyped library errors (F-18) — `thiserror` enums at the boundary |
-| constant defined in `core/constants.rs` with one use or zero uses | dead/unwired bound (F-22) |
-| `sleep_until` / long `sleep` without `cancelled()` select | cancellation hang at low RPS |
-| `content_length()` for byte counts | chunked-response undercount (F-44) |
-| `Latency` label over service-time percentiles in headless output | mislabelled telemetry (F-11) |
-
-Completion criterion: grep output is empty, or each hit carries a ticketed exception in the review.
+Reviewer judgment (what scripts cannot check), per `.agents/roles/reviewer.md`:
+1. Bound arithmetic: plug realistic production inputs into every new cap formula (would a 5 MiB file pass? what does the constant claim vs actually retain?).
+2. Cross-boundary lifecycle trace: start → steady → natural end → signal/cancel → teardown, across caller and callee.
+3. Hot-path payload sweep: run the diff mentally on 64 B, 4 KB, and 8 MB responses, success and error.
+4. Complexity budget: challenge any new >80-line custom parser/scanner/state machine; prefer platform features.
 
 ## 5. File grammar
 

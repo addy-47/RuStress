@@ -30,6 +30,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Formatting
         run: cargo fmt --check
+      - name: Lint gates (mechanical review checks)
+        run: ./scripts/lint-gates.sh
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Examples build

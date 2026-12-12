@@ -39,7 +39,7 @@ CUJ-1 headless open-loop run, CUJ-2 closed-loop user simulation, CUJ-3 host-safe
 
 ## Error-analysis seed
 
-Stage 1 failure taxonomy is the audited defect list, not invention: `docs/0.1.2-spec-vs-rules-audit.md` (F-01–F-44) plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help / dead headless loop). Every task below maps to a named class.
+Stage 1 failure taxonomy is the audited defect list, not invention: `docs/work_log.md` (F-01–F-44) plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help / dead headless loop). Every task below maps to a named class.
 
 ## Statistics
 

@@ -1,6 +1,6 @@
-# ADR 0.1.2 — Measurement validity over apparent success
+# ADR-0004 — Measurement validity over apparent success
 
-- **Status:** Accepted (describes shipped 0.1.2 code; retroactive record, 2026-12-12).
+- **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** A load generator's output is a claim about the target. Three failure modes make plausible-looking false claims: coordinated omission (closed-loop tools under-report latency when the target stalls), generator saturation masquerading as target latency, and totals derived from a sample window.
 
 ## Decision
@@ -19,4 +19,4 @@
 
 ## Consequences
 
-Some runs must honestly report "invalid" where competitors report green numbers. Known 0.1.2 gaps in this decision (exit code still 0 on shed runs, `Latency` label over service-time figures, no latency percentile in the snapshot) are flagged in `docs/0.1.2-spec-vs-rules-audit.md` for 0.1.3.
+Some runs must honestly report "invalid" where competitors report green numbers. Gaps found in this decision (exit code on shed runs, `Latency` label over service-time figures, no latency percentile in the snapshot) are recorded in `docs/work_log.md` and closed by Phase 1 hardening.

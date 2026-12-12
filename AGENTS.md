@@ -13,7 +13,7 @@
 | :--- | :--- |
 | `PRODUCT.md` | Living brief: tier, CUJs, 0.x rename policy (ADR-0002) |
 | `docs/adr/` | Decisions. 0001 sandbox, 0002 flag terminology. New behaviour needs an ADR first. |
-| `docs/specs/` | Behavioural contracts. Target 0.1.3 Phase 1 specs are the source of truth. Code conforms to specs. |
+| `docs/specs/` | Behavioural contracts. Specs are the source of truth. Code conforms to specs. |
 | `docs/work_log.md` | Append-only session ledger |
 | `.agents/rules/` | Calibrated invariants (index: `rules/README.md`). Load matching file before acting. |
 | `.agents/roles/` | Role ownership. Skills are global (user scope), not vendored in this repo. |
@@ -61,9 +61,15 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 - **P0 bounded memory:** no state grows with request count. Every bound: named constant in `core/constants.rs` + `validate()` rule + crash-safety test. State worst-case RSS at 1M requests before adding per-request state.
 - **P0 terminal safety:** takeover only in `tui/guard.rs`; teardown in `Drop`; `panic = "abort"` banned in all profiles.
 - **Measurement validity:** open mode drops-and-counts, never queues. `dropped_scheduled > 0` invalidates latency and must be visible in TUI + summary. `service_time` ≠ `latency`. Bytes from the stream, never `content_length()`.
-- **Sandbox (ADR-0001, 0.1.3):** OS limits apply to a child worker under a supervisor — never `rlimit` the terminal-owning process; `RLIMIT_RSS` is unenforced on Linux.
+- **Sandbox (ADR-0001, Phase 2):** OS limits apply to a child worker under a supervisor — never `rlimit` the terminal-owning process; `RLIMIT_RSS` is unenforced on Linux.
 - **Host quirk:** local crates.io cache `matchit-0.7.3` uses `:name` route syntax; axum `{param}` routes 404 here. `/sized` uses a query param. Re-verify cache before debugging routes.
 - **Zero mocks.** Real `DummyServer`, real sockets, real tempfiles (`testing-governance.md`).
-- **Phase 1 (0.1.3) workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files. Tickets: `.scratch/phase1-hardening/issues/`.
+- **Phase 1 workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files. Tickets: `.scratch/phase1-hardening/issues/`.
 - **Specs are source of truth.** A spec/code mismatch is a code defect until an ADR changes the spec. Never edit a spec to mirror a defect.
 - **Mechanical gates catch rule drift:** grep for `expect(`, `let _ =`, dead constants, and `pub mod cli` in review. See `.agents/rules/stack-conventions.md` §6.
+
+## 6. Spec Alignment
+
+> 🛑 **Spec Alignment Invariant:** Every agent must adhere strictly to the approved specifications.
+> 1. **Divergence / Additions:** If behavior, commands, or schemas diverge from or are absent from the relevant spec — STOP and ask for approval. If approved, update the spec FIRST (following `/create-spec`), then write code. Specs must never quietly drift from code.
+> 2. **Legacy Code:** If existing code implements behavior not captured in the spec — confirm with the user before pruning the code or updating the spec.

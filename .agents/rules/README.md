@@ -1,6 +1,6 @@
 # Rules
 
-Stable, RuStress-calibrated contracts for agents. Load only the files that match the task. Every file here was rewritten fresh during the 2026-12-12 ai-duct-tape calibration — generic upstream text survives only where it matches this codebase. Hardened 2026-12-12 (Phase 1 retro) against `docs/0.1.2-spec-vs-rules-audit.md` F-01–F-44 and the tech-lead source review: aggregate-byte bounds, mechanical grep gates (`stack-conventions.md` §6), signal-path P0, snapshot single-owner, `measurement_valid` on the snapshot, dead-constant ban, test-first pipeline (`testing-governance.md` §6).
+Stable, RuStress-calibrated contracts for agents. Load only the files that match the task. Every file here was rewritten fresh during the 2026-12-12 ai-duct-tape calibration — generic upstream text survives only where it matches this codebase. Hardened 2026-12-12 (Phase 1 retro) against the Phase 1 audit findings (F-01–F-44, recorded in `docs/work_log.md`) and the tech-lead source review: aggregate-byte bounds, mechanical grep gates (`stack-conventions.md` §6), signal-path P0, snapshot single-owner, `measurement_valid` on the snapshot, dead-constant ban, test-first pipeline (`testing-governance.md` §6).
 
 ## Rule Index
 

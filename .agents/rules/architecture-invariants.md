@@ -41,7 +41,7 @@ See `load-testing-domain.md` and `telemetry-seams.md`.
 
 ## 6. Phase 1 structural gates (2026-12-12 retro)
 
-The 0.1.2 audit (`docs/0.1.2-spec-vs-rules-audit.md`, F-01–F-44) plus source review found defects that prose rules alone missed. These gates are checkable:
+The Phase 1 audit (F-01–F-44, recorded in `docs/work_log.md`) plus source review found defects that prose rules alone missed. These gates are checkable:
 
 1. **Aggregate bounds, not per-entry bounds.** Every cache or registry states entry cap **and** aggregate byte cap. Worst case = entries × max entry × maps. State that number in the constant comment. Template cache: one 256-entry cap and one 64 MiB aggregate cap shared across both maps; compiled templates cap at 256.
 2. **Zero dead constants.** Every constant in `core/constants.rs` is wired or deleted in the same change. Review greps each constant name in `src/`.

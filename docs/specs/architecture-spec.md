@@ -4,7 +4,7 @@
 
 - **Status:** Phase 1 target contract (2026-12-12 retro). Spec is the source of truth; seam specs hold per-seam detail.
 - **Seam specs:** `core-config-spec.md`, `runner-scheduling-spec.md`, `metrics-telemetry-spec.md`, `templates-spec.md`, `cli-spec.md`, `tui-spec.md`, `export-dummy-spec.md`.
-- **Decisions:** `docs/adr/0.1.2-adr-*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/cli-and-sandbox-spec.md`.
+- **Decisions:** `docs/adr/000*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/cli-and-sandbox-spec.md`.
 
 ## 1. Intent and scope
 
@@ -58,7 +58,7 @@ Engine flow: `LoadEngine::new` validates and pre-builds client + `PreparedReques
 
 ## 5. Decisions embodied (see ADRs)
 
-Single-crate domain modules (ADR `0.1.2-adr-single-crate-domain-modules`); bounded memory by construction (ADR `0.1.2-adr-bounded-memory`); measurement validity over apparent success (ADR `0.1.2-adr-measurement-validity`); RAII terminal guard (ADR `0.1.2-adr-terminal-guard-raii`); zero-mock testing against the real dummy server (ADR `0.1.2-adr-zero-mock-testing`).
+Single-crate domain modules (ADR-0005); bounded memory by construction (ADR-0003); measurement validity over apparent success (ADR-0004); RAII terminal guard (ADR-0006); zero-mock testing against the real dummy server (ADR-0007).
 
 ## 6. Phase 1 structural targets (supersedes 0.1.2 tensions)
 

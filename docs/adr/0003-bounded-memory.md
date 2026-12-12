@@ -1,6 +1,6 @@
-# ADR 0.1.2 — Bounded memory by construction
+# ADR-0003 — Bounded memory by construction
 
-- **Status:** Accepted (describes shipped 0.1.2 code; retroactive record, 2026-12-12).
+- **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** An earlier version retained every `ExperimentResult` (incl. full error bodies) in an unbounded `Vec` and OOM'd the author's machine. A load generator runs on the operator's machine, pointed at targets it does not control.
 
 ## Decision
@@ -21,4 +21,4 @@ Memory is a function of configured ceilings, never of request count or target be
 
 ## Consequences
 
-Exports are a window, not history — and say so via eviction counts. Known breaches of this decision in 0.1.2 code are flagged in `docs/0.1.2-spec-vs-rules-audit.md` (template registries, file-cache worst case, unenforced drain cap). The runtime backstop (sandbox ceiling) is deferred to 0.1.3: ADR-0001.
+Exports are a window, not history — and say so via eviction counts. Breaches of this decision found in audit are recorded in `docs/work_log.md` (template registries, file-cache worst case, unenforced drain cap) and closed by Phase 1 hardening. The runtime backstop (sandbox ceiling) is Phase 2 work: ADR-0001.

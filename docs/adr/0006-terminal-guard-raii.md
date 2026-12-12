@@ -1,6 +1,6 @@
-# ADR 0.1.2 — TerminalGuard RAII owns all terminal state
+# ADR-0006 — TerminalGuard RAII owns all terminal state
 
-- **Status:** Accepted (describes shipped 0.1.2 code; retroactive record, 2026-12-12).
+- **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** A TUI that exits in raw mode costs the user their shell. Manual teardown at the end of `run()` is skipped by `?`, early returns, and panics.
 
 ## Decision
@@ -15,4 +15,4 @@ All terminal takeover (raw mode, alternate screen, mouse capture) lives behind o
 
 ## Consequences
 
-Quit paths must cancel the run and await drain *before* the guard drops. Known gap: external SIGINT/SIGTERM to the process has no handler, so `Drop` may not run — flagged P0 in `docs/0.1.2-spec-vs-rules-audit.md` (F-01); the 0.1.3 supervisor pattern (ADR-0001) must close it.
+Quit paths must cancel the run and await drain *before* the guard drops. External SIGINT/SIGTERM originally had no handler, so `Drop` could be skipped (audit F-01). Phase 1 hardening closes this with a shared signal-shutdown path that drains before the guard drops; the sandbox supervisor pattern (ADR-0001, Phase 2) remains future work.

@@ -1,6 +1,6 @@
 # ADR-0001 — Resource ceiling: OS-enforced sandbox on a child worker
 
-- **Status:** Accepted (2026-12-12, owner decision). Implementation: 0.1.3, per `docs/cli-and-sandbox-spec.md`. Not yet implemented.
+- **Status:** Accepted (2026-12-12, owner decision). Implementation: Phase 2, per `docs/cli-and-sandbox-spec.md`. Not yet implemented.
 - **Context:** RuStress bounds *planned* work (concurrency semaphore, pool caps, ring, capture caps), but nothing enforces a hard ceiling at runtime. Peak RSS is a clean linear function of `--max-concurrency` × per-connection read buffer (≈750KB/in-flight on 8MB bodies; 1000 in-flight ≈ 750MB measured). A misconfigured or hostile run can still pressure the host. The owner proposed OS `rlimit` self-limits; that mechanism as a pure in-process limit is unsafe here (below).
 
 ## Decision
@@ -19,7 +19,7 @@ Enforce ceilings with OS limits applied to a **child worker process** spawned by
 
 ## Amendment (2026-12-12, tech-lead review) — `RLIMIT_AS` row superseded
 
-`RLIMIT_AS` caps virtual address space, not RSS. A threaded Rust/Tokio binary reserves large virtual arenas (glibc per-thread arenas, Tokio stacks) before touching physical pages, so mapping `--max-rss-mb` to `RLIMIT_AS` via a fudge factor either fails child startup with `ENOMEM` at low RSS or protects nothing. Amended mechanism for Phase 2: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `scripts/safe-cargo.sh` mechanism) as the Linux primary; in-process RSS watchdog (`/proc/self/statm` on Linux, `mach_task_basic_info` on macOS) with graceful cancel + drain as the library fallback, hard abort as backstop; `RLIMIT_CPU` retained on the child. Host protection (this ADR) stays separate from target protection (error/latency circuit breaker). The supervisor/child split and terminal invariants above are unchanged. Phase 1 (0.1.3 hardening) implements none of this; it is Phase 2.
+`RLIMIT_AS` caps virtual address space, not RSS. A threaded Rust/Tokio binary reserves large virtual arenas (glibc per-thread arenas, Tokio stacks) before touching physical pages, so mapping `--max-rss-mb` to `RLIMIT_AS` via a fudge factor either fails child startup with `ENOMEM` at low RSS or protects nothing. Amended mechanism for Phase 2: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `scripts/safe-cargo.sh` mechanism) as the Linux primary; in-process RSS watchdog (`/proc/self/statm` on Linux, `mach_task_basic_info` on macOS) with graceful cancel + drain as the library fallback, hard abort as backstop; `RLIMIT_CPU` retained on the child. Host protection (this ADR) stays separate from target protection (error/latency circuit breaker). The supervisor/child split and terminal invariants above are unchanged. Phase 1 hardening implements none of this; it is Phase 2.
 
 ## Consequences
 

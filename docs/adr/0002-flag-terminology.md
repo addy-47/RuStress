@@ -1,16 +1,16 @@
-# ADR-0002 — 0.1.3 may rename flags to industry-standard terminology
+# ADR-0002 — Flags may be renamed to industry-standard terminology
 
 - **Status:** Accepted (2026-12-12, owner decision). Spec: `docs/cli-and-sandbox-spec.md`.
-- **Context:** RuStress is `0.1.2` with Production-tier ceremony but 0.x semver. Its flag vocabulary diverges from cross-tool norms: bare-second durations (k6/wrk/hey/vegeta use Go-style `30s`/`2m`), `--users` where k6 says VUs and the model is "closed", `--rate` where k6 says "arrival rate". The owner chose rename freedom over additive-only.
+- **Context:** RuStress is pre-1.0 with Production-tier ceremony but 0.x semver freedom. Its flag vocabulary diverges from cross-tool norms: bare-second durations (k6/wrk/hey/vegeta use Go-style `30s`/`2m`), `--users` where k6 says VUs and the model is "closed", `--rate` where k6 says "arrival rate". The owner chose rename freedom over additive-only.
 
 ## Decision
 
-0.1.3 renames toward industry terms, under strict compatibility rules:
+A future release may rename toward industry terms, under strict compatibility rules:
 
 1. **Canonical new names:** duration flags accept Go-style durations everywhere (`30s`, `2m`, `1h30m`); `--vus` is the canonical closed-model flag; `--arrival-rate` is the canonical open-model name. `--duration` keeps meaning steady-state duration (documented vs. total incl. ramps).
 2. **No silent breaks:** every renamed flag keeps its old name as a *visible* clap alias for at least one minor release, with a deprecation note in `--help` and the changelog. Config-file keys keep `#[serde(alias)]`. Removal, if ever, is a later minor with its own changelog entry.
 3. **No duplicate knobs:** a rename never creates two independently-settable values (one canonical field, aliases write to it). Test-type enums (`--type load|stress`) are rejected — intent is expressed by rate/VUs + ramp + duration (`load-testing-domain.md` §2).
-4. **Every `Config` bound is CLI-exposed** (`think_time_ms` gap closed in 0.1.3); every bound flag documents default, maximum, and memory consequence.
+4. **Every `Config` bound is CLI-exposed** (`think_time_ms` gap closed in Phase 1 hardening); every bound flag documents default, maximum, and memory consequence.
 5. New behaviour in the same release — sandbox ceiling (ADR-0001), threshold gates, `--json` summary mode, `NO_COLOR` — ships per spec, additive only.
 
 ## Consequences

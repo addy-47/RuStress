@@ -1,6 +1,6 @@
-# ADR 0.1.2 — Zero-mock testing against the real dummy server
+# ADR-0007 — Zero-mock testing against the real dummy server
 
-- **Status:** Accepted (describes shipped 0.1.2 code; retroactive record, 2026-12-12).
+- **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** A test that substitutes a fake HTTP client for a load generator tests the fake. The defects that matter here (percentile scale, saturation honesty, truncation, drain) only manifest across real sockets, real bodies, and real cancellation.
 
 ## Decision

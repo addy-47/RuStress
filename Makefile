@@ -1,4 +1,4 @@
-.PHONY: dev build test test-doc test-ignored clippy fmt check bench doc clean publish-dry verify-crash-safe
+.PHONY: dev build test test-doc test-ignored clippy fmt fmt-check lint-gates check bench doc clean publish-dry verify-crash-safe
 
 # All cargo invocations go through scripts/safe-cargo.sh, which imposes a hard
 # cgroup memory cap. A 15 GB host cannot survive an uncapped release build of
@@ -29,8 +29,11 @@ fmt:
 fmt-check:
 	cargo fmt --check
 
-# All four gates must be clean before any change is considered done.
-check: fmt-check clippy test test-doc
+# All gates must be clean before any change is considered done.
+check: fmt-check lint-gates clippy test test-doc
+
+lint-gates:
+	./scripts/lint-gates.sh
 
 bench:
 	$(CARGO) bench

@@ -1,6 +1,6 @@
-# ADR 0.1.2 — Single crate, domain modules, thin binary
+# ADR-0005 — Single crate, domain modules, thin binary
 
-- **Status:** Accepted (describes shipped 0.1.2 code; retroactive record, 2026-12-12).
+- **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** The project began as an 8-crate workspace. Cross-crate boundaries added friction without adding a second consumer; every subsystem ships together in one binary and one library.
 
 ## Decision
