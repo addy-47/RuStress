@@ -114,7 +114,10 @@ fn think_time_above_the_maximum_is_rejected_at_validation() {
         .validate()
         .expect_err("think_time_ms one past the maximum must be rejected");
     assert!(
-        errors.iter().any(|e| e.contains("think_time_ms")),
+        errors
+            .messages()
+            .iter()
+            .any(|e| e.contains("think_time_ms")),
         "the rejection must name think_time_ms: {errors:?}"
     );
 }

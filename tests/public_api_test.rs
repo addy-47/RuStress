@@ -149,6 +149,95 @@ fn the_crate_root_reexports_the_embedder_facade() {
     assert!(result.success);
 }
 
+// SCENE:   library embedder validates a bad Config and matches the failure
+// SEAM:    `Config::validate` -> `ConfigError::Invalid` via crate root
+//          and `core::error`; `ConfigError::messages()` accessor
+// ASSERTS: root `ConfigError`/`RunnerError`/`TemplateError`/`ExportError`
+//          resolve (ticket-12 expand step in test-baseline-1d.md §12);
+//          validate() rejects a zero-permit config as
+//          `ConfigError::Invalid` whose messages() name max_concurrency;
+//          a single-violation config yields exactly one message
+// MUTANT:  return RunnerError/other variant (or a String) from validate();
+//          the Invalid match goes red (F-18 API half, ticket 12)
+#[test]
+fn validate_returns_typed_config_error_invalid_with_messages() {
+    // Crate-root reachability for every typed error (compile pin) plus a
+    // behavioural check that each renders its payload.
+    assert_eq!(
+        rustress::ConfigError::Invalid(vec!["boom".to_string()])
+            .messages()
+            .to_vec(),
+        vec!["boom".to_string()]
+    );
+    assert!(
+        rustress::TemplateError::Parse("bad".to_string())
+            .to_string()
+            .contains("bad")
+    );
+    assert!(
+        rustress::ExportError::Csv("nope".to_string())
+            .to_string()
+            .contains("nope")
+    );
+    let _: Option<rustress::RunnerError> = None;
+
+    let cfg = Config {
+        url: "http://127.0.0.1:9/x".into(),
+        max_concurrency: 0,
+        steady_dur_secs: 1,
+        ..Default::default()
+    };
+    match cfg.validate() {
+        Err(rustress::ConfigError::Invalid(messages)) => {
+            assert_eq!(
+                messages.len(),
+                1,
+                "one violation, one message: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|m| m.contains("max_concurrency")),
+                "the message must name max_concurrency: {messages:?}"
+            );
+        }
+        other => panic!("validate must fail as ConfigError::Invalid, got {other:?}"),
+    }
+}
+
+// SCENE:   library embedder constructs an engine from an invalid Config
+// SEAM:    `LoadEngine::new` -> `RunnerError::Config(ConfigError::Invalid)`
+// ASSERTS: the rejection is the typed RunnerError::Config variant carrying
+//          ConfigError::Invalid messages naming the offending field — not
+//          a bare String/anyhow (ticket-12 expand step, §12)
+// MUTANT:  flatten the construction error to a String or a different
+//          RunnerError variant; the typed match goes red
+#[test]
+fn load_engine_new_rejection_is_typed_runner_error_config_variant() {
+    use rustress::core::constants::STATS_CHANNEL_CAPACITY;
+    use tokio::sync::mpsc;
+
+    let cfg = Config {
+        url: "not-a-url".into(),
+        target_rps: 0,
+        steady_dur_secs: 1,
+        ..Default::default()
+    };
+    let (tx, _rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    match rustress::LoadEngine::new(cfg, tx) {
+        Err(rustress::RunnerError::Config(rustress::ConfigError::Invalid(messages))) => {
+            assert!(
+                messages.iter().any(|m| m.contains("url")),
+                "the typed messages must name url: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|m| m.contains("target_rps")),
+                "the typed messages must name target_rps: {messages:?}"
+            );
+        }
+        Err(other) => panic!("expected RunnerError::Config(Invalid(..)), got {other:?}"),
+        Ok(_) => panic!("an invalid config must be rejected at construction"),
+    }
+}
+
 #[test]
 fn default_config_is_valid_enough_to_run() {
     let cfg = Config {

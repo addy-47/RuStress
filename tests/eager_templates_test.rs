@@ -81,7 +81,8 @@ fn try_build_request(cfg: &Config, user_id: &str) -> Result<reqwest::Request, St
     let client = reqwest::Client::new();
     let ctx = TemplateContext::new(user_id.to_string());
     prepared
-        .build(&client, &engine, &ctx)?
+        .build(&client, &engine, &ctx)
+        .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())
 }
