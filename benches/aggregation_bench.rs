@@ -98,6 +98,14 @@ const CEILING_ERROR_FOLD_DELTA_ALLOCS: f64 = 2.0;
 /// the original unbounded-growth bug.
 const CEILING_RING_PUSH_DELTA_ALLOCS: f64 = 1.0;
 
+/// Snapshot histogram merge: populated snapshot minus sparse snapshot.
+///
+/// Both collectors hold one `200` status entry and no errors or samples.
+/// Their snapshots therefore allocate the same status map. Only the
+/// histogram contents differ. A zero delta proves the merge reuses its
+/// scratch histogram instead of allocating a fresh count array per call.
+const CEILING_SNAPSHOT_MERGE_DELTA_ALLOCS: f64 = 0.0;
+
 /// A 32x larger captured body must not cost measurably more to fold.
 ///
 /// The captured body is borrowed, never copied, so fold cost is independent of
@@ -385,6 +393,34 @@ fn main() {
     );
     assert_eq!(
         snap.requests, 10_000,
+        "a snapshot must report the live counters, not a stale copy"
+    );
+
+    // --- snapshot histogram merge allocation -----------------------------------
+    // Baseline collector: one 200 record. Measured collector: 10,000.
+    // Both snapshots build the same one-entry status map and clone the
+    // same empty error and sample maps. The only difference is histogram
+    // content, so the allocation delta isolates the histogram merge.
+    let (populated_tx, _rx_populated) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    let populated = RunStats::new(populated_tx);
+    for _ in 0..10_000 {
+        populated.record(result(200, true, None));
+    }
+    let (sparse_tx, _rx_sparse) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    let sparse = RunStats::new(sparse_tx);
+    sparse.record(result(200, true, None));
+    let (_, sparse_snap_allocs, _) = measure(snapshot_iters, || sparse.snapshot());
+    let (populated_snap, populated_snap_allocs, populated_snap_ns) =
+        measure(snapshot_iters, || populated.snapshot());
+    report_delta(
+        "RunStats::snapshot (histogram merge)",
+        populated_snap_ns,
+        populated_snap_allocs,
+        sparse_snap_allocs,
+        CEILING_SNAPSHOT_MERGE_DELTA_ALLOCS,
+    );
+    assert_eq!(
+        populated_snap.requests, 10_000,
         "a snapshot must report the live counters, not a stale copy"
     );
 

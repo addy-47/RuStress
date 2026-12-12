@@ -4,7 +4,7 @@ use crate::core::constants::{
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use crate::core::result::ExperimentResult;
 use crate::core::snapshot::StatsSnapshot;
@@ -44,6 +44,17 @@ pub(crate) struct StatsCollector {
     // so distinct keys are bounded by the key type.
     error_counts: Mutex<IndexMap<String, u64>>,
     response_samples: Mutex<IndexMap<u16, String>>,
+
+    // Sample-once gates for `response_samples`. Only the first captured
+    // body per key is retained, so after that capture the hot path must
+    // not pay the samples lock on every error result. The swap winner
+    // inserts; later results for the same key skip the lock entirely.
+    // The array covers real HTTP codes (index = code - 100), matching
+    // `http_status_counts`. The single flag covers the error key (0).
+    // Status codes at 400 or above but outside 100..=599 keep the cold
+    // lock-and-`entry` path, so distinct codes each keep a first sample.
+    sampled_status_codes: [AtomicBool; HTTP_STATUS_COUNT],
+    sampled_error_response: AtomicBool,
 }
 
 impl StatsCollector {
@@ -63,6 +74,8 @@ impl StatsCollector {
             other_status_codes: Mutex::new(IndexMap::new()),
             error_counts: Mutex::new(IndexMap::new()),
             response_samples: Mutex::new(IndexMap::new()),
+            sampled_status_codes: std::array::from_fn(|_| AtomicBool::new(false)),
+            sampled_error_response: AtomicBool::new(false),
         }
     }
 
@@ -115,10 +128,24 @@ impl StatsCollector {
             if status_code >= 400
                 && let Some(body) = response_body
             {
-                let mut samples = self.response_samples.lock();
-                samples
-                    .entry(status_code)
-                    .or_insert_with(|| sample_of(body));
+                // Swap the gate before locking. Only the first result for
+                // a code pays the lock; later ones skip it entirely.
+                if (HTTP_STATUS_MIN..HTTP_STATUS_MIN + HTTP_STATUS_COUNT as u16)
+                    .contains(&status_code)
+                {
+                    let index = (status_code - HTTP_STATUS_MIN) as usize;
+                    if !self.sampled_status_codes[index].swap(true, Ordering::Relaxed) {
+                        let mut samples = self.response_samples.lock();
+                        samples
+                            .entry(status_code)
+                            .or_insert_with(|| sample_of(body));
+                    }
+                } else {
+                    let mut samples = self.response_samples.lock();
+                    samples
+                        .entry(status_code)
+                        .or_insert_with(|| sample_of(body));
+                }
             }
         }
 
@@ -128,7 +155,9 @@ impl StatsCollector {
                 record_bounded_error(&mut errors, err);
             }
 
-            if let Some(body) = response_body {
+            if let Some(body) = response_body
+                && !self.sampled_error_response.swap(true, Ordering::Relaxed)
+            {
                 let mut samples = self.response_samples.lock();
                 samples.entry(0).or_insert_with(|| sample_of(body));
             }

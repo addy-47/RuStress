@@ -59,13 +59,15 @@ pub const MAX_TEMPLATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// one maximum-size file, or many small ones. Consumed by the template cache
 /// (ticket 04).
 ///
-/// The charge against this cap is the honest retained estimate, not the sum of
-/// payload lengths: a cached line costs its allocation capacity plus
-/// `size_of::<String>()` of per-string overhead plus 16 bytes of allocation
-/// slack, and the `Vec<String>` costs its capacity times
-/// `size_of::<String>()`. A 64 MiB file of one-character lines therefore
-/// charges well over 1 GiB and is refused instead of being retained under a
-/// payload-only accounting that understated it by more than twentyfold.
+/// The charge is computed while a file streams, line by line.
+/// Each kept line charges `size_of::<String>()` once. That one charge
+/// covers both the `Vec` slot and the `String` header.
+/// The line also charges its payload `len` plus 16 bytes of slack.
+/// There is no separate capacity term. There is no double count.
+/// The load aborts as soon as the running charge would exceed the
+/// remaining budget. Nothing from that load is then retained.
+/// A 64 MiB file of one-character lines charges about 41 bytes per line.
+/// It crosses this cap long before the whole file is read.
 pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum distinct compiled templates retained in a registry.

@@ -31,6 +31,15 @@ fn shard_index() -> usize {
     })
 }
 
+/// One histogram shard, padded to a full cache line.
+///
+/// Threads record into different shards. Without padding, neighbouring
+/// shards share a cache line. Each record then invalidates the line for
+/// the other shard's thread (false sharing).
+#[repr(align(64))]
+#[derive(Debug)]
+struct PaddedShard(Mutex<Histogram<u64>>);
+
 /// Sharded HDR histogram for latency recording.
 ///
 /// Configured for 1 microsecond to 10 minutes range with 3 significant figures.
@@ -41,14 +50,21 @@ fn shard_index() -> usize {
 /// same samples.
 #[derive(Debug)]
 pub struct LatencyHistogram {
-    shards: [Mutex<Histogram<u64>>; HISTOGRAM_SHARDS],
+    shards: [PaddedShard; HISTOGRAM_SHARDS],
+    /// Reused merge target for the snapshot batch read.
+    ///
+    /// The snapshot tick runs every 100 ms. Reusing this histogram avoids
+    /// allocating a fresh histogram (its count array) on every tick.
+    /// `merged()` does not use it, so per-call merges stay independent.
+    merge_scratch: Mutex<Histogram<u64>>,
 }
 
 impl LatencyHistogram {
     /// Create a new HDR histogram with the standard range.
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(new_hdr_histogram())),
+            shards: std::array::from_fn(|_| PaddedShard(Mutex::new(new_hdr_histogram()))),
+            merge_scratch: Mutex::new(new_hdr_histogram()),
         }
     }
 
@@ -61,26 +77,37 @@ impl LatencyHistogram {
     /// `saturating_record` clamps instead, so the sample survives at the
     /// ceiling and p99/max still see it.
     pub fn record(&self, value_us: u64) {
-        let mut hist = self.shards[shard_index()].lock();
+        let mut hist = self.shards[shard_index()].0.lock();
         hist.saturating_record(value_us);
     }
 
-    /// Merge all shards into one histogram by locking each in turn.
+    /// Merge all shards into `target`, resetting it first.
     ///
     /// Shards are locked one at a time and dropped before the next, so no
-    /// merge ever holds more than one shard lock. The merged copy is one
-    /// consistent image for the percentiles computed from it.
-    fn merged(&self) -> Histogram<u64> {
-        let mut merged = new_hdr_histogram();
+    /// merge ever holds more than one shard lock.
+    fn merge_into(&self, target: &mut Histogram<u64>) {
+        target.reset();
         for shard in &self.shards {
-            let hist = shard.lock();
+            let hist = shard.0.lock();
             // Every shard is built with these bounds, so an add can only fail
             // if the constants change under one shard — a construction-time
             // invariant, not a runtime condition.
-            merged
+            target
                 .add(&*hist)
                 .expect("shards share histogram bounds by construction");
         }
+    }
+
+    /// Merge all shards into a fresh histogram.
+    ///
+    /// Each call allocates a new histogram, including its count array.
+    /// `PercentileExt` callers pay that cost on every call. Batch reads
+    /// through [`Self::snapshot_percentiles_ms`] reuse a scratch histogram
+    /// instead, so batch reads are preferred when several percentiles are
+    /// needed together.
+    fn merged(&self) -> Histogram<u64> {
+        let mut merged = new_hdr_histogram();
+        self.merge_into(&mut merged);
         merged
     }
 
@@ -105,14 +132,18 @@ impl LatencyHistogram {
     /// calls each pay a full merge and can be torn across calls (see
     /// [`Self::value_at_quantile`]).
     pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
-        let hist = self.merged();
+        // Reuse the scratch histogram instead of allocating a fresh one.
+        // The scratch lock is held while shards merge under their locks,
+        // one at a time, and is released when the tuple is built.
+        let mut scratch = self.merge_scratch.lock();
+        self.merge_into(&mut scratch);
         (
-            hist.value_at_quantile(0.50) as f64 / 1000.0,
-            hist.value_at_quantile(0.90) as f64 / 1000.0,
-            hist.value_at_quantile(0.95) as f64 / 1000.0,
-            hist.value_at_quantile(0.99) as f64 / 1000.0,
-            hist.max() as f64 / 1000.0,
-            hist.mean() / 1000.0,
+            scratch.value_at_quantile(0.50) as f64 / 1000.0,
+            scratch.value_at_quantile(0.90) as f64 / 1000.0,
+            scratch.value_at_quantile(0.95) as f64 / 1000.0,
+            scratch.value_at_quantile(0.99) as f64 / 1000.0,
+            scratch.max() as f64 / 1000.0,
+            scratch.mean() / 1000.0,
         )
     }
 
@@ -125,7 +156,7 @@ impl LatencyHistogram {
     pub fn max(&self) -> u64 {
         self.shards
             .iter()
-            .map(|shard| shard.lock().max())
+            .map(|shard| shard.0.lock().max())
             .max()
             .unwrap_or(0)
     }
@@ -137,7 +168,7 @@ impl LatencyHistogram {
         self.shards
             .iter()
             .filter_map(|shard| {
-                let hist = shard.lock();
+                let hist = shard.0.lock();
                 (!hist.is_empty()).then(|| hist.min())
             })
             .min()
@@ -146,7 +177,7 @@ impl LatencyHistogram {
 
     /// Get the total count of recorded values.
     pub fn len(&self) -> u64 {
-        self.shards.iter().map(|shard| shard.lock().len()).sum()
+        self.shards.iter().map(|shard| shard.0.lock().len()).sum()
     }
 
     /// Check if no values have been recorded.
@@ -157,7 +188,7 @@ impl LatencyHistogram {
     /// Reset the histogram to empty.
     pub fn reset(&self) {
         for shard in &self.shards {
-            shard.lock().reset();
+            shard.0.lock().reset();
         }
     }
 }
