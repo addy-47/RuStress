@@ -163,7 +163,7 @@ fn print_summary(
 
     if !latencies.is_empty() {
         println!();
-        println!("  Latencies (µs):");
+        println!("  Service Time (µs):");
         println!("    P50: {}", percentile_us(latencies, 50.0));
         println!("    P90: {}", percentile_us(latencies, 90.0));
         println!("    P95: {}", percentile_us(latencies, 95.0));

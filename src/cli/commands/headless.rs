@@ -305,17 +305,17 @@ pub(crate) fn export_reports(
     // CSV
     let csv_path = format!("{}.csv", base);
     rustress::export::export_csv(results, &csv_path)?;
-    println!("  Exported: {}", csv_path);
+    eprintln!("  Exported: {}", csv_path);
 
     // JSON
     let json_path = format!("{}.json", base);
     rustress::export::export_json(results, &json_path)?;
-    println!("  Exported: {}", json_path);
+    eprintln!("  Exported: {}", json_path);
 
     // Summary
     let summary_path = format!("{}_summary.json", base);
     rustress::export::export_summary(results.len(), snap, &summary_path)?;
-    println!("  Exported: {}", summary_path);
+    eprintln!("  Exported: {}", summary_path);
 
     Ok(())
 }

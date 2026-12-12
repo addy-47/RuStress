@@ -17,7 +17,8 @@ pub enum CliError {
 /// True when ANSI colour may be emitted: the destination is a terminal and
 /// `NO_COLOR` is not set.
 pub fn ansi_allowed(is_terminal: bool) -> bool {
-    is_terminal && std::env::var_os("NO_COLOR").is_none()
+    // Per no-color.org, NO_COLOR set to an empty string means unset.
+    is_terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// Remove ANSI escape sequences from `text`.
