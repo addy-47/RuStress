@@ -294,7 +294,7 @@ Each item states the rule or doc claim, then the code fact. File and line give t
 9. **Directive form mismatches in docs.** The engine doc comment lists `random_choice(a, b, c)` (`src/templates/engine.rs:35`); the signature takes one `Vec<String>` (TP-B37). The README calls `{{ userID }}` the current worker ID with example `user-42` (`README.md:219`); the runner passes a UUID string (TP-B24, TP-B25). The README does not state that `random_int` excludes its upper bound (TP-B34).
 10. **Two render paths diverge.** `architecture-invariants.md` §4 requires one canonical path per operation. `execute_str` preprocesses; `execute` does not (TP-B09, TP-B54). A hand-built `ParsedTemplate` containing `{{userID}}` reaches compilation unrewritten through `execute`, but rewritten to `{{ user_id }}` through `execute_str`. `parse` + `execute` re-registers the source under a `__compiled_N` name, duplicating the `parse` registration (TP-B10).
 11. **Alias rewrite covers exact strings only.** The README documents `{{ userID }}` (`README.md:219`). Only `{{userID}}` without spaces is rewritten (TP-B28, TP-B52). Spaced forms fall through to minijinja undefined-variable handling, which no code or test pins (see Open Questions).
-12. **`current-state` note on body classification.** `docs/recent_work.md` is archived and partly stale per `PRODUCT.md`. Items 2 and 9 above were verified against current source, not against that file.
+12. **`current-state` note on body classification.** `docs/work_log.md` is archived and partly stale per `PRODUCT.md`. Items 2 and 9 above were verified against current source, not against that file.
 
 ## 11. Open Questions
 

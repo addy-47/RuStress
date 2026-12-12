@@ -52,6 +52,5 @@ Versioning note: semver is `0.1.x` (latest `0.1.2`). Production *ceremony* with 
 
 - **Behavioral Specifications:** `docs/specs/`
 - **Architecture Decisions:** `docs/adr/`
-- **Session & Phase Work Log:** `work_log.md`
-- **Archived pre-calibration history:** `docs/recent_work.md` (verify against source; several entries are stale)
+- **Session & Phase Work Log:** `docs/work_log.md`
 - **External Contracts / API Docs:** `rustress --help`, `src/lib.rs` docs, report schema in `backend-contracts.md` §3

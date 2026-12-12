@@ -9,7 +9,7 @@ Calibration of the upstream `cli-and-tui` rule against this repo. Check `PRODUCT
 ## 1. Stream separation
 
 - **stdout = primary output only.** Headless summaries and `--json`-style results go to stdout. Banners, progress bars, and diagnostics go to stderr or are suppressed by `--quiet`/`--no-progress`.
-- **TTY-aware output is mandatory.** ANSI colour, the help banner (`src/cli/args.rs`), and spinners must disable when stdout is not a TTY or `NO_COLOR` is set. Headless banner and preamble go to stderr. **Deferred (Phase 2, not Phase 1):** stable `--json` summary mode — see `docs/future/cli-and-sandbox-spec.md`. Do not add new coloured stdout output.
+- **TTY-aware output is mandatory.** ANSI colour, the help banner (`src/cli/args.rs`), and spinners must disable when stdout is not a TTY or `NO_COLOR` is set. Headless banner and preamble go to stderr. **Deferred (Phase 2, not Phase 1):** stable `--json` summary mode — see `docs/cli-and-sandbox-spec.md`. Do not add new coloured stdout output.
 - **Never suppress the validity signal.** `--quiet` suppresses chrome, never the final summary or the `MEASUREMENT INVALID` / shed-requests warning.
 
 ## 2. Exit codes (target contract)

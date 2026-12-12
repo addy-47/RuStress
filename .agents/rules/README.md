@@ -15,4 +15,4 @@ Stable, RuStress-calibrated contracts for agents. Load only the files that match
 | [testing-governance.md](testing-governance.md) | Writing/running tests or benchmarks | Zero mocks, crash-safety tests, mutation lifecycle |
 | [stack-conventions.md](stack-conventions.md) | Writing Rust anywhere | MSRV 1.88, clippy `-D warnings`, hot path, banned antipatterns |
 
-Roles live in `../roles/`, skills in `../skills/`. Rules define invariants. Skills define procedure. Roles define ownership.
+Roles live in `../roles/`; skills are global (user scope), not vendored here. Rules define invariants. Skills define procedure. Roles define ownership.

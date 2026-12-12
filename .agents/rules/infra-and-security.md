@@ -26,7 +26,7 @@ A load generator points at servers it does not control. Assume every response is
 
 ## 3. Sandbox / resource ceiling
 
-Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. The 0.1.3 decision (your pick over the recommended watchdog): OS-enforced `rlimit` on a **child worker process** under a terminal-owning supervisor — see ADR-0001 and `docs/future/cli-and-sandbox-spec.md`. Hard invariants:
+Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. The 0.1.3 decision (your pick over the recommended watchdog): OS-enforced `rlimit` on a **child worker process** under a terminal-owning supervisor — see ADR-0001 and `docs/cli-and-sandbox-spec.md`. Hard invariants:
 
 - A limit kill must never skip terminal restoration (`cli-and-tui.md` §5). Never `rlimit` the supervisor process itself.
 - `RLIMIT_RSS` is unenforced on modern Linux. **`RLIMIT_AS` is not an RSS proxy:** it caps virtual address space, and a threaded Rust/Tokio binary reserves large virtual arenas at startup, so a fudge factor either panics the child with `ENOMEM` at ~20 MB RSS or protects nothing (tech-lead review of ADR-0001). Phase 2 design: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `safe-cargo.sh` mechanism) as primary; in-process RSS watchdog (`/proc/self/statm`, graceful cancel + drain) as library fallback; `RLIMIT_CPU` on the child (CPU limits are accurate).

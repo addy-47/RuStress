@@ -25,7 +25,7 @@ Upstream `backend-contracts.md` assumes a server: versioned `/api/<service>/v1` 
 
 ## 4. Dummy server contract
 
-`src/dummy/` is production code: a real axum server tests stand up on real sockets. Routes: `/fast`, `/medium`, `/slow`, `/spike`, `/error`, `/big`, `/big-ok`, `/sized?bytes=N` (query parameter, not path — host `matchit` cache quirk, see `docs/recent_work.md`). `/random` does not exist; remove it from docs on sight. Dummy binds loopback by default; a non-loopback bind needs an explicit opt-in flag. Missing fixture behaviour ⇒ add a real route, never a mock (`testing-governance.md`).
+`src/dummy/` is production code: a real axum server tests stand up on real sockets. Routes: `/fast`, `/medium`, `/slow`, `/spike`, `/error`, `/big`, `/big-ok`, `/sized?bytes=N` (query parameter, not path — host `matchit` cache quirk, see `docs/work_log.md`). `/random` does not exist; remove it from docs on sight. Dummy binds loopback by default; a non-loopback bind needs an explicit opt-in flag. Missing fixture behaviour ⇒ add a real route, never a mock (`testing-governance.md`).
 
 ## 5. Breaking changes
 

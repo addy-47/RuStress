@@ -1,6 +1,6 @@
 # ADR-0002 — 0.1.3 may rename flags to industry-standard terminology
 
-- **Status:** Accepted (2026-12-12, owner decision). Spec: `docs/future/cli-and-sandbox-spec.md`.
+- **Status:** Accepted (2026-12-12, owner decision). Spec: `docs/cli-and-sandbox-spec.md`.
 - **Context:** RuStress is `0.1.2` with Production-tier ceremony but 0.x semver. Its flag vocabulary diverges from cross-tool norms: bare-second durations (k6/wrk/hey/vegeta use Go-style `30s`/`2m`), `--users` where k6 says VUs and the model is "closed", `--rate` where k6 says "arrival rate". The owner chose rename freedom over additive-only.
 
 ## Decision

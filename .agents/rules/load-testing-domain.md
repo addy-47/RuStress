@@ -35,7 +35,7 @@ RuStress has no test-type flag today and does not need one — type is intent ex
 ## 3. Ramp, stages, and thresholds
 
 - **Stages:** ramp-up → steady → ramp-down. RuStress models one linear ramp each way (`runner/ramp.rs`, pure functions of elapsed time). Multi-stage profiles (k6 `stages[]`) are a 0.1.3+ candidate — pure-function shape must be preserved.
-- **Thresholds (k6):** pass/fail assertions on metrics (e.g. `p(95) < 500ms`, `errors < 1%`) driving the exit code. RuStress has none today. **0.1.3 candidate, spec required** (`docs/future/cli-and-sandbox-spec.md`): thresholds are additive, evaluated from `StatsSnapshot`, and a breached threshold exits `1` with the breach named on stderr.
+- **Thresholds (k6):** pass/fail assertions on metrics (e.g. `p(95) < 500ms`, `errors < 1%`) driving the exit code. RuStress has none today. **0.1.3 candidate, spec required** (`docs/cli-and-sandbox-spec.md`): thresholds are additive, evaluated from `StatsSnapshot`, and a breached threshold exits `1` with the breach named on stderr.
 - **Saturation honesty:** open mode drops and counts; closed mode is bounded by `num_users` alone (no second hidden concurrency control — see `Config::max_concurrency` docs).
 
 ## 4. Flag conventions and the 0.1.3 rename map

@@ -78,3 +78,12 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Changed:** all 8 files in `docs/specs/` gain a Phase 1 target block (locked tech-lead decisions per seam) that supersedes conflicting 0.1.2 body text; `docs/specs/README.md` flips SSOT from code to spec; `architecture-spec.md` §6 tensions become structural targets (binary-only `cli`, `core/error.rs`, `runner/scheduler.rs`); ADR-0001 amended (`RLIMIT_AS` trap → cgroup v2 primary, watchdog fallback); `docs/future/cli-and-sandbox-spec.md` retitled Phase 2 (0.1.3 = Phase 1 hardening only).
 - **Verification:** `git diff --check` clean (docs-only batch).
 - **Open blockers:** ticket breakdown next (Step 3), then test baseline (Step 4).
+
+## 2026-12-12 — Sync owner restructure; professional README, LICENSE, CONTRIBUTING
+
+- **Pulled** `a52d906` (project `.agents/skills/` removed; skills now global) and `d34720d` (docs restructured: `docs/cli-and-sandbox-spec.md` flat, ledger moved to `docs/work_log.md`, `public/logo.png` added). Rebased Phase 1 commits on top; resolved `work_log.md` move/delete conflicts by appending Phase 1 entries to `docs/work_log.md`. Updated stale pointers (`docs/future/…`, root `work_log.md`, `.agents/skills/…`) across `AGENTS.md`, `PRODUCT.md`, `.agents/rules/`, `docs/specs/`, `docs/adr/`.
+- **README rewritten** (317 → ~170 lines): centred logo header (`public/logo.png`), no emoji headings or marketing claims, accurate flag table from `src/cli/args.rs`, correct dummy route table (no `/random`), measured memory table retained, library example from `lib.rs`. Fixed stale claims from the old README (`cargo install --path crates/cli`, wrong repo path, `user-42` template example, JMeter framing).
+- **Logo resized** 2048×2048/6.6 MB → 512×512/123 KB (`public/logo.png`, PIL Lanczos) so the README header loads quickly.
+- **Added `LICENSE`** (MIT, matching `Cargo.toml` `license = "MIT"`; none existed) and **`CONTRIBUTING.md`** (setup, `safe-cargo.sh` gates, zero-mock testing, commit and contract-change rules; none existed).
+- **Verification:** docs/assets batch; `git diff --check` clean. Cargo gates run at code batches. README exit-code table describes current 0.1.2 behaviour and is synced to the Phase 1 codes in ticket 16.
+- **Open blockers:** ticket files are drafted in `.scratch/phase1-hardening/issues/` (uncommitted scratch, per `create-tickets`); commit with Step 3.

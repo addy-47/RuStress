@@ -4,8 +4,8 @@
 
 ## 1. Grounding & Session Continuity
 
-- **Read `PRODUCT.md` first.** Maturity Tier `Production`, Codebase Mode `Existing Codebase`, CUJs 1–4, non-goals. This file replaces the pre-calibration 151-line changelog version (2026-12-12); history is archived in `docs/recent_work.md` — several entries there are stale, verify against source.
-- **Post-task hook:** after any implementation/test batch, append one entry to `work_log.md` (what changed, exact verification command + result, open blockers). Do not re-grow a changelog in this file.
+- **Read `PRODUCT.md` first.** Maturity Tier `Production`, Codebase Mode `Existing Codebase`, CUJs 1–4, non-goals. This file replaces the pre-calibration 151-line changelog version (2026-12-12); history lives in `docs/work_log.md` — several older entries there are stale, verify against source.
+- **Post-task hook:** after any implementation/test batch, append one entry to `docs/work_log.md` (what changed, exact verification command + result, open blockers). Do not re-grow a changelog in this file.
 
 ## 2. Key Paths & Boundaries
 
@@ -14,9 +14,9 @@
 | `PRODUCT.md` | Living brief: tier, CUJs, 0.x rename policy (ADR-0002) |
 | `docs/adr/` | Decisions. 0001 sandbox, 0002 flag terminology. New behaviour needs an ADR first. |
 | `docs/specs/` | Behavioural contracts. Target 0.1.3 Phase 1 specs are the source of truth. Code conforms to specs. |
-| `work_log.md` | Append-only session ledger |
+| `docs/work_log.md` | Append-only session ledger |
 | `.agents/rules/` | Calibrated invariants (index: `rules/README.md`). Load matching file before acting. |
-| `.agents/roles/`, `.agents/skills/` | Role ownership; procedures (incl. project `rustress` skill) |
+| `.agents/roles/` | Role ownership. Skills are global (user scope), not vendored in this repo. |
 | `src/core/` | Leaf: `Config`, constants, `ExperimentResult`, `StatsSnapshot`. No subsystem knowledge. |
 | `src/metrics/` | O(1) counters + HDR histograms. Bounded key spaces only. |
 | `src/runner/` | **Hot path.** Decide once at construction; permit before spawn. |

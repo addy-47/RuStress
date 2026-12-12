@@ -21,4 +21,4 @@ Audit of these specs against `.agents/rules/`: [`../0.1.2-spec-vs-rules-audit.md
 
 ## Future work (not specs of current code)
 
-Phase 2 feature documents (sandbox ceiling, flag renames, thresholds, `--json`) live in `docs/future/`, never here. `docs/specs/` holds the Phase 1 target contract plus the still-accurate body of each seam spec. The future spec governs post-0.1.3 work; its `RLIMIT_AS` row is superseded by the ADR-0001 amendment (cgroup v2 primary).
+Phase 2 feature documents (sandbox ceiling, flag renames, thresholds, `--json`) live in `docs/`, never here. `docs/specs/` holds the Phase 1 target contract plus the still-accurate body of each seam spec. The future spec governs post-0.1.3 work; its `RLIMIT_AS` row is superseded by the ADR-0001 amendment (cgroup v2 primary).

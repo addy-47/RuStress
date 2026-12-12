@@ -4,13 +4,13 @@
 
 - **Status:** Phase 1 target contract (2026-12-12 retro). Spec is the source of truth; seam specs hold per-seam detail.
 - **Seam specs:** `core-config-spec.md`, `runner-scheduling-spec.md`, `metrics-telemetry-spec.md`, `templates-spec.md`, `cli-spec.md`, `tui-spec.md`, `export-dummy-spec.md`.
-- **Decisions:** `docs/adr/0.1.2-adr-*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/future/cli-and-sandbox-spec.md`.
+- **Decisions:** `docs/adr/0.1.2-adr-*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/cli-and-sandbox-spec.md`.
 
 ## 1. Intent and scope
 
 RuStress is one crate publishing a library (`rustress`) and a binary (`rustress`). The binary is a thin shell; the library is the product. This spec fixes the module shape, dependency direction, and cross-seam contracts that the seam specs assume.
 
-Out of scope for Phase 1 (0.1.3): sandbox enforcement, flag renames, thresholds, `--json` — all Phase 2 per `docs/future/cli-and-sandbox-spec.md`. In scope: every F-01–F-44 defect the two tech-lead reports mark Phase 1, plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help/dead headless loop). Where 0.1.2 code contradicts a rule, the audit flags it and Phase 1 tickets close it; specs no longer record defects as accepted behaviour.
+Out of scope for Phase 1 (0.1.3): sandbox enforcement, flag renames, thresholds, `--json` — all Phase 2 per `docs/cli-and-sandbox-spec.md`. In scope: every F-01–F-44 defect the two tech-lead reports mark Phase 1, plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help/dead headless loop). Where 0.1.2 code contradicts a rule, the audit flags it and Phase 1 tickets close it; specs no longer record defects as accepted behaviour.
 
 ## 2. Module map and dependency direction
 
