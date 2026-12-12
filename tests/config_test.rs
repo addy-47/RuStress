@@ -43,7 +43,7 @@ use rustress::core::constants::{
 use rustress::runner::LoadEngine;
 use tokio::sync::mpsc;
 
-use common::{cfg_for, serve};
+use common::{binary, binary_output, cfg_for, serve};
 
 /// Assert `LoadEngine::new` rejects `cfg`, and return the combined reason text.
 ///
@@ -55,19 +55,6 @@ fn rejection_reason(cfg: Config) -> String {
         Ok(_) => panic!("LoadEngine::new accepted a configuration it must reject"),
         Err(e) => e.to_string(),
     }
-}
-
-/// Spawn the real binary (the `cli_output_test.rs` harness pattern).
-fn binary() -> tokio::process::Command {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
-}
-
-/// Bound every subprocess: a hung target must fail the test, not the suite.
-async fn binary_output(cmd: &mut tokio::process::Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .expect("the CLI must finish within 30s")
-        .expect("spawn the CLI")
 }
 
 /// One request exactly as a real capture server observed it on the wire.

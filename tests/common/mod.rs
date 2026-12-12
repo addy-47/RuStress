@@ -17,11 +17,17 @@
 // helper is dead code in the targets that do not call it.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Uri};
+use axum::routing::any;
 use tokio::net::TcpListener;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +37,7 @@ use rustress::core::constants::STATS_CHANNEL_CAPACITY;
 use rustress::core::result::ExperimentResult;
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::runner::LoadEngine;
+use rustress::runner::RunController;
 use rustress::runner::stats::RunStats;
 
 /// A real HTTP server listening on an OS-assigned ephemeral port.
@@ -196,6 +203,136 @@ pub fn rss_bytes() -> Option<u64> {
         }
     }
     None
+}
+
+/// Spawn the real `rustress` binary.
+pub fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustress"))
+}
+
+/// Bound every subprocess: a hung target must fail the test, not the suite.
+pub async fn binary_output(cmd: &mut Command) -> std::process::Output {
+    tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .expect("the CLI must finish within 30s")
+        .expect("spawn the CLI")
+}
+
+/// Completed-request count from the headless summary on stdout.
+pub fn summary_requests(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Requests:"))
+        .expect("the summary must print a Requests: counter")
+        .trim()
+        .parse()
+        .expect("the Requests: counter must be an integer")
+}
+
+/// The one file in `dir` whose name ends with `suffix`.
+pub fn exported_file(dir: &Path, suffix: &str) -> PathBuf {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read export dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one exported file must end with {suffix}: {found:?}"
+    );
+    found.pop().expect("count asserted above")
+}
+
+/// Drain the harness snapshot channel and return the newest published frame.
+pub fn last_published_frame(harness: &mut Harness) -> StatsSnapshot {
+    let mut last = None;
+    while let Ok(frame) = harness.updates.try_recv() {
+        last = Some(frame);
+    }
+    last.expect("the engine must publish at least the final snapshot frame")
+}
+
+/// Poll the controller until `predicate` holds or the deadline passes.
+pub async fn wait_for_controller(
+    controller: &mut RunController,
+    label: &str,
+    predicate: impl Fn(&StatsSnapshot) -> bool,
+) -> StatsSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last = StatsSnapshot::default();
+    while std::time::Instant::now() < deadline {
+        if let Some(snap) = controller.poll() {
+            if predicate(&snap) {
+                return snap;
+            }
+            last = snap;
+        }
+        if let Some(stats) = controller.stats() {
+            last = stats.snapshot();
+            if predicate(&last) {
+                return last;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for {label}: requests={} success={} fail={} errors={:?}",
+        last.requests, last.success, last.fail, last.error_counts
+    );
+}
+
+/// One request exactly as a real capture server observed it on the wire.
+#[derive(Clone, Debug)]
+pub struct CapturedRequest {
+    pub method: String,
+    pub uri: String,
+    pub headers: HeaderMap,
+    pub body: String,
+}
+
+#[derive(Clone, Default)]
+pub struct CaptureSeen(Arc<Mutex<Vec<CapturedRequest>>>);
+
+impl CaptureSeen {
+    pub fn requests(&self) -> Vec<CapturedRequest> {
+        self.0.lock().expect("capture lock").clone()
+    }
+
+    pub fn cookies(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .filter_map(|r| r.headers.get(axum::http::header::COOKIE))
+            .map(|v| v.to_str().unwrap_or_default().to_string())
+            .collect()
+    }
+}
+
+async fn record_capture(
+    State(seen): State<CaptureSeen>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> &'static str {
+    seen.0.lock().expect("capture lock").push(CapturedRequest {
+        method: method.to_string(),
+        uri: uri.to_string(),
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    });
+    "ok"
+}
+
+/// Serve a real axum capture server on an ephemeral port (any path/method).
+pub async fn serve_capture() -> (TestServer, CaptureSeen) {
+    let seen = CaptureSeen::default();
+    let router = Router::new().fallback(any(record_capture).with_state(seen.clone()));
+    (serve(router).await, seen)
 }
 
 /// Fail a test that would otherwise pass without exercising the property.

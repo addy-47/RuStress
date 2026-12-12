@@ -21,11 +21,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::{Harness, binary, binary_output, cfg_for, dummy_server, exported_file};
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::export::{export_csv, export_json, export_summary};
-use tokio::process::Command;
-
-use common::{Harness, cfg_for, dummy_server};
 
 /// A report of a completed run must be readable and must agree with the run.
 #[tokio::test]
@@ -220,19 +218,6 @@ fn an_over_capacity_run_reports_counters_not_the_retained_window() {
     assert_eq!(summary["measurement_valid"], true);
 }
 
-/// Spawn the real binary (the `cli_output_test.rs` harness pattern).
-fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rustress"))
-}
-
-/// Bound every subprocess: a hung target must fail the test, not the suite.
-async fn binary_output(cmd: &mut Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .expect("the CLI must finish within 30s")
-        .expect("spawn the CLI")
-}
-
 /// The value printed after `label` on its report line, parsed as a count.
 fn printed_count(output: &str, label: &str) -> u64 {
     output
@@ -243,25 +228,6 @@ fn printed_count(output: &str, label: &str) -> u64 {
         .trim()
         .parse()
         .unwrap_or_else(|_| panic!("'{label}' must be followed by a count: {output}"))
-}
-
-/// The one exported file in `dir` whose name ends with `suffix`.
-fn exported_file(dir: &Path, suffix: &str) -> PathBuf {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .expect("read export dir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
-        })
-        .collect();
-    assert_eq!(
-        found.len(),
-        1,
-        "exactly one exported file must end with {suffix}: {found:?}"
-    );
-    found.pop().expect("count asserted above")
 }
 
 // SCENE:   operator runs a headless load test with --out against the dummy

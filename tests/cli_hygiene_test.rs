@@ -18,34 +18,9 @@ mod common;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::Command;
-
 use axum::Router;
 use axum::routing::get;
-use common::{dummy_server, serve};
-
-fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rustress"))
-}
-
-/// Bound every subprocess: a hung target must fail the test, not the suite.
-async fn output_of(cmd: &mut Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .expect("the CLI must finish within 30s")
-        .expect("spawn the CLI")
-}
-
-/// Completed-request count from the headless summary on stdout.
-fn summary_requests(stdout: &str) -> u64 {
-    stdout
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Requests:"))
-        .expect("the summary must print a Requests: counter")
-        .trim()
-        .parse()
-        .expect("the Requests: counter must be an integer")
-}
+use common::{binary, binary_output, dummy_server, serve, summary_requests};
 
 // SCENE:   operator passes both open-loop and closed-loop selectors
 // SEAM:    real binary -> clap validation -> exit code and stderr
@@ -55,7 +30,7 @@ fn summary_requests(stdout: &str) -> u64 {
 //          values are accepted, users wins silently, exit is 0 (F-14)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_and_users_together_are_a_conflict_exit_2() {
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         "http://127.0.0.1:9/x",
         "--rate",
@@ -103,7 +78,7 @@ async fn rate_alone_forces_rps_mode_over_a_users_config_file() {
     )
     .expect("write users-mode config");
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--config",
         path.to_str().unwrap(),
         "--rate",
@@ -137,7 +112,7 @@ async fn rate_alone_forces_rps_mode_over_a_users_config_file() {
 async fn the_preamble_goes_to_stderr_not_stdout() {
     let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/fast"),
         "--rate",
@@ -218,7 +193,7 @@ async fn a_non_tty_tui_launch_exits_2_with_usage_on_stderr() {
 async fn think_time_flag_paces_the_closed_loop() {
     let server = dummy_server().await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/fast"),
         "--users",
@@ -255,7 +230,7 @@ async fn think_time_flag_paces_the_closed_loop() {
 //          today), and no script iteration is ever counted (F-15)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_flag_runs_a_script_without_a_url() {
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--command",
         "true",
         "--rate",

@@ -16,41 +16,11 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::routing::get;
-use tokio::process::Command;
-
-use common::serve;
-
-#[derive(Clone, Default)]
-struct SeenCookies(Arc<Mutex<Vec<String>>>);
-
-async fn record_cookie(State(seen): State<SeenCookies>, headers: HeaderMap) -> &'static str {
-    if let Some(value) = headers.get(axum::http::header::COOKIE) {
-        seen.0
-            .lock()
-            .expect("cookie lock")
-            .push(value.to_str().unwrap_or_default().to_string());
-    }
-    "ok"
-}
-
-fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rustress"))
-}
-
-/// Bound every subprocess: a hung target must fail the test, not the suite.
-async fn output_of(cmd: &mut Command) -> std::process::Output {
-    tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .expect("the CLI must finish within 30s")
-        .expect("spawn the CLI")
-}
+use common::{binary, binary_output, serve, serve_capture};
 
 // SCENE:   CI operator runs a valid headless load test under --quiet
 // SEAM:    real binary -> exit code and stdout summary
@@ -62,7 +32,7 @@ async fn output_of(cmd: &mut Command) -> std::process::Output {
 async fn quiet_emits_the_summary_without_preamble_or_ansi() {
     let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/fast"),
         "--rate",
@@ -105,7 +75,7 @@ async fn quiet_emits_the_summary_without_preamble_or_ansi() {
 async fn a_pipe_suppresses_the_ansi_banner_even_without_quiet() {
     let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/fast"),
         "--rate",
@@ -147,7 +117,7 @@ async fn a_pipe_suppresses_the_ansi_banner_even_without_quiet() {
 async fn the_shed_warning_survives_quiet_mode() {
     let server = serve(rustress::dummy::server::DummyServer::router()).await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/slow"),
         "--rate",
@@ -176,11 +146,9 @@ async fn the_shed_warning_survives_quiet_mode() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cookie_values_reach_a_real_target() {
-    let seen = SeenCookies::default();
-    let server =
-        serve(Router::new().route("/fast", get(record_cookie).with_state(seen.clone()))).await;
+    let (server, seen) = serve_capture().await;
 
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         &server.url("/fast"),
         "--rate",
@@ -200,7 +168,7 @@ async fn cookie_values_reach_a_real_target() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let captured = seen.0.lock().expect("cookie lock").clone();
+    let captured = seen.cookies();
     assert!(!captured.is_empty(), "the target saw no Cookie header");
     assert!(
         captured
@@ -212,7 +180,7 @@ async fn cookie_values_reach_a_real_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_cookie_is_a_hard_error() {
-    let out = output_of(binary().args([
+    let out = binary_output(binary().args([
         "--url",
         "http://127.0.0.1:9/x",
         "--cookie",
