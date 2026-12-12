@@ -8,7 +8,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::config::Config;
-use crate::core::constants::MAX_CAPTURED_BODY_BYTES;
+use crate::core::constants::{MAX_CAPTURED_BODY_BYTES, MAX_DRAINED_BODY_BYTES};
 use crate::core::result::ExperimentResult;
 use crate::runner::request::PreparedRequest;
 use crate::runner::stats::RunStats;
@@ -109,10 +109,11 @@ pub async fn execute_http(
 /// retained because a load generator cannot trust the size of a body from a
 /// target it does not control.
 ///
-/// Draining to EOF is deliberate. Abandoning the body early would forfeit
-/// connection reuse, so a target serving large bodies would pay a fresh
-/// TCP+TLS handshake on every request — and that handshake would land inside
-/// the measured service time, corrupting the result.
+/// Draining to EOF is deliberate up to [`MAX_DRAINED_BODY_BYTES`], so normal
+/// responses keep connection reuse. Past that cap reading stops at once: the
+/// chunk that crossed the cap is not retained, the outcome carries a drain-cap
+/// failure (so `success` is false even for a 2xx status), and dropping the
+/// `Response` below closes the dirty keep-alive socket instead of reusing it.
 async fn read_response(mut response: Response) -> HttpOutcome {
     let status = response.status().as_u16();
     let mut bytes = 0u64;
@@ -124,6 +125,15 @@ async fn read_response(mut response: Response) -> HttpOutcome {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 bytes += chunk.len() as u64;
+                if bytes > MAX_DRAINED_BODY_BYTES {
+                    // Stop now and retain nothing from this chunk. `truncated`
+                    // ensures any retained prefix is visibly incomplete.
+                    truncated = true;
+                    stream_error = Some(format!(
+                        "response body exceeded drain cap MAX_DRAINED_BODY_BYTES ({MAX_DRAINED_BODY_BYTES} bytes)"
+                    ));
+                    break;
+                }
                 if captured.len() < MAX_CAPTURED_BODY_BYTES {
                     let room = MAX_CAPTURED_BODY_BYTES - captured.len();
                     let take = room.min(chunk.len());
@@ -142,8 +152,14 @@ async fn read_response(mut response: Response) -> HttpOutcome {
             }
         }
     }
+    // Past the drain cap this drops the unread body and closes the socket;
+    // at EOF it returns the drained connection to the pool for reuse.
+    drop(response);
 
-    let captured_body = if status >= 400 && !captured.is_empty() {
+    // Errors keep their diagnostic body as before. A truncated capture below
+    // 400 (F-26) is also retained, with the marker, so a cut 2xx/3xx body is
+    // never mistaken for a complete one; an untruncated success body stays `None`.
+    let captured_body = if !captured.is_empty() && (status >= 400 || truncated) {
         let mut text = String::from_utf8_lossy(&captured).into_owned();
         if truncated {
             text.push_str(TRUNCATION_MARKER);
@@ -483,6 +499,97 @@ mod tests {
             out.stderr.ends_with(TRUNCATION_MARKER),
             "a truncated capture must say so explicitly"
         );
+    }
+
+    /// Read a response from a real socket server. No mock transport.
+    async fn serve_router(
+        router: axum::Router,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("read bound address");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap_or_default();
+        });
+        (addr, handle)
+    }
+
+    // MUTANT: remove the drain-cap check in read_response; the over-cap case
+    // becomes a success with the full body counted and this test goes red.
+    #[tokio::test]
+    async fn read_response_caps_draining_and_marks_truncated_success_capture() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        async fn at_cap() -> (StatusCode, Vec<u8>) {
+            (StatusCode::OK, vec![b'x'; MAX_DRAINED_BODY_BYTES as usize])
+        }
+        async fn over_cap() -> (StatusCode, Vec<u8>) {
+            (
+                StatusCode::OK,
+                vec![b'x'; MAX_DRAINED_BODY_BYTES as usize + 1],
+            )
+        }
+
+        let router = Router::new()
+            .route("/at-cap", get(at_cap))
+            .route("/over-cap", get(over_cap));
+        let (addr, handle) = serve_router(router).await;
+        let client = reqwest::Client::new();
+
+        let response = client
+            .get(format!("http://{addr}/at-cap"))
+            .send()
+            .await
+            .expect("at-cap request");
+        let outcome = read_response(response).await;
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.bytes, MAX_DRAINED_BODY_BYTES,
+            "a body of exactly the drain cap must drain in full"
+        );
+        assert!(
+            outcome.error.is_none(),
+            "exactly at the cap is not over it: {:?}",
+            outcome.error
+        );
+        let body = outcome
+            .captured_body
+            .expect("a truncated 2xx capture must be retained (F-26)");
+        assert!(
+            body.ends_with(TRUNCATION_MARKER),
+            "a truncated 2xx capture must carry the marker, got {body:?}"
+        );
+        assert!(
+            body.len() <= MAX_CAPTURED_BODY_BYTES + TRUNCATION_MARKER.len(),
+            "retained capture must stay within the capture cap plus marker"
+        );
+
+        let response = client
+            .get(format!("http://{addr}/over-cap"))
+            .send()
+            .await
+            .expect("over-cap request");
+        let outcome = read_response(response).await;
+        assert_eq!(outcome.status, 200);
+        assert!(
+            outcome.bytes > MAX_DRAINED_BODY_BYTES,
+            "bytes delivered up to the crossing chunk stay counted, got {}",
+            outcome.bytes
+        );
+        let error = outcome
+            .error
+            .expect("past the drain cap must record a failure");
+        assert!(
+            error.contains("drain cap"),
+            "the failure must name the drain cap, got {error:?}"
+        );
+        let body = outcome
+            .captured_body
+            .expect("an over-cap capture must be retained with its marker");
+        assert!(body.ends_with(TRUNCATION_MARKER));
+
+        handle.abort();
     }
 
     /// stdout is counted but never retained, because only its length is a
