@@ -196,6 +196,7 @@ pub struct RunnerView {
     pub max_concurrency: u32,
     pub pool_max_idle_per_host: u32,
     pub pool_idle_timeout_secs: u64,
+    pub out_prefix: Option<String>,
 }
 
 impl RunnerView {
@@ -254,6 +255,10 @@ impl RunnerView {
             max_concurrency: initial.max_concurrency,
             pool_max_idle_per_host: initial.pool_max_idle_per_host,
             pool_idle_timeout_secs: initial.pool_idle_timeout_secs,
+            // Not a form field: preserved verbatim from the initial config,
+            // like the other non-form values above, so launching from the
+            // TUI does not silently drop the configured export prefix.
+            out_prefix: initial.out_prefix,
         }
     }
 
@@ -486,7 +491,7 @@ impl RunnerView {
             num_users,
             think_time_ms: think_time,
             command: None,
-            out_prefix: None,
+            out_prefix: self.out_prefix.clone(),
             max_concurrency: self.max_concurrency,
             pool_max_idle_per_host: self.pool_max_idle_per_host,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,

@@ -21,6 +21,26 @@ pub fn run(input: &str) -> anyhow::Result<()> {
 
 fn report_from_csv(path: &str) -> anyhow::Result<()> {
     let mut rdr = csv::Reader::from_path(path)?;
+    // Columns are located by header name, not position: the 17-column legacy
+    // schema and the 10-column schema place `success`/`failureMessage` at
+    // different indices, but both name them identically.
+    let headers = rdr.headers()?.clone();
+    let column = |name: &str| {
+        headers
+            .iter()
+            .position(|header| header.trim() == name)
+            .ok_or_else(|| anyhow::anyhow!("CSV is missing required column '{name}'"))
+    };
+    let elapsed_idx = column("elapsed")?;
+    let status_idx = column("responseCode")?;
+    let success_idx = column("success")?;
+    let failure_idx = headers
+        .iter()
+        .position(|header| header.trim() == "failureMessage");
+    let message_idx = headers
+        .iter()
+        .position(|header| header.trim() == "responseMessage");
+
     let mut total: u64 = 0;
     let mut success: u64 = 0;
     let mut fail: u64 = 0;
@@ -32,20 +52,31 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
         let record = result?;
         total += 1;
 
-        let elapsed_us: u64 = record.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let status: u16 = record.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let elapsed_us: u64 = record
+            .get(elapsed_idx)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let status: u16 = record
+            .get(status_idx)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let success_flag = record
-            .get(7)
+            .get(success_idx)
             .and_then(|v| v.parse::<bool>().ok())
             .unwrap_or(false);
-        let error = record.get(8).and_then(|v| {
-            let s = v.trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        });
+        // `failureMessage` duplicates `responseMessage` in both schemas;
+        // prefer it and fall back to `responseMessage` when it is empty.
+        let error = [failure_idx, message_idx]
+            .into_iter()
+            .flatten()
+            .find_map(|idx| {
+                let s = record.get(idx)?.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            });
 
         if success_flag {
             success += 1;

@@ -79,10 +79,14 @@ async fn main() -> Result<()> {
     // A completed run whose measurement is invalid (the generator shed
     // scheduled work) exits 1 by the same marker mechanism, so no `Error:`
     // line is printed after the summary a pipeline just consumed. A valid
-    // run returns `Ok` and exits 0. Every other error keeps the default
-    // anyhow exit (1) with its diagnostic.
+    // run returns `Ok` and exits 0. A configuration rejected when the engine
+    // was constructed exits 2 (the spec's invalid-config code) with its
+    // `invalid configuration:` diagnostic on stderr. Every other error keeps
+    // the default anyhow exit (1) with its diagnostic.
     // Search the whole anyhow chain, not only the top level, so a future
     // `.context(...)` wrapping a marker cannot silently degrade 130 to 1.
+    // Arms are ordered signal, measurement, config: config errors cannot
+    // co-occur with either marker, and the earlier arms keep precedence.
     match result {
         Err(e)
             if e.chain().any(|cause| {
@@ -99,6 +103,27 @@ async fn main() -> Result<()> {
                 .any(|cause| cause.downcast_ref::<MeasurementInvalid>().is_some()) =>
         {
             std::process::exit(1);
+        }
+        Err(e)
+            if e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<RunnerError>()
+                    .is_some_and(|err| matches!(err, RunnerError::Config(_)))
+            }) =>
+        {
+            // Print the config cause itself so the diagnostic keeps its
+            // `invalid configuration:` text exactly once. The TUI form path
+            // never reaches this arm: it reports validation in its status
+            // line instead of returning the error.
+            match e.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<RunnerError>()
+                    .filter(|err| matches!(err, RunnerError::Config(_)))
+            }) {
+                Some(cause) => eprintln!("{cause}"),
+                None => eprintln!("{e}"),
+            }
+            std::process::exit(2);
         }
         other => other,
     }

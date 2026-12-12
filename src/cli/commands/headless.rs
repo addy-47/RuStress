@@ -21,11 +21,11 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // signal arriving during startup is captured, not fatal.
     let mut shutdown_signals = ShutdownSignals::new();
     // Banner and preamble are diagnostics: they go to stderr so stdout
-    // carries only the final summary. ANSI colour is stripped when stdout
-    // is not a TTY or NO_COLOR is set.
+    // carries only the final summary. ANSI colour is stripped when stderr
+    // (the banner's destination) is not a TTY or NO_COLOR is set.
     if !quiet {
         let banner = rustress::tui::banner();
-        if crate::cli::args::ansi_allowed(std::io::stdout().is_terminal()) {
+        if crate::cli::args::ansi_allowed(std::io::stderr().is_terminal()) {
             eprintln!("{banner}");
         } else {
             eprintln!("{}", crate::cli::args::strip_ansi(&banner));

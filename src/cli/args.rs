@@ -105,6 +105,8 @@ pub struct Cli {
     pub users: Option<u32>,
 
     /// Think time between iterations in milliseconds (closed loop)
+    ///
+    /// Default 0; maximum 300000.
     #[arg(long = "think-time")]
     pub think_time: Option<u64>,
 
