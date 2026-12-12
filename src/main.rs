@@ -2,29 +2,36 @@ use anyhow::Result;
 use clap::Parser;
 use rustress::cli::args::{Cli, Commands};
 use rustress::cli::commands;
+use rustress::runner::controller::SignalShutdown;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    match cli.command {
-        Some(Commands::Dummy { port }) => {
-            commands::dummy::run(port).await?;
-        }
-        Some(Commands::Report { input }) => {
-            commands::report::run(&input)?;
-        }
+    let result = match cli.command {
+        Some(Commands::Dummy { port }) => commands::dummy::run(port).await,
+        Some(Commands::Report { input }) => commands::report::run(&input),
         None => {
             let quiet = cli.quiet;
             let cfg = cli.into_config();
 
             if cfg.url.is_empty() && cfg.command.is_none() {
-                commands::tui_mode::run_tui(cfg).await?;
+                commands::tui_mode::run_tui(cfg).await
             } else {
-                commands::headless::run_headless(cfg, quiet).await?;
+                commands::headless::run_headless(cfg, quiet).await
             }
         }
-    }
+    };
 
-    Ok(())
+    // Exit 130 is reserved for a run that a process signal ended after its
+    // drain completed. The marker arrives only on that path, and by then the
+    // terminal is restored and any partial summary is flushed, so exiting
+    // here cannot skip a Drop guard. Every other error keeps the default
+    // anyhow exit (1); ticket 09 owns the invalid-run mapping, not this one.
+    match result {
+        Err(e) if e.downcast_ref::<SignalShutdown>().is_some() => {
+            std::process::exit(130);
+        }
+        other => other,
+    }
 }

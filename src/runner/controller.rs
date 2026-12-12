@@ -31,6 +31,62 @@ use crate::core::snapshot::StatsSnapshot;
 use crate::runner::LoadEngine;
 use crate::runner::stats::RunStats;
 
+/// Marker that a run ended from a process shutdown signal, not a failure.
+///
+/// The binary entry point maps this to exit code 130 after the run has
+/// drained; library callers recover it with `downcast_ref` and decide for
+/// themselves. It carries no data by design: the partial results are already
+/// on `RunStats` (TUI) or printed before this is returned (headless).
+#[derive(Debug)]
+pub struct SignalShutdown;
+
+impl std::fmt::Display for SignalShutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shutdown requested by SIGINT/SIGTERM")
+    }
+}
+
+impl std::error::Error for SignalShutdown {}
+
+/// Resolve when the process receives SIGINT or SIGTERM.
+///
+/// One shared helper for the TUI loop and the headless monitor loop: a
+/// raw-mode Ctrl+C key event never reaches the signal handler, and a process
+/// signal never reaches the key handler, so racing this future alongside the
+/// loop's own events is the only path that covers both. Callers pin one
+/// instance for the whole loop so the signal streams stay registered between
+/// iterations instead of being dropped and recreated each tick.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    ctrl_c = tokio::signal::ctrl_c() => {
+                        if let Err(e) = ctrl_c {
+                            tracing::error!("SIGINT handler failed: {e}");
+                        }
+                    }
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(e) => {
+                tracing::error!("SIGTERM handler registration failed: {e}; SIGINT still applies");
+            }
+        }
+    }
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {}
+        Err(e) => {
+            // Returning here would shut every run down at once on a platform
+            // without a handler. Park instead: no signal, no spurious exit.
+            tracing::error!("SIGINT handler failed: {e}");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Owns at most one in-flight load run.
 #[derive(Default)]
 pub struct RunController {
@@ -106,7 +162,9 @@ impl RunController {
     pub async fn shutdown(&mut self) {
         self.stop();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
+            if let Err(e) = handle.await {
+                tracing::error!("load run task failed during shutdown: {e}");
+            }
         }
         self.cancel = None;
         self.stats_rx = None;

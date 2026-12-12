@@ -11,6 +11,7 @@ use super::Theme;
 use crate::core::config::Config;
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::RunController;
+use crate::runner::controller::{SignalShutdown, shutdown_signal};
 use crate::tui::views::helpers::vertical_chunks;
 use crate::tui::views::{DashboardView, RunnerView};
 
@@ -377,6 +378,11 @@ pub async fn run_tui(
     // A broken pipe or resize error must not bypass the drain barrier below.
     // Store the error, break, tear down, then return it.
     let mut draw_error = None;
+    // A process signal is not a Ctrl+C key event: in raw mode the key path
+    // works, but an external SIGINT/SIGTERM never becomes a key. Race the
+    // shared signal helper against the event loop so both break the same way.
+    let mut signalled = false;
+    let mut shutdown_signal_fut = Box::pin(shutdown_signal());
 
     loop {
         if dirty {
@@ -392,6 +398,10 @@ pub async fn run_tui(
         // The event source runs on a blocking thread, so this loop awaits
         // every iteration. A single-thread runtime can still poll the engine.
         tokio::select! {
+            _ = shutdown_signal_fut.as_mut() => {
+                signalled = true;
+                break;
+            }
             maybe_event = event_rx.recv() => match maybe_event {
                 Some(crossterm::event::Event::Key(key)) => {
                     if app.handle_key(key) {
@@ -418,7 +428,9 @@ pub async fn run_tui(
     // Stop the blocking input thread before the terminal is torn down, then
     // drain the run. Both are bounded, so neither can wedge teardown.
     event_cancel.cancel();
-    let _ = event_task.await;
+    if let Err(e) = event_task.await {
+        tracing::error!("terminal input task failed during shutdown: {e}");
+    }
 
     // Cancel and wait for the drain barrier *before* the guard drops. A run
     // task still in flight while the terminal is torn down would race the
@@ -428,9 +440,13 @@ pub async fn run_tui(
 
     let stats = app.controller.stats().cloned();
 
-    // Teardown happens in TerminalGuard::drop.
+    // Teardown happens in TerminalGuard::drop when this function returns, on
+    // every arm below. A signalled exit reports the marker so the binary
+    // entry point can map it to exit 130 after this drain; a draw failure
+    // outranks it because that run already failed on its own terms.
     match draw_error {
         Some(e) => Err(e.into()),
+        None if signalled => Err(SignalShutdown.into()),
         None => Ok(stats),
     }
 }

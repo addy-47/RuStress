@@ -2,6 +2,7 @@ use crate::core::config::Config;
 use crate::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
 use crate::core::snapshot::StatsSnapshot;
 use crate::runner::LoadEngine;
+use crate::runner::controller::{SignalShutdown, shutdown_signal};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -73,6 +74,11 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // Monitor loop
     let mut stats_rx = rx;
     let mut last_snap = StatsSnapshot::default();
+    // Race the monitor against the shared process-signal helper. Pinned once
+    // so the signal streams stay registered between ticks; cancelling the
+    // engine below is the same drain path a completed run takes.
+    let mut signalled = false;
+    let mut shutdown_signal_fut = Box::pin(shutdown_signal());
 
     loop {
         let elapsed = start.elapsed();
@@ -105,17 +111,24 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
             break;
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(
-            PROGRESS_UPDATE_INTERVAL_MS,
-        ))
-        .await;
+        tokio::select! {
+            _ = shutdown_signal_fut.as_mut() => {
+                signalled = true;
+                break;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(
+                PROGRESS_UPDATE_INTERVAL_MS,
+            )) => {}
+        }
     }
 
     // Wait for engine to drain, then read counters directly. The final
     // snapshot is produced during drain, after the monitor loop has stopped
     // reading, so a channel frame cannot be trusted to carry the run's totals.
     cancel.cancel();
-    let _ = engine_handle.await;
+    if let Err(e) = engine_handle.await {
+        tracing::error!("load engine task failed during drain: {e}");
+    }
 
     pb.finish_with_message("Complete");
     if !quiet {
@@ -130,6 +143,12 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     if let Some(ref prefix) = cfg.out_prefix {
         let results = stats.get_results();
         export_reports(&results, &final_snap, prefix)?;
+    }
+
+    // The partial summary above is already flushed. Report the signal marker
+    // so the binary entry point maps this drained run to exit 130.
+    if signalled {
+        return Err(SignalShutdown.into());
     }
 
     Ok(())
