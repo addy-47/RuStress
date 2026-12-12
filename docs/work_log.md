@@ -143,6 +143,35 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Verification:** `./scripts/lint-gates.sh` → 9/9 PASS; `git diff --check` clean. Docs/scripts batch; cargo gates at code batches.
 - **Open blockers:** Batch 1 blocker fixes (cache streaming, executor capture, natural-drain cancel, TUI completion/signal, scanner fast-path, histogram merge reuse, nits) test-first; then spec rewrite to one-voice contracts; then `benches/eval/` harness (all competitor tools approved for install) and the full eval report in `docs/eval/`.
 
+## 2026-12-12 — Tech-lead blocker fixes Batch 1 (F1–F6) + review fixes
+
+- **Baseline** `70f4b2d`: 22 tests, 12 red (B1 3 MB file charged 99,000,000 B; B2 4 KB 200 retained `Some(2063)`; B3 4 fake `cancelled` at natural expiry; B4 DRAINING wedge; B8a dashed alias empty; B10 nits) — each empirically confirmed.
+- **F1** `f2eda4c`: streaming cache lines with honest charging, `clear()` takes `load_lock`, literal template files preload at construction (missing literal fails startup).
+- **F2** `dac897c`: captured body materialised only on error/stream-error (clean >2 KB 200 retains nothing; F-26 unit reversed to the new contract); stable `vu-{index}` thread names.
+- **F3** `0ca24bf`: natural expiry no longer cancels (headless + TUI drain cleanly); per-tick/render `check_completion`; second-signal force-quit (headless race + TUI key arm during shutdown); TUI `--out` exports via `TuiRunOutcome`.
+- **F4** `aed67f7`: whitespace-control aliases render; `execute_str` compiled fast-path; `ParsedTemplate` stores its name.
+- **F5** `084f209`: histogram merge scratch reuse (snapshot tick allocates no fresh histogram), `align(64)` shards, sample-once atomic gates; constants comment corrected.
+- **F6** `7566f8d`: `NO_COLOR=""` keeps ANSI, `Exported:` to stderr, report elapsed labelled Service Time.
+- **Loop-back PTY pins** `9174deb`: B7 TUI export, B5b second-Ctrl+C force-quit + termios restore, drained-SIGINT export — all green with mutation proof.
+- **Reviewer (Batch 1): approve-with-fixes** — fixes `b672f35`: RSS-honest `line_charge` (`2*size_of+16+len.max(24)`; 750k-line admission boundary), stale-`ParsedTemplate` guard, bounded raw→name fast-path with hit counter, controller panic recording → TUI FAILED + exit 1, RPS `open-loop` ctx via `OnceLock`, event-token cancel on force-quit, loader capacity hint, VU think-time deadline cap.
+- **Spot-check: approve-with-fixes** — one Major: stale `App.run_failure` survives restart (clean second run exits 1, export skipped). Fixed `51c6627` (cleared on start and on clean completion). Sweep at that point: 324 passed.
+
+## 2026-12-12 — Spec rewrite (create-spec, one voice)
+
+- All 8 specs in `docs/specs/` rewritten as single-voice contracts (intent, user stories with stable IDs, MUST/SHOULD rules, vocabulary, decisions, verification, open questions): 3,175 lines of split 0.1.2-as-is/target prose replaced by 337 lines, zero version labels (see `7dc6097`). Specs now describe shipped behaviour including Batch 1 fixes.
+
+## 2026-12-12 — Test consolidation (26+ binaries → 9)
+
+- Audit `.scratch/test-consolidation-audit.md` (8-step plan) executed in 8 commits (`8e14f85`…`124cb08`): harness dedup into `tests/common`, mutation-gated prunes (600-fallback survived all units → **un-pruned**, kept in `engine_results`), merges to `construction`, `binary_cli`, `engine_scheduling`, `engine_results`, `templates`, `export_report`, `tui`, `structural` + separate ignored `memory_bound`. 175 → 148 tests (28 pruned with mutant evidence, 1 RPS threadName pin added); all tests carry intent blocks. Final: **297 passed, 0 failed, 2 ignored**. Two verbatim-move flakes observed under load (pass targeted and on rerun) — recorded as future hardening candidates.
+
+## 2026-12-13 — Layer-2 eval harness + full A/B and competitor report
+
+- Installed: oha 1.17.0, vegeta (go1.27.4), wrk2 4.0.0, k6 v2.4.0, published rustress 0.1.2 (owner approved installing all tools).
+- `benches/eval/` built per revised `docs/eval/eval-shape.md` (oracle target, adapters, metrics, graders, tiers); smoke tier clean (baseline fails exactly the known 0.1.2 defects).
+- Full tier (k=5, 170 trials): current passes accuracy/saturation/safety `pass^5`; baseline fails `cancelled-on-natural-end`, `shed-misreported` (exit 0 with ~338 dropped), `missing-bytes`. Templated CPU −46%, RSS −37% vs baseline. RSS slope gate fails for **both** versions (warmup/duration conflation — recorded honestly).
+- Compare tier (k=3, 75 trials): RuStress CPU/req at ceiling beats oha/k6, RSS ~4× below k6; wrk2 p99 adapter gap and vegeta ceiling-row artefact recorded as harness limits, not tool results.
+- Final synthesized report: `docs/eval/report.md`. Gates at harness commit: fmt/clippy/test/doc clean (shim PATH; cgroup cap unavailable in container, jobs=2 fallback — re-run natively before publishing).
+
 ## 2026-12-13 — Test consolidation migration (8 steps, Test Engineer)
 
 - **Plan:** `.scratch/test-consolidation-audit.md` §8 executed sequentially, one commit per step: `8e14f85` shared harness in `tests/common` (binary/binary_output/summary_requests/exported_file/serve_capture/wait_for_controller/last_published_frame); `8a2c34c` mutation gates (empty commit, evidence in body); `d280401` tui (17) + engine_scheduling (11) with quiescence fixes for the 2 sleep-negatives; `011ff8c` engine_results (28, incl. new RPS threadName pin); `46a378a` construction (30) + binary_cli (28) + structural absorbs 3 greps; `b8266ba` export_report (10) + templates (13); `7c2426a` memory_bound intent blocks; this entry closes step 8.

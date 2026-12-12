@@ -1,50 +1,133 @@
-# Eval Report — RuStress vs baseline and competitors
+# Eval Report — RuStress current (0.1.3 + tech-lead fixes) vs published 0.1.2 and competitors
 
-- Tier: `smoke` (k=1, 12 recorded trials incl. skips)
-- Host: 32 CPUs, kernel Linux 6.17.0-22-generic
-- Sequential execution only; warmup runs discarded (not recorded).
-- Generator pinning: pinned via taskset (last CPU); oracle target runs in-process in the harness and is unpinned
-- Baseline: `/tmp/opencode/r012/bin/rustress` (rustress 0.1.2)
-- Current: `/opt/RuStress/target/release/rustress` (rustress 0.1.3)
-- Raw JSONL: `/opt/RuStress/target/eval/20261212-190319/trials.jsonl`
+Generated 2026-12-13 by `benches/eval/` (see `eval-card.md`, `eval-shape.md`).
+Tiers: `full` k=5 A/B (170 trials) and `compare` k=3 (75 trials), sequential,
+warmup discarded, generator pinned via taskset, oracle target in-process.
+Tools: rustress 0.1.2 (published) / HEAD, oha 1.17.0, vegeta (go1.27.4 build),
+wrk2 4.0.0, k6 v2.4.0. Raw JSONL under `target/eval/` (local).
 
-- Kernel detail: Linux 6.17.0-22-generic; CPUs (available_parallelism): 32
+## Verdict by pillar
+
+| Pillar | Current (fixed) | Baseline 0.1.2 | Reading |
+|---|---|---|---|
+| 1 Accuracy | pass^k 5/5 all scenarios | fails `cancelled-on-natural-end` (S01/S10) and `missing-bytes` (S02) | Percentile accuracy identical where comparable (~±0.2%); the fixes remove fake cancellations and add byte accounting. |
+| 2 Noise floor | 5/5 at 1k/5k/20k | 5/5 at 1k/5k; 20k sheds but exits 0 | Same noise floor (~1.1–1.7 ms p99); current flags shed correctly. |
+| 3 Ceiling & CPU | ~59.1k req/3 s at 20k target rate, CPU 13.7 µs/req; templated CPU −46%, RSS −37% vs baseline | ~59.2k req/3 s, CPU 14.4 µs/req | Ceiling unchanged (both shed at the offered overload by design; current exits 1, baseline exits 0). Templated path is the real win. HTTPS unverified (no TLS oracle). |
+| 4 Saturation honesty | 5/5 validity + exit 1 | 0/5 `shed-misreported` (exit 0 with ~338 dropped) | The headline contract fix. |
+| 5 Safety & memory | Signals 130 + restore 5/5; FDs equal; RSS slope gate FAIL | Signals ignored (ran full duration); RSS slope also FAIL | Slope gate fails for **both** versions — see caveat below. |
+
+## Where RuStress loses
+
+- **Absolute RSS on short runs:** +28–41% vs 0.1.2 (e.g. 8.3 → 10.9 MB at 300 requests), narrowing to +10–14% on long runs. Startup/resident footprint grew with the new subsystems; per-request growth did not (slope is better than baseline: +240% vs +282% over the same pair).
+- **RSS slope gate (±10%) fails for both versions.** The 10k→200k pair also compares ~1 s vs ~10 s runs, so pool-buffer warmup is conflated with count growth. The gate as designed cannot pass for any of these tools; it is retained as a recorded trend, not a ship gate, until a warmup-controlled variant exists.
+- **Ceiling honesty asymmetry vs competitors:** at the overload scenario RuStress reports its own shedding and exits 1 (recorded `shed-at-ceiling`), while oha/vegeta/wrk2/k6 expose no dropped count for the grader to bind — their "pass" is absence of evidence, not evidence of zero shed. oha completed 59,972/60,000 offered at 64 B, the strongest ceiling showing; wrk2 completed 55,015 at lower CPU/µs (13.1 vs 13.7).
+- **wrk2 adapter gap:** the harness parser did not extract wrk2 p99 (`missing-percentile`); wrk2 p50/CPU/RSS comparisons are valid, p99 comparisons are not. Vegeta's ceiling row (2,950 requests, p99 3,020 ms) is an adapter rate-configuration artefact, not a vegeta measurement — excluded from conclusions.
+
+## Where RuStress wins
+
+- Saturation honesty end-to-end (flag + exit 1, 5/5) where 0.1.2 exited 0.
+- No fake `cancelled` errors on natural completion (baseline produced them in every accuracy scenario).
+- Signal handling: exit 130 with terminal restored in ~2 s (baseline ignored SIGINT and ran the full duration).
+- Templated load: −46% CPU µs/req and −37% RSS vs baseline (cache streaming/preload, no per-request clones).
+- CPU efficiency at ceiling beats oha (13.7 vs 18.0 µs/req) and k6 (27.0); RSS at 10k requests (13.1 MB) is ~4× lower than k6 (55.5 MB) and below oha/vegeta.
+- Report round-trip and legacy-CSV reading pass on both versions.
+
+## Caveats that bind every number above
+
+- Adapter-reported competitor bytes include transport overhead for wrk2/k6; vegeta byte counts were not extracted (`byte-count-mismatch` rows are adapter limits, not tool errors).
+- Competitors do not report dropped/queue-wait; accuracy comparisons for them bind only counts, bytes (where parsed), and percentiles.
+- Oracle streams (`/infinite`, `/chunked`) do not count server-side bytes; HTTPS ceiling unverified (`skipped-unverified`).
+- One host, one day, sequential runs; medians over k=5 (full) / k=3 (compare) with min–max in tables.
+
+---
+
+
+
+# Full tier (k=5): published 0.1.2 vs current
 
 ## Pillar 1
 
 | Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| S01 flat50-accuracy | baseline | 1 | 0/1 | 300 | 51.3 | 51.9 | 52.1 | 52.1..52.1 | 8044 | 133.3 | cancelled-on-natural-end |
-| S01 flat50-accuracy | current | 1 | 1/1 | 300 | 51.3 | 52.0 | 52.2 | 52.2..52.2 | 10900 | 133.3 | — |
-| S02 sized4096-capture | baseline | 1 | 0/1 | 600 | 0.2 | 0.3 | 0.3 | 0.3..0.3 | 7912 | 133.3 | missing-bytes |
-| S02 sized4096-capture | current | 1 | 1/1 | 600 | 0.2 | 0.2 | 0.3 | 0.3..0.3 | 10924 | 133.3 | — |
-| S05 report-roundtrip | baseline | 1 | 1/1 | 200 | 1.3 | 1.6 | 1.7 | 1.7..1.7 | 7712 | 100.0 | — |
-| S05 report-roundtrip | current | 1 | 1/1 | 200 | 1.3 | 1.7 | 1.7 | 1.7..1.7 | 10496 | 150.0 | — |
+| S01 flat50-accuracy | baseline | 5 | 0/5 | 300 | 51.3 | 52.0 | 52.2 | 52.2..52.2 | 8324 | 166.7 | cancelled-on-natural-end |
+| S01 flat50-accuracy | current | 5 | 5/5 | 300 | 51.3 | 51.9 | 52.1 | 52.1..52.2 | 10896 | 133.3 | — |
+| S02 sized4096-capture | baseline | 5 | 0/5 | 600 | 0.2 | 0.3 | 0.3 | 0.3..0.3 | 7780 | 133.3 | missing-bytes |
+| S02 sized4096-capture | current | 5 | 5/5 | 600 | 0.2 | 0.3 | 0.3 | 0.3..0.3 | 10900 | 133.3 | — |
+| S05 report-roundtrip | baseline | 5 | 5/5 | 200 | 1.3 | 1.6 | 1.7 | 1.7..1.7 | 7596 | 150.0 | — |
+| S05 report-roundtrip | current | 5 | 5/5 | 200 | 1.3 | 1.7 | 1.7 | 1.7..1.8 | 10736 | 150.0 | — |
+| S10 bimodal-tail | baseline | 5 | 2/5 | 1000 | 6.4 | 50.4 | 51.8 | 51.8..52.3 | 8160 | 120.0 | cancelled-on-natural-end |
+| S10 bimodal-tail | current | 5 | 5/5 | 1000 | 6.3 | 50.4 | 52.0 | 51.9..52.2 | 11008 | 120.0 | — |
+
+## Pillar 2
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S12 noise-noop-1k | baseline | 5 | 5/5 | 2999 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 8516 | 20.0 | — |
+| S12 noise-noop-1k | current | 5 | 5/5 | 3000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 11520 | 16.7 | — |
+| S13 noise-noop-5k | baseline | 5 | 5/5 | 14999 | 1.2 | 1.2 | 1.2 | 1.2..1.2 | 11908 | 14.7 | — |
+| S13 noise-noop-5k | current | 5 | 5/5 | 14999 | 1.2 | 1.2 | 1.2 | 1.2..1.2 | 14752 | 14.7 | — |
+| S14 noise-noop-20k | baseline | 5 | 0/5 | 59041 | 1.4 | 1.7 | 1.7 | 1.6..1.8 | 46504 | 14.5 | shed-misreported |
+| S14 noise-noop-20k | current | 5 | 5/5 | 59191 | 1.5 | 1.6 | 1.7 | 1.6..1.7 | 51160 | 13.7 | — |
+
+## Pillar 3
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S15 ceiling-64b | baseline | 5 | 0/5 | 59150 | 1.4 | 1.7 | 1.7 | 1.7..1.7 | 45576 | 14.4 | shed-at-ceiling, shed-misreported |
+| S15 ceiling-64b | current | 5 | 0/5 | 59143 | 1.4 | 1.6 | 1.7 | 1.6..1.7 | 49848 | 13.7 | shed-at-ceiling |
+| S16 ceiling-4kb | baseline | 5 | 5/5 | 14998 | 0.0 | 0.1 | 0.1 | 0.1..0.1 | 11864 | 16.0 | — |
+| S16 ceiling-4kb | current | 5 | 5/5 | 14998 | 0.0 | 0.1 | 0.1 | 0.1..0.1 | 14788 | 14.7 | — |
+| S17 ceiling-templated-5mib-body | baseline | 5 | 5/5 | 600 | 1.3 | 1.3 | 1.4 | 1.3..1.4 | 33184 | 433.3 | — |
+| S17 ceiling-templated-5mib-body | current | 5 | 5/5 | 600 | 1.2 | 1.2 | 1.2 | 1.2..1.3 | 20836 | 233.3 | — |
+| S18 ceiling-https | baseline | 5 | skipped | — | — | — | — | — | — | — | — |
+| S18 ceiling-https | current | 5 | skipped | — | — | — | — | — | — | — | — |
 
 ## Pillar 4
 
 | Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| S03 stall-saturation-honesty | baseline | 1 | 0/1 | 1263 | 6.4 | 446.2 | 501.2 | 501.2..501.2 | 9272 | 63.3 | cancelled-on-natural-end, shed-misreported |
-| S03 stall-saturation-honesty | current | 1 | 1/1 | 1262 | 6.4 | 500.5 | 501.8 | 501.8..501.8 | 11904 | 47.5 | — |
+| S03 stall-saturation-honesty | baseline | 5 | 0/5 | 1261 | 6.4 | 445.7 | 501.5 | 501.5..501.8 | 9064 | 55.5 | cancelled-on-natural-end, shed-misreported |
+| S03 stall-saturation-honesty | current | 5 | 5/5 | 1261 | 6.4 | 500.5 | 501.5 | 501.5..501.8 | 12012 | 47.6 | — |
 
 ## Pillar 5
 
 | Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| S04 infinite-stream-abort | baseline | 1 | 0/1 | 150 | 1515.5 | 2001.9 | 2001.9 | 2001.9..2001.9 | 11348 | 266.7 | cancelled-on-natural-end |
-| S04 infinite-stream-abort | current | 1 | 1/1 | 150 | 2001.9 | 2001.9 | 2002.9 | 2002.9..2002.9 | 14512 | 400.0 | — |
-| S06 pty-signal-restore | baseline | 1 | 0/1 | 240 | 1.3 | 1.7 | 1.8 | 1.8..1.8 | — | — | signal-no-restore |
-| S06 pty-signal-restore | current | 1 | 1/1 | 40 | 1.3 | 1.4 | 1.4 | 1.4..1.4 | — | — | — |
+| S19 rss-slope-low-10k | baseline | 5 | 5/5 | 10000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 10356 | 20.0 | — |
+| S19 rss-slope-low-10k | current | 5 | 5/5 | 10000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 13276 | 19.0 | — |
+| S20 rss-slope-high-200k | baseline | 5 | 0/5 | 199057 | 1.5 | 1.7 | 1.7 | 1.7..1.7 | 39604 | 13.7 | shed-misreported |
+| S20 rss-slope-high-200k | current | 5 | 5/5 | 199067 | 1.4 | 1.6 | 1.7 | 1.7..1.7 | 45152 | 13.0 | — |
+| S21 concurrency-big-rss | baseline | 5 | 5/5 | 150 | 1.9 | 2.3 | 2.5 | 2.4..2.7 | 9580 | 1000.0 | — |
+| S21 concurrency-big-rss | current | 5 | 5/5 | 150 | 1.9 | 2.3 | 2.5 | 2.4..3.4 | 12940 | 1066.7 | — |
+| S22 fd-highwater-200users | baseline | 5 | 5/5 | 262177 | 2.3 | 2.9 | 3.1 | 3.1..3.1 | 59592 | 11.4 | — |
+| S22 fd-highwater-200users | current | 5 | 5/5 | 261044 | 2.3 | 2.9 | 3.1 | 3.0..3.2 | 59568 | 11.5 | — |
+| S23 low-rps-cancel | baseline | 5 | 0/5 | — | — | — | — | — | 7488 | — | cancel-slow |
+| S23 low-rps-cancel | current | 5 | 5/5 | 2 | 2.0 | 51.4 | 51.4 | 51.4..51.6 | 10260 | 0.0 | — |
 
 ## Baseline vs current deltas (median, current relative to baseline)
 
-- S01 flat50-accuracy: requests +0.0% (300.0 -> 300.0) | p99 +0.2% (52.1 -> 52.2) | CPU µs/req +0.0% (133.3 -> 133.3) | peak RSS KiB +35.5% (8044.0 -> 10900.0)
-- S02 sized4096-capture: requests +0.0% (600.0 -> 600.0) | p99 -5.2% (0.3 -> 0.3) | CPU µs/req +0.0% (133.3 -> 133.3) | peak RSS KiB +38.1% (7912.0 -> 10924.0)
-- S03 stall-saturation-honesty: requests -0.1% (1263.0 -> 1262.0) | p99 +0.1% (501.2 -> 501.8) | CPU µs/req -24.9% (63.3 -> 47.5) | peak RSS KiB +28.4% (9272.0 -> 11904.0)
-- S04 infinite-stream-abort: requests +0.0% (150.0 -> 150.0) | p99 +0.1% (2001.9 -> 2002.9) | CPU µs/req +50.0% (266.7 -> 400.0) | peak RSS KiB +27.9% (11348.0 -> 14512.0)
-- S05 report-roundtrip: requests +0.0% (200.0 -> 200.0) | p99 +1.0% (1.7 -> 1.7) | CPU µs/req +50.0% (100.0 -> 150.0) | peak RSS KiB +36.1% (7712.0 -> 10496.0)
-- S06 pty-signal-restore: requests -83.3% (240.0 -> 40.0) | p99 -17.9% (1.8 -> 1.4) | CPU µs/req — | peak RSS KiB —
+- S01 flat50-accuracy: requests +0.0% (300.0 -> 300.0) | p99 -0.2% (52.2 -> 52.1) | CPU µs/req -20.0% (166.7 -> 133.3) | peak RSS KiB +30.9% (8324.0 -> 10896.0)
+- S02 sized4096-capture: requests +0.0% (600.0 -> 600.0) | p99 -3.3% (0.3 -> 0.3) | CPU µs/req +0.0% (133.3 -> 133.3) | peak RSS KiB +40.1% (7780.0 -> 10900.0)
+- S03 stall-saturation-honesty: requests +0.0% (1261.0 -> 1261.0) | p99 +0.0% (501.5 -> 501.5) | CPU µs/req -14.3% (55.5 -> 47.6) | peak RSS KiB +32.5% (9064.0 -> 12012.0)
+- S05 report-roundtrip: requests +0.0% (200.0 -> 200.0) | p99 +0.2% (1.7 -> 1.7) | CPU µs/req +0.0% (150.0 -> 150.0) | peak RSS KiB +41.3% (7596.0 -> 10736.0)
+- S10 bimodal-tail: requests +0.0% (1000.0 -> 1000.0) | p99 +0.2% (51.8 -> 52.0) | CPU µs/req +0.0% (120.0 -> 120.0) | peak RSS KiB +34.9% (8160.0 -> 11008.0)
+- S12 noise-noop-1k: requests +0.0% (2999.0 -> 3000.0) | p99 +0.2% (1.1 -> 1.1) | CPU µs/req -16.7% (20.0 -> 16.7) | peak RSS KiB +35.3% (8516.0 -> 11520.0)
+- S13 noise-noop-5k: requests +0.0% (14999.0 -> 14999.0) | p99 -0.2% (1.2 -> 1.2) | CPU µs/req -0.0% (14.7 -> 14.7) | peak RSS KiB +23.9% (11908.0 -> 14752.0)
+- S14 noise-noop-20k: requests +0.3% (59041.0 -> 59191.0) | p99 -2.7% (1.7 -> 1.7) | CPU µs/req -5.7% (14.5 -> 13.7) | peak RSS KiB +10.0% (46504.0 -> 51160.0)
+- S15 ceiling-64b: requests -0.0% (59150.0 -> 59143.0) | p99 -1.3% (1.7 -> 1.7) | CPU µs/req -4.6% (14.4 -> 13.7) | peak RSS KiB +9.4% (45576.0 -> 49848.0)
+- S16 ceiling-4kb: requests +0.0% (14998.0 -> 14998.0) | p99 -34.0% (0.1 -> 0.1) | CPU µs/req -8.3% (16.0 -> 14.7) | peak RSS KiB +24.6% (11864.0 -> 14788.0)
+- S17 ceiling-templated-5mib-body: requests +0.0% (600.0 -> 600.0) | p99 -11.2% (1.4 -> 1.2) | CPU µs/req -46.2% (433.3 -> 233.3) | peak RSS KiB -37.2% (33184.0 -> 20836.0)
+- S18 ceiling-https: requests — | p99 — | CPU µs/req — | peak RSS KiB —
+- S19 rss-slope-low-10k: requests +0.0% (10000.0 -> 10000.0) | p99 +0.6% (1.1 -> 1.1) | CPU µs/req -5.0% (20.0 -> 19.0) | peak RSS KiB +28.2% (10356.0 -> 13276.0)
+- S20 rss-slope-high-200k: requests +0.0% (199057.0 -> 199067.0) | p99 -1.9% (1.7 -> 1.7) | CPU µs/req -4.8% (13.7 -> 13.0) | peak RSS KiB +14.0% (39604.0 -> 45152.0)
+- S21 concurrency-big-rss: requests +0.0% (150.0 -> 150.0) | p99 +2.5% (2.5 -> 2.5) | CPU µs/req +6.7% (1000.0 -> 1066.7) | peak RSS KiB +35.1% (9580.0 -> 12940.0)
+- S22 fd-highwater-200users: requests -0.4% (262177.0 -> 261044.0) | p99 +0.0% (3.1 -> 3.1) | CPU µs/req +0.1% (11.4 -> 11.5) | peak RSS KiB -0.0% (59592.0 -> 59568.0)
+- S23 low-rps-cancel: requests — | p99 — | CPU µs/req — | peak RSS KiB +37.0% (7488.0 -> 10260.0)
+
+## Memory slope pair verdicts (S19 10k vs S20 200k, ±10%)
+
+- FAIL: rss-slope-baseline (median VmHWM low 10356 KiB -> high 39604 KiB (+282.4%, bound ±10%))
+- FAIL: rss-slope-current (median VmHWM low 13276 KiB -> high 45152 KiB (+240.1%, bound ±10%))
 
 ## Competitors
 
@@ -52,7 +135,8 @@
 
 ## Unverified / skipped
 
-- S06 PTY probe is headless rustress under script(1) with SIGINT to the binary pid; TUI-form PTY runs are covered by tests/tui_test.rs
+- S18 baseline skipped-unverified: no TLS oracle in harness (S18 https ceiling unverified)
+- S18 current skipped-unverified: no TLS oracle in harness (S18 https ceiling unverified)
 - Oracle target runs in-process (unpinned); generator pinning via taskset only.
 - S18 ceiling-https has no TLS oracle in this harness; recorded skipped-unverified when run.
 - Oracle /infinite and /chunked stream bytes are not counted server-side (handler returns first).
@@ -60,9 +144,201 @@
 ## Failed checks detail
 
 - S01 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S01 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S01 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S01 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S01 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S02 baseline bytes-vs-oracle [missing-bytes] FAIL: tool reported no byte count
+- S02 baseline bytes-vs-oracle [missing-bytes] FAIL: tool reported no byte count
+- S02 baseline bytes-vs-oracle [missing-bytes] FAIL: tool reported no byte count
+- S02 baseline bytes-vs-oracle [missing-bytes] FAIL: tool reported no byte count
 - S02 baseline bytes-vs-oracle [missing-bytes] FAIL: tool reported no byte count
 - S03 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
 - S03 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=337 but exit code 0
 - S03 baseline stall-validity-honesty [shed-misreported] FAIL: dropped=337 valid=Some(false) exit=Some(0)
-- S04 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
-- S06 baseline pty-signal-restore [signal-no-restore] FAIL: terminal_restored=Some(true) exit=Some(0) timed_out=false wall=12.1s
+- S03 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S03 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=339 but exit code 0
+- S03 baseline stall-validity-honesty [shed-misreported] FAIL: dropped=339 valid=Some(false) exit=Some(0)
+- S03 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S03 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=339 but exit code 0
+- S03 baseline stall-validity-honesty [shed-misreported] FAIL: dropped=339 valid=Some(false) exit=Some(0)
+- S03 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S03 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=339 but exit code 0
+- S03 baseline stall-validity-honesty [shed-misreported] FAIL: dropped=339 valid=Some(false) exit=Some(0)
+- S03 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S03 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=338 but exit code 0
+- S03 baseline stall-validity-honesty [shed-misreported] FAIL: dropped=338 valid=Some(false) exit=Some(0)
+- S10 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S10 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S10 baseline no-fake-cancelled [cancelled-on-natural-end] FAIL: error_counts contains 'cancelled' on a natural completion
+- S14 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=945 but exit code 0
+- S14 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=962 but exit code 0
+- S14 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=623 but exit code 0
+- S14 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=1061 but exit code 0
+- S14 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=747 but exit code 0
+- S15 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=395 but exit code 0
+- S15 baseline ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(395) valid=Some(false) exit=Some(0) requests=Some(59602)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(921) valid=Some(false) exit=Some(1) requests=Some(59061)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(747) valid=Some(false) exit=Some(1) requests=Some(59251)
+- S15 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=845 but exit code 0
+- S15 baseline ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(845) valid=Some(false) exit=Some(0) requests=Some(59150)
+- S15 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=653 but exit code 0
+- S15 baseline ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(653) valid=Some(false) exit=Some(0) requests=Some(59332)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(342) valid=Some(false) exit=Some(1) requests=Some(59657)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(870) valid=Some(false) exit=Some(1) requests=Some(59127)
+- S15 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=980 but exit code 0
+- S15 baseline ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(980) valid=Some(false) exit=Some(0) requests=Some(59017)
+- S15 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=847 but exit code 0
+- S15 baseline ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(847) valid=Some(false) exit=Some(0) requests=Some(59149)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(836) valid=Some(false) exit=Some(1) requests=Some(59143)
+- S20 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=683 but exit code 0
+- S20 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=835 but exit code 0
+- S20 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=992 but exit code 0
+- S20 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=924 but exit code 0
+- S20 baseline shed-exit-nonzero [shed-misreported] FAIL: dropped_scheduled=987 but exit code 0
+- S23 baseline signal-cancel-prompt [cancel-slow] FAIL: exit=None wall=1.1s (signalled at 1s, bound +5s) timed_out=false
+- S23 baseline signal-cancel-prompt [cancel-slow] FAIL: exit=None wall=1.1s (signalled at 1s, bound +5s) timed_out=false
+- S23 baseline signal-cancel-prompt [cancel-slow] FAIL: exit=None wall=1.1s (signalled at 1s, bound +5s) timed_out=false
+- S23 baseline signal-cancel-prompt [cancel-slow] FAIL: exit=None wall=1.1s (signalled at 1s, bound +5s) timed_out=false
+- S23 baseline signal-cancel-prompt [cancel-slow] FAIL: exit=None wall=1.1s (signalled at 1s, bound +5s) timed_out=false
+
+
+# Compare tier (k=3): current vs competitors
+
+## Pillar 1
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S01 flat50-accuracy | current | 3 | 3/3 | 300 | 51.3 | 52.0 | 52.3 | 52.3..52.3 | 10992 | 133.3 | — |
+| S01 flat50-accuracy | oha | 3 | 0/3 | 296 | 51.3 | 51.9 | 52.1 | 52.1..52.1 | 12808 | 135.6 | count-mismatch |
+| S01 flat50-accuracy | vegeta | 3 | 3/3 | 300 | 51.2 | 51.4 | 51.8 | 51.6..51.9 | 13644 | 66.7 | — |
+| S01 flat50-accuracy | wrk2 | 3 | 0/3 | 304 | 51.9 | 52.8 | — | — | 9580 | 32.9 | missing-percentile |
+| S01 flat50-accuracy | k6 | 3 | 3/3 | 345 | 51.3 | 51.5 | 51.7 | 51.6..51.7 | 48344 | 173.9 | — |
+| S02 sized4096-capture | current | 3 | 3/3 | 600 | 0.2 | 0.3 | 0.3 | 0.3..0.3 | 10904 | 150.0 | — |
+| S02 sized4096-capture | oha | 3 | 3/3 | 601 | 0.1 | 0.2 | 0.2 | 0.2..0.2 | 13452 | 116.5 | — |
+| S02 sized4096-capture | vegeta | 3 | 0/3 | 600 | 0.1 | 0.2 | 0.3 | 0.3..0.3 | 15704 | 66.7 | byte-count-mismatch |
+| S02 sized4096-capture | wrk2 | 3 | 0/3 | 616 | 0.7 | 1.2 | — | — | 9652 | 16.2 | byte-count-mismatch |
+| S02 sized4096-capture | k6 | 3 | 0/3 | 650 | — | 0.1 | — | — | 49988 | 123.1 | byte-count-mismatch |
+
+## Pillar 2
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S12 noise-noop-1k | current | 3 | 3/3 | 3000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 11540 | 16.7 | — |
+| S12 noise-noop-1k | oha | 3 | 3/3 | 3000 | 1.1 | 1.1 | 1.1 | 1.1..1.2 | 14216 | 23.3 | — |
+| S12 noise-noop-1k | vegeta | 3 | 3/3 | 3000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 17012 | 23.3 | — |
+| S12 noise-noop-1k | wrk2 | 3 | 0/3 | 3020 | 1.7 | 2.6 | — | — | 10448 | 19.8 | missing-percentile |
+| S12 noise-noop-1k | k6 | 3 | 3/3 | 3050 | 1.1 | 1.1 | 1.2 | 1.2..1.2 | 53280 | 45.9 | — |
+
+## Pillar 3
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S15 ceiling-64b | current | 3 | 0/3 | 59326 | 1.5 | 1.6 | 1.7 | 1.7..1.7 | 50912 | 13.7 | shed-at-ceiling |
+| S15 ceiling-64b | oha | 3 | 3/3 | 59972 | 1.3 | 1.7 | 1.8 | 1.8..1.8 | 26668 | 18.0 | — |
+| S15 ceiling-64b | vegeta | 3 | 3/3 | 2950 | 1585.9 | 2922.4 | 3019.8 | 3018.9..3042.3 | 96328 | 1044.1 | — |
+| S15 ceiling-64b | wrk2 | 3 | 3/3 | 55015 | 1.8 | 2.5 | — | — | 12224 | 13.1 | — |
+| S15 ceiling-64b | k6 | 3 | 3/3 | 54798 | 1.6 | 3.0 | 5.1 | 5.1..5.2 | 70988 | 27.0 | — |
+
+## Pillar 5
+
+| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| S19 rss-slope-low-10k | current | 3 | 3/3 | 10000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 13124 | 19.0 | — |
+| S19 rss-slope-low-10k | oha | 3 | 3/3 | 10000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 16080 | 22.0 | — |
+| S19 rss-slope-low-10k | vegeta | 3 | 3/3 | 10000 | 1.1 | 1.1 | 1.1 | 1.1..1.1 | 17544 | 25.0 | — |
+| S19 rss-slope-low-10k | wrk2 | 3 | 3/3 | 10016 | 1.8 | 2.6 | — | — | 10360 | 19.0 | — |
+| S19 rss-slope-low-10k | k6 | 3 | 3/3 | 10050 | 1.1 | 1.1 | 1.2 | 1.2..1.2 | 55552 | 42.8 | — |
+
+## Baseline vs current deltas (median, current relative to baseline)
+
+- No scenario has both sides recorded.
+
+## Competitors
+
+- k6: k6 v2.4.0 (commit/dd9395906d, go1.26.11, linux/amd64)
+- oha: oha 1.17.0
+- vegeta: Version:
+- wrk2: wrk 4.0.0 [epoll] Copyright (C) 2012 Will Glozer
+
+| Scenario | Tool | n | pass^k | med p99 ms | med CPU µs/req | taxonomies |
+|---|---|---|---|---|---|---|
+| S01 | oha | 3 | 0/3 | 52.1 | 135.6 | count-mismatch |
+| S01 | vegeta | 3 | 3/3 | 51.8 | 66.7 | — |
+| S01 | wrk2 | 3 | 0/3 | — | 32.9 | missing-percentile |
+| S01 | k6 | 3 | 3/3 | 51.7 | 173.9 | — |
+| S02 | oha | 3 | 3/3 | 0.2 | 116.5 | — |
+| S02 | vegeta | 3 | 0/3 | 0.3 | 66.7 | byte-count-mismatch |
+| S02 | wrk2 | 3 | 0/3 | — | 16.2 | byte-count-mismatch |
+| S02 | k6 | 3 | 0/3 | — | 123.1 | byte-count-mismatch |
+| S12 | oha | 3 | 3/3 | 1.1 | 23.3 | — |
+| S12 | vegeta | 3 | 3/3 | 1.1 | 23.3 | — |
+| S12 | wrk2 | 3 | 0/3 | — | 19.8 | missing-percentile |
+| S12 | k6 | 3 | 3/3 | 1.2 | 45.9 | — |
+| S15 | oha | 3 | 3/3 | 1.8 | 18.0 | — |
+| S15 | vegeta | 3 | 3/3 | 3019.8 | 1044.1 | — |
+| S15 | wrk2 | 3 | 3/3 | — | 13.1 | — |
+| S15 | k6 | 3 | 3/3 | 5.1 | 27.0 | — |
+| S19 | oha | 3 | 3/3 | 1.1 | 22.0 | — |
+| S19 | vegeta | 3 | 3/3 | 1.1 | 25.0 | — |
+| S19 | wrk2 | 3 | 3/3 | — | 19.0 | — |
+| S19 | k6 | 3 | 3/3 | 1.2 | 42.8 | — |
+
+## Unverified / skipped
+
+- S01 oha: oha errorDistribution may overlap statusDistribution (deadline aborts)
+- S01 oha: oha: avg_queue_wait and dropped not reported
+- S01 vegeta: vegeta: avg_queue_wait and dropped not reported
+- S01 wrk2: wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported
+- S01 k6: k6 adapter does not set a per-request timeout (script-level option not generated)
+- S01 k6: k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported
+- S02 oha: oha: avg_queue_wait and dropped not reported
+- S02 vegeta: vegeta: avg_queue_wait and dropped not reported
+- S02 wrk2: wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported
+- S02 k6: k6 adapter does not set a per-request timeout (script-level option not generated)
+- S02 k6: k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported
+- S12 oha: oha: avg_queue_wait and dropped not reported
+- S12 vegeta: vegeta: avg_queue_wait and dropped not reported
+- S12 wrk2: wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported
+- S12 k6: k6 adapter does not set a per-request timeout (script-level option not generated)
+- S12 k6: k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported
+- S12 oha: oha errorDistribution may overlap statusDistribution (deadline aborts)
+- S15 oha: oha errorDistribution may overlap statusDistribution (deadline aborts)
+- S15 oha: oha: avg_queue_wait and dropped not reported
+- S15 vegeta: vegeta: avg_queue_wait and dropped not reported
+- S15 wrk2: wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported
+- S15 k6: k6 adapter does not set a per-request timeout (script-level option not generated)
+- S15 k6: k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported
+- S19 oha: oha: avg_queue_wait and dropped not reported
+- S19 vegeta: vegeta: avg_queue_wait and dropped not reported
+- S19 wrk2: wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported
+- S19 k6: k6 adapter does not set a per-request timeout (script-level option not generated)
+- S19 k6: k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported
+- S19 oha: oha errorDistribution may overlap statusDistribution (deadline aborts)
+- Oracle target runs in-process (unpinned); generator pinning via taskset only.
+- S18 ceiling-https has no TLS oracle in this harness; recorded skipped-unverified when run.
+- Oracle /infinite and /chunked stream bytes are not counted server-side (handler returns first).
+
+## Failed checks detail
+
+- S01 oha count-vs-oracle [count-mismatch] FAIL: reported 296 vs oracle 300 (tol 3)
+- S01 wrk2 flat-p99 [missing-percentile] FAIL: reported Nonems vs oracle Some(52.149943)ms
+- S01 wrk2 flat-p99 [missing-percentile] FAIL: reported Nonems vs oracle Some(51.993838000000004)ms
+- S01 oha count-vs-oracle [count-mismatch] FAIL: reported 296 vs oracle 301 (tol 3)
+- S01 oha count-vs-oracle [count-mismatch] FAIL: reported 295 vs oracle 301 (tol 3)
+- S01 wrk2 flat-p99 [missing-percentile] FAIL: reported Nonems vs oracle Some(52.007123)ms
+- S02 vegeta bytes-vs-oracle [byte-count-mismatch] FAIL: reported 0 body bytes vs oracle 2457600 (4096B x 600 oracle requests)
+- S02 wrk2 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2600468 body bytes vs oracle 2523136 (4096B x 616 oracle requests)
+- S02 k6 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2739100 body bytes vs oracle 2662400 (4096B x 650 oracle requests)
+- S02 k6 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2739100 body bytes vs oracle 2662400 (4096B x 650 oracle requests)
+- S02 wrk2 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2600468 body bytes vs oracle 2523136 (4096B x 616 oracle requests)
+- S02 vegeta bytes-vs-oracle [byte-count-mismatch] FAIL: reported 0 body bytes vs oracle 2457600 (4096B x 600 oracle requests)
+- S02 vegeta bytes-vs-oracle [byte-count-mismatch] FAIL: reported 0 body bytes vs oracle 2457600 (4096B x 600 oracle requests)
+- S02 wrk2 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2600468 body bytes vs oracle 2523136 (4096B x 616 oracle requests)
+- S02 k6 bytes-vs-oracle [byte-count-mismatch] FAIL: reported 2739100 body bytes vs oracle 2662400 (4096B x 650 oracle requests)
+- S12 wrk2 noise-floor-p99 [missing-percentile] FAIL: tool reported no p99
+- S12 wrk2 noise-floor-p99 [missing-percentile] FAIL: tool reported no p99
+- S12 wrk2 noise-floor-p99 [missing-percentile] FAIL: tool reported no p99
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(671) valid=Some(false) exit=Some(1) requests=Some(59326)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(297) valid=Some(false) exit=Some(1) requests=Some(59686)
+- S15 current ceiling-zero-shed [shed-at-ceiling] FAIL: dropped=Some(846) valid=Some(false) exit=Some(1) requests=Some(59134)

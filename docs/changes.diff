@@ -1,8 +1,8 @@
 diff --git a/src/cli/args.rs b/src/cli/args.rs
-index 3697730..2eefabd 100644
+index 3697730..ed4dd2c 100644
 --- a/src/cli/args.rs
 +++ b/src/cli/args.rs
-@@ -1,6 +1,51 @@
+@@ -1,6 +1,52 @@
 -use crate::core::config::{Config, Mode};
 -use crate::core::constants::VERSION;
  use clap::{Parser, Subcommand};
@@ -24,7 +24,8 @@ index 3697730..2eefabd 100644
 +/// True when ANSI colour may be emitted: the destination is a terminal and
 +/// `NO_COLOR` is not set.
 +pub fn ansi_allowed(is_terminal: bool) -> bool {
-+    is_terminal && std::env::var_os("NO_COLOR").is_none()
++    // Per no-color.org, NO_COLOR set to an empty string means unset.
++    is_terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 +}
 +
 +/// Remove ANSI escape sequences from `text`.
@@ -56,7 +57,7 @@ index 3697730..2eefabd 100644
  
  const HELP_BANNER: &str = concat!(
      "\x1b[38;2;196;248;245m██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗\x1b[0m\n",
-@@ -35,6 +80,10 @@ pub struct Cli {
+@@ -35,6 +81,10 @@ pub struct Cli {
      #[arg(short, long)]
      pub url: Option<String>,
  
@@ -67,7 +68,7 @@ index 3697730..2eefabd 100644
      /// HTTP method
      #[arg(short, long)]
      pub method: Option<String>,
-@@ -44,26 +93,46 @@ pub struct Cli {
+@@ -44,26 +94,46 @@ pub struct Cli {
      pub body: Option<String>,
  
      /// Target RPS (open loop)
@@ -115,7 +116,7 @@ index 3697730..2eefabd 100644
      #[arg(long)]
      pub timeout: Option<u64>,
  
-@@ -86,19 +155,29 @@ pub struct Cli {
+@@ -86,19 +156,29 @@ pub struct Cli {
      pub out: Option<String>,
  
      /// Max concurrent in-flight requests (open-loop/RPS mode only)
@@ -149,7 +150,7 @@ index 3697730..2eefabd 100644
      #[arg(long)]
      pub pool_idle_timeout: Option<u64>,
  
-@@ -118,6 +197,10 @@ pub enum Commands {
+@@ -118,6 +198,10 @@ pub enum Commands {
          /// Port to listen on
          #[arg(short, long, default_value_t = 8080)]
          port: u16,
@@ -160,7 +161,7 @@ index 3697730..2eefabd 100644
      },
      /// Export report from existing CSV/JSON data
      Report {
-@@ -129,16 +212,10 @@ pub enum Commands {
+@@ -129,16 +213,10 @@ pub enum Commands {
  
  impl Cli {
      /// Load config from file if specified, then override with CLI flags.
@@ -179,7 +180,7 @@ index 3697730..2eefabd 100644
              None => Config::default(),
          };
  
-@@ -161,13 +238,20 @@ impl Cli {
+@@ -161,13 +239,20 @@ impl Cli {
              cfg.out_prefix = Some(out.clone());
          }
  
@@ -200,7 +201,7 @@ index 3697730..2eefabd 100644
          if let Some(dur) = self.duration {
              cfg.steady_dur_secs = dur;
          }
-@@ -190,10 +274,15 @@ impl Cli {
+@@ -190,10 +275,15 @@ impl Cli {
              cfg.pool_idle_timeout_secs = t;
          }
  
@@ -219,7 +220,7 @@ index 3697730..2eefabd 100644
              cfg.headers
                  .insert(key.trim().to_string(), value.trim().to_string());
          }
-@@ -204,20 +293,15 @@ impl Cli {
+@@ -204,20 +294,15 @@ impl Cli {
          if !self.cookie.is_empty() {
              let mut pairs = Vec::new();
              for raw in &self.cookie {
@@ -243,7 +244,7 @@ index 3697730..2eefabd 100644
      }
  }
  
-@@ -225,31 +309,39 @@ impl Cli {
+@@ -225,31 +310,39 @@ impl Cli {
  ///
  /// `split_once('=')` is deliberate: a base64 value such as `abc==` keeps its
  /// padding. Invalid pairs are errors, never silently skipped.
@@ -290,7 +291,7 @@ index 3697730..2eefabd 100644
      }
      Ok(pairs)
  }
-@@ -259,16 +351,21 @@ fn parse_cookie_header(raw: &str) -> anyhow::Result<Vec<String>> {
+@@ -259,16 +352,21 @@ fn parse_cookie_header(raw: &str) -> anyhow::Result<Vec<String>> {
  /// A missing or malformed file is an error, not a warning. Falling back to
  /// defaults produces an empty `url`, which silently routes the run into the
  /// interactive TUI instead of reporting the typo.
@@ -334,7 +335,7 @@ index 1f4db4d..418477a 100644
 +    Ok(())
  }
 diff --git a/src/cli/commands/headless.rs b/src/cli/commands/headless.rs
-index c876f43..b4ead49 100644
+index c876f43..b4771ae 100644
 --- a/src/cli/commands/headless.rs
 +++ b/src/cli/commands/headless.rs
 @@ -1,8 +1,9 @@
@@ -404,18 +405,28 @@ index c876f43..b4ead49 100644
      }
  
      let (tx, rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
-@@ -73,6 +81,10 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+@@ -48,7 +56,7 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+     let engine_cancel = cancel.clone();
+ 
+     // Run engine in background
+-    let engine_handle = tokio::spawn(async move {
++    let mut engine_handle = tokio::spawn(async move {
+         engine.run(engine_cancel).await;
+     });
+ 
+@@ -73,6 +81,11 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
      // Monitor loop
      let mut stats_rx = rx;
      let mut last_snap = StatsSnapshot::default();
 +    // Race the monitor against the shared signal owner. The streams stay
-+    // registered between ticks because the owner holds them; cancelling the
-+    // engine below is the same drain path a completed run takes.
++    // registered between ticks because the owner holds them. How the loop
++    // exits decides the drain below: a signal cancels (prompt drain), a
++    // natural expiry does not (the engine stops dispatch itself, B3).
 +    let mut signalled = false;
  
      loop {
          let elapsed = start.elapsed();
-@@ -97,29 +109,51 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+@@ -97,29 +110,87 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
          };
          pb.set_position(pct as u64);
          pb.set_message(format!(
@@ -447,24 +458,61 @@ index c876f43..b4ead49 100644
      // Wait for engine to drain, then read counters directly. The final
      // snapshot is produced during drain, after the monitor loop has stopped
      // reading, so a channel frame cannot be trusted to carry the run's totals.
-     cancel.cancel();
+-    cancel.cancel();
 -    let _ = engine_handle.await;
-+    // Keep a JoinError instead of dropping it: the summary and export below
-+    // still print, then the error propagates so the binary exits 1. The
-+    // tracing line serves library embedders. No tracing subscriber is
-+    // installed in `src/` by this path, so the returned error is the
-+    // propagation for the binary.
-+    let engine_error = match engine_handle.await {
-+        Ok(()) => None,
-+        Err(e) => {
-+            tracing::error!("load engine task failed during drain: {e}");
-+            Some(e)
++    //
++    // Natural expiry must NOT cancel (B3): the engine stops dispatch itself
++    // at duration and its own drain lets in-flight requests complete.
++    // Cancelling here recorded the last period's in-flight requests as
++    // "cancelled" failures. Only a signalled exit cancels, to prompt the
++    // drain. Keep a JoinError instead of dropping it: the summary and
++    // export below still print, then the error propagates so the binary
++    // exits 1. No tracing subscriber is installed in `src/` by this path,
++    // so the returned error is the propagation for the binary.
++    let mut engine_error = None;
++    let mut drained = false;
++    while !drained {
++        if signalled {
++            cancel.cancel();
++            // Second signal during drain force-quits (B5a): race the drain
++            // against a fresh signal registration, so it sees the *next*
++            // signal, not the one that broke the monitor loop.
++            let mut drain_signals = ShutdownSignals::new();
++            tokio::select! {
++                joined = &mut engine_handle => {
++                    if let Err(e) = joined {
++                        tracing::error!("load engine task failed during drain: {e}");
++                        engine_error = Some(e);
++                    }
++                    drained = true;
++                }
++                _ = drain_signals.wait() => {
++                    eprintln!("second shutdown signal received; forcing exit");
++                    return Err(SignalShutdown.into());
++                }
++            }
++        } else {
++            tokio::select! {
++                joined = &mut engine_handle => {
++                    if let Err(e) = joined {
++                        tracing::error!("load engine task failed during drain: {e}");
++                        engine_error = Some(e);
++                    }
++                    drained = true;
++                }
++                _ = shutdown_signals.wait() => {
++                    // First signal landed during the natural drain: it
++                    // decides the exit code, and the loop re-enters through
++                    // the signalled branch (cancel + second-signal race).
++                    signalled = true;
++                }
++            }
 +        }
-+    };
++    }
 +
-+    // A signal that landed during the drain (after the monitor loop had
-+    // already exited, e.g. at natural duration) still decides the exit code.
-+    if shutdown_signals.is_signalled() {
++    // A signal that landed at the same moment the engine finished still
++    // decides the exit code.
++    if !signalled && shutdown_signals.is_signalled() {
 +        signalled = true;
 +    }
  
@@ -475,7 +523,7 @@ index c876f43..b4ead49 100644
      }
  
      // Print summary from the authoritative counters. Never gated by `quiet`.
-@@ -132,6 +166,25 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+@@ -132,6 +203,25 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
          export_reports(&results, &final_snap, prefix)?;
      }
  
@@ -501,7 +549,7 @@ index c876f43..b4ead49 100644
      Ok(())
  }
  
-@@ -153,17 +206,18 @@ fn print_summary(snap: &StatsSnapshot) {
+@@ -153,17 +243,18 @@ fn print_summary(snap: &StatsSnapshot) {
              success as f64 / total as f64 * 100.0
          );
      }
@@ -528,38 +576,44 @@ index c876f43..b4ead49 100644
          let scheduled = total + snap.dropped_scheduled;
          println!();
          println!("  ⚠ MEASUREMENT INVALID");
-@@ -204,7 +258,7 @@ fn print_summary(snap: &StatsSnapshot) {
+@@ -203,8 +294,8 @@ fn print_summary(snap: &StatsSnapshot) {
+     println!("{}", "═".repeat(60));
  }
  
- fn export_reports(
+-fn export_reports(
 -    results: &[crate::core::result::ExperimentResult],
++pub(crate) fn export_reports(
 +    results: &[rustress::core::result::ExperimentResult],
      snap: &StatsSnapshot,
      prefix: &str,
  ) -> anyhow::Result<()> {
-@@ -213,17 +267,17 @@ fn export_reports(
+@@ -213,18 +304,18 @@ fn export_reports(
  
      // CSV
      let csv_path = format!("{}.csv", base);
 -    crate::export::export_csv(results, &csv_path)?;
+-    println!("  Exported: {}", csv_path);
 +    rustress::export::export_csv(results, &csv_path)?;
-     println!("  Exported: {}", csv_path);
++    eprintln!("  Exported: {}", csv_path);
  
      // JSON
      let json_path = format!("{}.json", base);
 -    crate::export::export_json(results, &json_path)?;
+-    println!("  Exported: {}", json_path);
 +    rustress::export::export_json(results, &json_path)?;
-     println!("  Exported: {}", json_path);
++    eprintln!("  Exported: {}", json_path);
  
      // Summary
      let summary_path = format!("{}_summary.json", base);
 -    crate::export::export_summary(results.len(), snap, &summary_path)?;
+-    println!("  Exported: {}", summary_path);
 +    rustress::export::export_summary(results.len(), snap, &summary_path)?;
-     println!("  Exported: {}", summary_path);
++    eprintln!("  Exported: {}", summary_path);
  
      Ok(())
+ }
 diff --git a/src/cli/commands/report.rs b/src/cli/commands/report.rs
-index 4b4a94e..aeefa78 100644
+index 4b4a94e..fd6f8f6 100644
 --- a/src/cli/commands/report.rs
 +++ b/src/cli/commands/report.rs
 @@ -21,6 +21,26 @@ pub fn run(input: &str) -> anyhow::Result<()> {
@@ -641,8 +695,17 @@ index 4b4a94e..aeefa78 100644
  
      let total = results.len() as u64;
      let success = results.iter().filter(|r| r.success).count() as u64;
+@@ -132,7 +163,7 @@ fn print_summary(
+ 
+     if !latencies.is_empty() {
+         println!();
+-        println!("  Latencies (µs):");
++        println!("  Service Time (µs):");
+         println!("    P50: {}", percentile_us(latencies, 50.0));
+         println!("    P90: {}", percentile_us(latencies, 90.0));
+         println!("    P95: {}", percentile_us(latencies, 95.0));
 diff --git a/src/cli/commands/tui_mode.rs b/src/cli/commands/tui_mode.rs
-index 4e8a085..3b50d18 100644
+index 4e8a085..f9bceff 100644
 --- a/src/cli/commands/tui_mode.rs
 +++ b/src/cli/commands/tui_mode.rs
 @@ -1,5 +1,6 @@
@@ -650,39 +713,54 @@ index 4e8a085..3b50d18 100644
 -use crate::core::snapshot::StatsSnapshot;
 +use rustress::core::config::Config;
 +use rustress::core::snapshot::StatsSnapshot;
-+use rustress::runner::controller::MeasurementInvalid;
++use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
  
  /// Run the interactive TUI.
  ///
-@@ -8,19 +9,27 @@ use crate::core::snapshot::StatsSnapshot;
+@@ -8,17 +9,41 @@ use crate::core::snapshot::StatsSnapshot;
  /// and printed a summary of zero requests -- the dashboard's "RUNNING" state
  /// had no traffic behind it.
  pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
 -    let stats = crate::tui::run_tui(cfg).await?;
-+    let stats = rustress::tui::run_tui(cfg).await?;
++    let out_prefix = cfg.out_prefix.clone();
++    let outcome = rustress::tui::run_tui(cfg).await?;
  
      // Report from the authoritative counters. The retention ring holds at most
      // RESULT_RING_CAPACITY samples, so deriving totals from it would print
      // "Total: 50000" for a three-million-request run and compute the success
      // rate over the last 50k alone.
+-    if let Some(stats) = stats {
 +    let mut measurement_invalid = false;
-     if let Some(stats) = stats {
++    let signalled = outcome.signalled;
++    if let Some(stats) = outcome.stats {
          let final_snap = stats.snapshot();
 +        measurement_invalid = !final_snap.measurement_valid;
          if final_snap.requests > 0 {
              print_summary(&final_snap);
          }
-     }
- 
-+    // Same marker pattern as headless: the entry point maps it to exit 1.
-+    // The signal path above (`?` on run_tui) is unchanged and still wins.
-+    if measurement_invalid {
-+        return Err(MeasurementInvalid.into());
++
++        // Same export path headless uses (B7): a TUI-launched run honours
++        // --out exactly like a headless one. A drained signal exit exports
++        // its partial results too, mirroring headless; a force-quit never
++        // reaches here (run_tui returned the marker error instead).
++        if let Some(prefix) = out_prefix.as_deref() {
++            let results = stats.get_results();
++            super::headless::export_reports(&results, &final_snap, prefix)?;
++        }
 +    }
 +
-     Ok(())
- }
++    // Signal precedence matches headless: 130 wins over an invalid
++    // measurement. Same marker pattern: the entry point maps it to exit 130.
++    if signalled {
++        return Err(SignalShutdown.into());
++    }
++
++    // The entry point maps MeasurementInvalid to exit 1.
++    if measurement_invalid {
++        return Err(MeasurementInvalid.into());
+     }
  
+     Ok(())
 diff --git a/src/core/config.rs b/src/core/config.rs
 index da4f1a5..93e3b17 100644
 --- a/src/core/config.rs
@@ -1139,7 +1217,7 @@ index da4f1a5..93e3b17 100644
 +    }
  }
 diff --git a/src/core/constants.rs b/src/core/constants.rs
-index 90714ba..4893b86 100644
+index 90714ba..9f70eef 100644
 --- a/src/core/constants.rs
 +++ b/src/core/constants.rs
 @@ -1,9 +1,6 @@
@@ -1177,7 +1255,7 @@ index 90714ba..4893b86 100644
  pub const MAX_CACHED_TEMPLATE_FILES: usize = 256;
  
  /// Largest file the template cache will read into memory.
-@@ -47,6 +51,45 @@ pub const MAX_CACHED_TEMPLATE_FILES: usize = 256;
+@@ -47,6 +51,51 @@ pub const MAX_CACHED_TEMPLATE_FILES: usize = 256;
  /// file would otherwise be materialised in full once per distinct path.
  pub const MAX_TEMPLATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
  
@@ -1189,13 +1267,19 @@ index 90714ba..4893b86 100644
 +/// one maximum-size file, or many small ones. Consumed by the template cache
 +/// (ticket 04).
 +///
-+/// The charge against this cap is the honest retained estimate, not the sum of
-+/// payload lengths: a cached line costs its allocation capacity plus
-+/// `size_of::<String>()` of per-string overhead plus 16 bytes of allocation
-+/// slack, and the `Vec<String>` costs its capacity times
-+/// `size_of::<String>()`. A 64 MiB file of one-character lines therefore
-+/// charges well over 1 GiB and is refused instead of being retained under a
-+/// payload-only accounting that understated it by more than twentyfold.
++/// The charge is computed while a file streams, line by line.
++/// Each kept line charges `2 * size_of::<String>() + 16 + len.max(24)`:
++/// one `size_of::<String>()` for the `Vec` slot, one for the `String`
++/// header, 16 bytes of overallocation headroom, and the payload rounded
++/// up to a 24-byte malloc-chunk minimum on top of its length.
++/// The load aborts as soon as the running charge would exceed the
++/// remaining budget. Nothing from that load is then retained.
++/// A one-character line charges 88 bytes (2*24 + 16 + 24), so the cap
++/// admits at most ~762k such lines. A 100-byte line charges 164 bytes,
++/// so 3 MiB of payload in 100-byte lines (~30k lines) charges ~4.9 MB
++/// and passes comfortably.
++/// A 64 MiB file of one-character lines crosses this cap long before
++/// the whole file is read.
 +pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 +
 +/// Maximum distinct compiled templates retained in a registry.
@@ -1223,7 +1307,7 @@ index 90714ba..4893b86 100644
  /// Label used for error keys beyond `MAX_TRACKED_ERROR_KEYS`.
  pub const ERROR_KEY_OVERFLOW_LABEL: &str = "(other)";
  
-@@ -66,6 +109,33 @@ pub const MAX_ALLOWED_USERS: u32 = 100_000;
+@@ -66,6 +115,33 @@ pub const MAX_ALLOWED_USERS: u32 = 100_000;
  /// Highest accepted value for `target_rps` in open-loop mode.
  pub const MAX_ALLOWED_RPS: u32 = 1_000_000;
  
@@ -1257,7 +1341,7 @@ index 90714ba..4893b86 100644
  // ---------------------------------------------------------------------------
  // Defaults
  // ---------------------------------------------------------------------------
-@@ -101,9 +171,6 @@ pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 300;
+@@ -101,9 +177,6 @@ pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 300;
  /// never depend on a task that can run forever.
  pub const DRAIN_GRACE_SECS: u64 = 30;
  
@@ -1267,7 +1351,7 @@ index 90714ba..4893b86 100644
  /// Capacity of the stats-update channel between the engine and its consumer.
  ///
  /// Bounded on purpose. An unbounded channel on this path is only safe while the
-@@ -156,12 +223,6 @@ pub const DEFAULT_MAX_CONCURRENCY: u32 = 128;
+@@ -156,12 +229,6 @@ pub const DEFAULT_MAX_CONCURRENCY: u32 = 128;
  /// Max idle connections per host.
  pub const MAX_IDLE_CONNS_PER_HOST: usize = 2_000;
  
@@ -1280,7 +1364,7 @@ index 90714ba..4893b86 100644
  /// Default idle connections retained per host.
  ///
  /// Independent of `max_concurrency`: the first bounds requests *executing*, the
-@@ -204,3 +265,22 @@ pub const PROGRESS_UPDATE_INTERVAL_MS: u64 = 200;
+@@ -204,3 +271,22 @@ pub const PROGRESS_UPDATE_INTERVAL_MS: u64 = 200;
  pub const HISTOGRAM_LOW_US: u64 = 1;
  pub const HISTOGRAM_HIGH_US: u64 = 600_000_000;
  pub const HISTOGRAM_SIGFIGS: u8 = 3;
@@ -1938,7 +2022,7 @@ index fe6c852..6e7b333 100644
 +    }
  }
 diff --git a/src/metrics/collector.rs b/src/metrics/collector.rs
-index a6ccc01..87425ed 100644
+index a6ccc01..0ef70f7 100644
 --- a/src/metrics/collector.rs
 +++ b/src/metrics/collector.rs
 @@ -1,19 +1,22 @@
@@ -1950,7 +2034,7 @@ index a6ccc01..87425ed 100644
  use indexmap::IndexMap;
  use parking_lot::Mutex;
 -use std::sync::atomic::{AtomicU64, Ordering};
-+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
  
  use crate::core::result::ExperimentResult;
  use crate::core::snapshot::StatsSnapshot;
@@ -1971,7 +2055,7 @@ index a6ccc01..87425ed 100644
      // Atomic counters — lock-free hot path.
      requests: AtomicU64,
      success: AtomicU64,
-@@ -21,26 +24,43 @@ pub struct StatsCollector {
+@@ -21,28 +24,58 @@ pub struct StatsCollector {
      bytes: AtomicU64,
      total_queue_wait_micros: AtomicU64,
  
@@ -1997,6 +2081,17 @@ index a6ccc01..87425ed 100644
 +    // so distinct keys are bounded by the key type.
      error_counts: Mutex<IndexMap<String, u64>>,
      response_samples: Mutex<IndexMap<u16, String>>,
++
++    // Sample-once gates for `response_samples`. Only the first captured
++    // body per key is retained, so after that capture the hot path must
++    // not pay the samples lock on every error result. The swap winner
++    // inserts; later results for the same key skip the lock entirely.
++    // The array covers real HTTP codes (index = code - 100), matching
++    // `http_status_counts`. The single flag covers the error key (0).
++    // Status codes at 400 or above but outside 100..=599 keep the cold
++    // lock-and-`entry` path, so distinct codes each keep a first sample.
++    sampled_status_codes: [AtomicBool; HTTP_STATUS_COUNT],
++    sampled_error_response: AtomicBool,
  }
  
  impl StatsCollector {
@@ -2018,8 +2113,12 @@ index a6ccc01..87425ed 100644
 +            other_status_codes: Mutex::new(IndexMap::new()),
              error_counts: Mutex::new(IndexMap::new()),
              response_samples: Mutex::new(IndexMap::new()),
++            sampled_status_codes: std::array::from_fn(|_| AtomicBool::new(false)),
++            sampled_error_response: AtomicBool::new(false),
          }
-@@ -51,14 +71,15 @@ impl StatsCollector {
+     }
+ 
+@@ -51,14 +84,15 @@ impl StatsCollector {
      /// This is the hot-path method called after every request completes. It
      /// takes the result struct rather than nine positional arguments so that
      /// adding a measurement cannot silently reorder call sites.
@@ -2038,7 +2137,7 @@ index a6ccc01..87425ed 100644
              self.success.fetch_add(1, Ordering::Relaxed);
          } else {
              self.fail.fetch_add(1, Ordering::Relaxed);
-@@ -77,10 +98,19 @@ impl StatsCollector {
+@@ -77,58 +111,142 @@ impl StatsCollector {
          // Status and error are recorded independently, not either/or. A
          // transport failure has no status (0) but does have an error; a
          // response that failed mid-body has BOTH a real observed status and an
@@ -2061,7 +2160,30 @@ index a6ccc01..87425ed 100644
  
              if status_code >= 400
                  && let Some(body) = response_body
-@@ -93,9 +123,10 @@ impl StatsCollector {
+             {
+-                let mut samples = self.response_samples.lock();
+-                samples
+-                    .entry(status_code)
+-                    .or_insert_with(|| sample_of(body));
++                // Swap the gate before locking. Only the first result for
++                // a code pays the lock; later ones skip it entirely.
++                if (HTTP_STATUS_MIN..HTTP_STATUS_MIN + HTTP_STATUS_COUNT as u16)
++                    .contains(&status_code)
++                {
++                    let index = (status_code - HTTP_STATUS_MIN) as usize;
++                    if !self.sampled_status_codes[index].swap(true, Ordering::Relaxed) {
++                        let mut samples = self.response_samples.lock();
++                        samples
++                            .entry(status_code)
++                            .or_insert_with(|| sample_of(body));
++                    }
++                } else {
++                    let mut samples = self.response_samples.lock();
++                    samples
++                        .entry(status_code)
++                        .or_insert_with(|| sample_of(body));
++                }
+             }
          }
  
          if let Some(err) = error {
@@ -2073,9 +2195,13 @@ index a6ccc01..87425ed 100644
 +                record_bounded_error(&mut errors, err);
 +            }
  
-             if let Some(body) = response_body {
+-            if let Some(body) = response_body {
++            if let Some(body) = response_body
++                && !self.sampled_error_response.swap(true, Ordering::Relaxed)
++            {
                  let mut samples = self.response_samples.lock();
-@@ -104,31 +135,89 @@ impl StatsCollector {
+                 samples.entry(0).or_insert_with(|| sample_of(body));
+             }
          }
      }
  
@@ -2177,7 +2303,7 @@ index a6ccc01..87425ed 100644
          let total_micros = self.total_queue_wait_micros.load(Ordering::Relaxed);
          let count = self.requests.load(Ordering::Relaxed);
          if count == 0 {
-@@ -136,41 +225,6 @@ impl StatsCollector {
+@@ -136,41 +254,6 @@ impl StatsCollector {
          }
          (total_micros as f64 / count as f64) / 1000.0
      }
@@ -2219,7 +2345,7 @@ index a6ccc01..87425ed 100644
  }
  
  impl Default for StatsCollector {
-@@ -179,14 +233,16 @@ impl Default for StatsCollector {
+@@ -179,14 +262,16 @@ impl Default for StatsCollector {
      }
  }
  
@@ -2241,7 +2367,7 @@ index a6ccc01..87425ed 100644
  /// Map an error message onto a bounded key space.
  ///
  /// Error text originates from remote servers and network stacks, so its
-@@ -194,11 +250,18 @@ const MAX_SAMPLE_CHARS: usize = 200;
+@@ -194,11 +279,18 @@ const MAX_SAMPLE_CHARS: usize = 200;
  /// per request would otherwise grow `error_counts` without limit. Once the
  /// tracked key budget is spent, unseen errors fold into a single overflow
  /// bucket; already-tracked errors keep incrementing their own key.
@@ -2264,7 +2390,7 @@ index a6ccc01..87425ed 100644
  }
  
  #[cfg(test)]
-@@ -324,7 +387,44 @@ mod tests {
+@@ -324,7 +416,44 @@ mod tests {
  
          let snap = collector.snapshot();
          let sample = snap.response_samples.get(&0).unwrap();
@@ -2310,7 +2436,7 @@ index a6ccc01..87425ed 100644
      }
  
      #[test]
-@@ -344,19 +444,6 @@ mod tests {
+@@ -344,19 +473,6 @@ mod tests {
          assert_eq!(StatsCollector::new().avg_queue_wait_ms(), 0.0);
      }
  
@@ -2330,7 +2456,7 @@ index a6ccc01..87425ed 100644
      #[test]
      fn error_key_space_is_bounded_under_unique_errors() {
          let collector = StatsCollector::new();
-@@ -537,7 +624,7 @@ mod tests {
+@@ -537,7 +653,7 @@ mod tests {
          collector.add(&r);
  
          assert_eq!(
@@ -2340,10 +2466,10 @@ index a6ccc01..87425ed 100644
              "a negative byte count must not be added, or the throughput figure \
               under-reports in a way nobody can explain"
 diff --git a/src/metrics/histogram.rs b/src/metrics/histogram.rs
-index d8293a4..8e8235b 100644
+index d8293a4..e14335f 100644
 --- a/src/metrics/histogram.rs
 +++ b/src/metrics/histogram.rs
-@@ -1,27 +1,54 @@
+@@ -1,27 +1,70 @@
 -use crate::core::constants::{HISTOGRAM_HIGH_US, HISTOGRAM_LOW_US, HISTOGRAM_SIGFIGS};
 +use crate::core::constants::{
 +    HISTOGRAM_HIGH_US, HISTOGRAM_LOW_US, HISTOGRAM_SHARDS, HISTOGRAM_SIGFIGS,
@@ -2379,6 +2505,15 @@ index d8293a4..8e8235b 100644
 +    })
 +}
 +
++/// One histogram shard, padded to a full cache line.
++///
++/// Threads record into different shards. Without padding, neighbouring
++/// shards share a cache line. Each record then invalidates the line for
++/// the other shard's thread (false sharing).
++#[repr(align(64))]
++#[derive(Debug)]
++struct PaddedShard(Mutex<Histogram<u64>>);
++
 +/// Sharded HDR histogram for latency recording.
  ///
  /// Configured for 1 microsecond to 10 minutes range with 3 significant figures.
@@ -2390,7 +2525,13 @@ index d8293a4..8e8235b 100644
  #[derive(Debug)]
  pub struct LatencyHistogram {
 -    inner: Mutex<Histogram<u64>>,
-+    shards: [Mutex<Histogram<u64>>; HISTOGRAM_SHARDS],
++    shards: [PaddedShard; HISTOGRAM_SHARDS],
++    /// Reused merge target for the snapshot batch read.
++    ///
++    /// The snapshot tick runs every 100 ms. Reusing this histogram avoids
++    /// allocating a fresh histogram (its count array) on every tick.
++    /// `merged()` does not use it, so per-call merges stay independent.
++    merge_scratch: Mutex<Histogram<u64>>,
  }
  
  impl LatencyHistogram {
@@ -2405,35 +2546,47 @@ index d8293a4..8e8235b 100644
 -
          Self {
 -            inner: Mutex::new(inner),
-+            shards: std::array::from_fn(|_| Mutex::new(new_hdr_histogram())),
++            shards: std::array::from_fn(|_| PaddedShard(Mutex::new(new_hdr_histogram()))),
++            merge_scratch: Mutex::new(new_hdr_histogram()),
          }
      }
  
-@@ -34,41 +61,92 @@ impl LatencyHistogram {
+@@ -34,41 +77,107 @@ impl LatencyHistogram {
      /// `saturating_record` clamps instead, so the sample survives at the
      /// ceiling and p99/max still see it.
      pub fn record(&self, value_us: u64) {
 -        let mut hist = self.inner.lock();
-+        let mut hist = self.shards[shard_index()].lock();
++        let mut hist = self.shards[shard_index()].0.lock();
          hist.saturating_record(value_us);
      }
  
-+    /// Merge all shards into one histogram by locking each in turn.
++    /// Merge all shards into `target`, resetting it first.
 +    ///
 +    /// Shards are locked one at a time and dropped before the next, so no
-+    /// merge ever holds more than one shard lock. The merged copy is one
-+    /// consistent image for the percentiles computed from it.
-+    fn merged(&self) -> Histogram<u64> {
-+        let mut merged = new_hdr_histogram();
++    /// merge ever holds more than one shard lock.
++    fn merge_into(&self, target: &mut Histogram<u64>) {
++        target.reset();
 +        for shard in &self.shards {
-+            let hist = shard.lock();
++            let hist = shard.0.lock();
 +            // Every shard is built with these bounds, so an add can only fail
 +            // if the constants change under one shard — a construction-time
 +            // invariant, not a runtime condition.
-+            merged
++            target
 +                .add(&*hist)
 +                .expect("shards share histogram bounds by construction");
 +        }
++    }
++
++    /// Merge all shards into a fresh histogram.
++    ///
++    /// Each call allocates a new histogram, including its count array.
++    /// `PercentileExt` callers pay that cost on every call. Batch reads
++    /// through [`Self::snapshot_percentiles_ms`] reuse a scratch histogram
++    /// instead, so batch reads are preferred when several percentiles are
++    /// needed together.
++    fn merged(&self) -> Histogram<u64> {
++        let mut merged = new_hdr_histogram();
++        self.merge_into(&mut merged);
 +        merged
 +    }
 +
@@ -2460,14 +2613,18 @@ index d8293a4..8e8235b 100644
 +    /// calls each pay a full merge and can be torn across calls (see
 +    /// [`Self::value_at_quantile`]).
 +    pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
-+        let hist = self.merged();
++        // Reuse the scratch histogram instead of allocating a fresh one.
++        // The scratch lock is held while shards merge under their locks,
++        // one at a time, and is released when the tuple is built.
++        let mut scratch = self.merge_scratch.lock();
++        self.merge_into(&mut scratch);
 +        (
-+            hist.value_at_quantile(0.50) as f64 / 1000.0,
-+            hist.value_at_quantile(0.90) as f64 / 1000.0,
-+            hist.value_at_quantile(0.95) as f64 / 1000.0,
-+            hist.value_at_quantile(0.99) as f64 / 1000.0,
-+            hist.max() as f64 / 1000.0,
-+            hist.mean() / 1000.0,
++            scratch.value_at_quantile(0.50) as f64 / 1000.0,
++            scratch.value_at_quantile(0.90) as f64 / 1000.0,
++            scratch.value_at_quantile(0.95) as f64 / 1000.0,
++            scratch.value_at_quantile(0.99) as f64 / 1000.0,
++            scratch.max() as f64 / 1000.0,
++            scratch.mean() / 1000.0,
 +        )
      }
  
@@ -2484,7 +2641,7 @@ index d8293a4..8e8235b 100644
 -        hist.max()
 +        self.shards
 +            .iter()
-+            .map(|shard| shard.lock().max())
++            .map(|shard| shard.0.lock().max())
 +            .max()
 +            .unwrap_or(0)
      }
@@ -2498,7 +2655,7 @@ index d8293a4..8e8235b 100644
 +        self.shards
 +            .iter()
 +            .filter_map(|shard| {
-+                let hist = shard.lock();
++                let hist = shard.0.lock();
 +                (!hist.is_empty()).then(|| hist.min())
 +            })
 +            .min()
@@ -2509,22 +2666,22 @@ index d8293a4..8e8235b 100644
      pub fn len(&self) -> u64 {
 -        let hist = self.inner.lock();
 -        hist.len()
-+        self.shards.iter().map(|shard| shard.lock().len()).sum()
++        self.shards.iter().map(|shard| shard.0.lock().len()).sum()
      }
  
      /// Check if no values have been recorded.
-@@ -78,7 +156,9 @@ impl LatencyHistogram {
+@@ -78,7 +187,9 @@ impl LatencyHistogram {
  
      /// Reset the histogram to empty.
      pub fn reset(&self) {
 -        self.inner.lock().reset();
 +        for shard in &self.shards {
-+            shard.lock().reset();
++            shard.0.lock().reset();
 +        }
      }
  }
  
-@@ -88,10 +168,17 @@ impl Default for LatencyHistogram {
+@@ -88,10 +199,17 @@ impl Default for LatencyHistogram {
      }
  }
  
@@ -2542,7 +2699,7 @@ index d8293a4..8e8235b 100644
  
      #[test]
      fn a_sample_above_the_ceiling_is_kept_at_the_ceiling() {
-@@ -126,8 +213,8 @@ mod tests {
+@@ -126,8 +244,8 @@ mod tests {
              hist.len(),
              1,
              "a zero-microsecond service time is a real measurement and must be \
@@ -2553,7 +2710,7 @@ index d8293a4..8e8235b 100644
          );
          assert_eq!(
              hist.max(),
-@@ -169,4 +256,104 @@ mod tests {
+@@ -169,4 +287,104 @@ mod tests {
          assert!(hist.is_empty());
          assert_eq!(hist.p99_ms(), 0.0);
      }
@@ -2699,10 +2856,19 @@ index 5830c1e..00e1287 100644
 +        .map_err(|e| RunnerError::ClientBuild(e.to_string()))
  }
 diff --git a/src/runner/controller.rs b/src/runner/controller.rs
-index 618364d..7f3c0e1 100644
+index 618364d..d7a84c3 100644
 --- a/src/runner/controller.rs
 +++ b/src/runner/controller.rs
-@@ -27,10 +27,195 @@ use tokio_util::sync::CancellationToken;
+@@ -20,17 +20,203 @@
+ //! The TUI drives it; it does not implement it.
+ //! ============================================================================
+ 
++use parking_lot::Mutex;
+ use std::sync::Arc;
+ use tokio::sync::mpsc;
+-use tokio::task::JoinHandle;
++use tokio::task::{JoinError, JoinHandle};
+ use tokio_util::sync::CancellationToken;
  
  use crate::core::config::Config;
  use crate::core::constants::STATS_CHANNEL_CAPACITY;
@@ -2898,7 +3064,42 @@ index 618364d..7f3c0e1 100644
  /// Owns at most one in-flight load run.
  #[derive(Default)]
  pub struct RunController {
-@@ -51,13 +236,13 @@ impl RunController {
+@@ -38,6 +224,34 @@ pub struct RunController {
+     cancel: Option<CancellationToken>,
+     stats_rx: Option<mpsc::Receiver<StatsSnapshot>>,
+     stats: Option<Arc<RunStats>>,
++    /// Finished-with-error outcome of the run task, recorded before the
++    /// outer handle completes so a finished run's failure is already
++    /// visible when `is_running()` first reads false. `None` while
++    /// running or after a clean finish; taken by `take_failure`.
++    run_failure: Option<Arc<Mutex<Option<String>>>>,
++}
++
++/// Text for a failed run task, including the panic payload when present.
++fn join_error_text(err: JoinError) -> String {
++    if err.is_panic() {
++        let payload = err.into_panic();
++        if let Some(text) = payload.downcast_ref::<&str>() {
++            return format!("load run task panicked: {text}");
++        }
++        if let Some(text) = payload.downcast_ref::<String>() {
++            return format!("load run task panicked: {text}");
++        }
++        "load run task panicked".to_string()
++    } else {
++        format!("load run task failed: {err}")
++    }
++}
++
++/// Store a joined run task's failure, if any, in `slot`.
++fn record_join_outcome(slot: &Mutex<Option<String>>, outcome: Result<(), JoinError>) {
++    if let Err(err) = outcome {
++        *slot.lock() = Some(join_error_text(err));
++    }
+ }
+ 
+ impl RunController {
+@@ -51,20 +265,29 @@ impl RunController {
      /// Returns the configuration error rather than aborting, so a bad value
      /// entered in the dashboard surfaces in the status line instead of killing
      /// the process.
@@ -2915,7 +3116,32 @@ index 618364d..7f3c0e1 100644
          let stats = Arc::clone(engine.stats());
          let cancel = CancellationToken::new();
  
-@@ -105,8 +290,10 @@ impl RunController {
++        // The engine runs in an inner task joined by the outer one, so a
++        // panic in the run is recorded in `failure_slot` (before the
++        // outer handle completes) instead of surfacing only as a
++        // swallowed JoinError at shutdown.
++        let failure_slot = Arc::new(Mutex::new(None));
++        let slot = Arc::clone(&failure_slot);
+         let handle = tokio::spawn({
+             let cancel = cancel.clone();
+             async move {
+-                engine.run(cancel).await;
++                let inner = tokio::spawn(async move {
++                    engine.run(cancel).await;
++                });
++                record_join_outcome(&slot, inner.await);
+             }
+         });
+ 
+@@ -74,6 +297,7 @@ impl RunController {
+         self.handle = Some(handle);
+         self.cancel = Some(cancel);
+         self.stats_rx = Some(rx);
++        self.run_failure = Some(failure_slot);
+         Ok(())
+     }
+ 
+@@ -105,8 +329,10 @@ impl RunController {
      /// the engine cannot race the `TerminalGuard`.
      pub async fn shutdown(&mut self) {
          self.stop();
@@ -2928,11 +3154,68 @@ index 618364d..7f3c0e1 100644
          }
          self.cancel = None;
          self.stats_rx = None;
+@@ -117,6 +343,17 @@ impl RunController {
+         self.handle.as_ref().is_some_and(|h| !h.is_finished())
+     }
+ 
++    /// Take the finished-with-error outcome of the run task, if it failed.
++    ///
++    /// `None` while running, after a clean finish, or once taken. The
++    /// failure is recorded before the run handle completes, so a caller
++    /// that observes `!is_running()` can take it immediately.
++    pub fn take_failure(&mut self) -> Option<String> {
++        self.run_failure
++            .as_ref()
++            .and_then(|slot| slot.lock().take())
++    }
++
+     /// The live counters, for a final summary read after shutdown.
+     pub fn stats(&self) -> Option<&Arc<RunStats>> {
+         self.stats.as_ref()
+@@ -131,3 +368,32 @@ impl Drop for RunController {
+         self.stop();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The seam `start` uses: an inner panicking run task joined by the
++    /// outer task must leave its panic payload in the failure slot.
++    #[tokio::test]
++    async fn a_panicked_run_task_records_its_failure() {
++        let slot = Mutex::new(None);
++        let inner = tokio::spawn(async {
++            panic!("engine exploded");
++        });
++        record_join_outcome(&slot, inner.await);
++        let recorded = slot.lock().clone().expect("panic must be recorded");
++        assert!(
++            recorded.contains("engine exploded"),
++            "the JoinError text must carry the panic payload: {recorded}"
++        );
++    }
++
++    #[tokio::test]
++    async fn a_clean_run_task_records_no_failure() {
++        let slot = Mutex::new(None);
++        let inner = tokio::spawn(async {});
++        record_join_outcome(&slot, inner.await);
++        assert!(slot.lock().is_none(), "a clean finish records nothing");
++    }
++}
 diff --git a/src/runner/engine.rs b/src/runner/engine.rs
-index 8478d8f..e8ca4c2 100644
+index 8478d8f..f51a27a 100644
 --- a/src/runner/engine.rs
 +++ b/src/runner/engine.rs
-@@ -6,23 +6,16 @@ use uuid::Uuid;
+@@ -1,4 +1,4 @@
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ use tokio_util::sync::CancellationToken;
+@@ -6,22 +6,21 @@ use uuid::Uuid;
  
  use crate::core::config::{Config, Mode};
  use crate::core::constants::{DRAIN_GRACE_SECS, STATS_UPDATE_INTERVAL_MS};
@@ -2954,11 +3237,15 @@ index 8478d8f..e8ca4c2 100644
 -/// catching up by replaying the backlog would queue work the schedule already
 -/// committed to sending.
 -const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
--
++/// Shared context for static open-loop requests: a stable non-empty
++/// thread name for reports, initialized once and lent by reference —
++/// no per-request clone, hence no per-request allocation. Templated
++/// requests keep their per-request UUID context.
++static OPEN_LOOP_CTX: OnceLock<TemplateContext> = OnceLock::new();
+ 
  /// The main load generation engine.
  ///
- /// Owns scheduling only. Request execution lives in [`crate::runner::executor`]
-@@ -30,37 +23,82 @@ const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
+@@ -30,37 +29,89 @@ const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
  pub struct LoadEngine {
      /// Shared so a request task clones an `Arc`, not the headers and auth
      /// tokens inside a `Config`.
@@ -3032,13 +3319,20 @@ index 8478d8f..e8ca4c2 100644
          // independent compiled and file-cache maps for the same templates.
          let template_engine = Arc::new(TemplateEngine::new());
 +        // Compile the script command once, here: a bad script template
-+        // fails construction (startup), never the first request.
++        // fails construction (startup), never the first request. Literal
++        // file paths in the command preload through the same seam as the
++        // HTTP parts (which do not share this compile site), so a missing
++        // literal file fails construction here too.
 +        let script_template = match cfg.command.as_deref() {
-+            Some(command) if command.contains("{{") => Some(
-+                template_engine
++            Some(command) if command.contains("{{") => {
++                let compiled = template_engine
 +                    .compile(command)
-+                    .map_err(|source| RunnerError::ScriptTemplate { source })?,
-+            ),
++                    .map_err(|source| RunnerError::ScriptTemplate { source })?;
++                template_engine
++                    .preload_literal_files(&compiled)
++                    .map_err(|source| RunnerError::ScriptTemplate { source })?;
++                Some(compiled)
++            }
 +            _ => None,
 +        };
  
@@ -3053,7 +3347,7 @@ index 8478d8f..e8ca4c2 100644
              permits,
              cfg: Arc::new(cfg),
          })
-@@ -85,6 +123,11 @@ impl LoadEngine {
+@@ -85,6 +136,11 @@ impl LoadEngine {
          // this the dashboard can end on a stale, undercounting snapshot.
          self.stats.publish_snapshot();
          ticker.abort();
@@ -3065,7 +3359,7 @@ index 8478d8f..e8ca4c2 100644
      }
  
      /// Emit a stats snapshot on a fixed cadence for the lifetime of the run.
-@@ -105,33 +148,8 @@ impl LoadEngine {
+@@ -105,33 +161,8 @@ impl LoadEngine {
          })
      }
  
@@ -3100,16 +3394,18 @@ index 8478d8f..e8ca4c2 100644
          if self.cfg.ramp_up_secs > 0 && self.cfg.num_users > 1 {
              Duration::from_secs_f64(self.cfg.ramp_up_secs as f64 / self.cfg.num_users as f64)
          } else {
-@@ -140,7 +158,7 @@ impl LoadEngine {
+@@ -140,8 +171,9 @@ impl LoadEngine {
      }
  
      /// Spawn one looping virtual user.
 -    fn spawn_virtual_user(
 +    pub(crate) fn spawn_virtual_user(
          &self,
++        vu_index: u32,
          cancel: CancellationToken,
          start: Instant,
-@@ -150,8 +168,16 @@ impl LoadEngine {
+         total_duration: Duration,
+@@ -150,21 +182,41 @@ impl LoadEngine {
          let client = self.client.clone();
          let engine = Arc::clone(&self.template_engine);
          let stats = Arc::clone(&self.stats);
@@ -3117,27 +3413,27 @@ index 8478d8f..e8ca4c2 100644
 -        let user_id = Uuid::new_v4().to_string();
 +        let prepared = Arc::clone(&self.prepared);
 +        let script_template = self.script_template.clone();
-+        // A static request renders nothing, so it must not pay for a UUID
-+        // or a context allocation per iteration.
++        // A static request renders nothing, so it must not pay for a UUID.
++        // It still needs a thread name for reports: one short stable id per
++        // VU lifetime replaces the old default-empty context.
 +        let needs_ctx = prepared.is_templated() || command_is_templated(&cfg);
 +        let user_id = if needs_ctx {
 +            Uuid::new_v4().to_string()
 +        } else {
-+            String::new()
++            format!("vu-{vu_index}")
 +        };
  
          tokio::spawn(async move {
++            // One context per VU, reused every iteration: executors only
++            // read it, and the id was already stable across iterations.
++            let ctx = TemplateContext::new(user_id);
              loop {
-@@ -160,11 +186,24 @@ impl LoadEngine {
+                 if cancel.is_cancelled() || start.elapsed() > total_duration {
+                     break;
                  }
  
                  let scheduled = Instant::now();
 -                let ctx = TemplateContext::new(user_id.clone());
-+                let ctx = if needs_ctx {
-+                    TemplateContext::new(user_id.clone())
-+                } else {
-+                    TemplateContext::default()
-+                };
                  let _admitted = InflightGuard::admit(&stats);
  
                  if cfg.command.is_some() {
@@ -3155,7 +3451,24 @@ index 8478d8f..e8ca4c2 100644
                  } else {
                      execute_http(
                          &client,
-@@ -188,83 +227,8 @@ impl LoadEngine {
+@@ -179,8 +231,15 @@ impl LoadEngine {
+                 }
+ 
+                 if cfg.think_time_ms > 0 {
++                    // Think time must not extend a run past its total
++                    // duration on natural expiry: wake at the earlier of
++                    // think-time end and the run deadline, then the loop
++                    // head observes the expiry and breaks. Cancellation
++                    // behaviour is unchanged.
++                    let think = Duration::from_millis(cfg.think_time_ms);
++                    let remaining = total_duration.saturating_sub(start.elapsed());
+                     tokio::select! {
+-                        _ = tokio::time::sleep(Duration::from_millis(cfg.think_time_ms)) => {}
++                        _ = tokio::time::sleep(think.min(remaining)) => {}
+                         _ = cancel.cancelled() => break,
+                     }
+                 }
+@@ -188,83 +247,8 @@ impl LoadEngine {
          })
      }
  
@@ -3240,7 +3553,7 @@ index 8478d8f..e8ca4c2 100644
          &self,
          scheduled: Instant,
          permit: tokio::sync::OwnedSemaphorePermit,
-@@ -273,9 +237,16 @@ impl LoadEngine {
+@@ -273,9 +257,21 @@ impl LoadEngine {
          let client = self.client.clone();
          let engine = Arc::clone(&self.template_engine);
          let stats = Arc::clone(&self.stats);
@@ -3250,34 +3563,44 @@ index 8478d8f..e8ca4c2 100644
          let cfg = Arc::clone(&self.cfg);
 -        let ctx = TemplateContext::new(Uuid::new_v4().to_string());
 +        // Skip the UUID/context allocation entirely for a static request:
-+        // nothing renders, and the empty default context allocates nothing.
-+        let ctx = if prepared.is_templated() || command_is_templated(&cfg) {
-+            TemplateContext::new(Uuid::new_v4().to_string())
++        // nothing renders. It still needs a thread name for reports, so
++        // it borrows the process-wide static context by reference — a
++        // pointer copy into the task, no clone and no allocation. Only
++        // the templated path allocates its per-request UUID context.
++        let owned_ctx = if prepared.is_templated() || command_is_templated(&cfg) {
++            Some(TemplateContext::new(Uuid::new_v4().to_string()))
 +        } else {
-+            TemplateContext::default()
++            None
 +        };
++        let static_ctx: &'static TemplateContext =
++            OPEN_LOOP_CTX.get_or_init(|| TemplateContext::new("open-loop".to_string()));
  
          // Admitted here, at dispatch, strictly BEFORE spawning. Admitting
          // inside the task body would make a spawned-but-not-yet-polled task
-@@ -286,7 +257,16 @@ impl LoadEngine {
+@@ -285,10 +281,20 @@ impl LoadEngine {
+         tokio::spawn(async move {
              let _permit = permit;
              let _admitted = admitted;
++            let ctx: &TemplateContext = owned_ctx.as_ref().unwrap_or(static_ctx);
              if cfg.command.is_some() {
 -                execute_script(&cfg, &engine, &ctx, scheduled, &stats, cancel).await;
 +                execute_script(
 +                    &cfg,
 +                    &engine,
 +                    script_template.as_ref(),
-+                    &ctx,
++                    ctx,
 +                    scheduled,
 +                    &stats,
 +                    cancel,
 +                )
 +                .await;
              } else {
-                 execute_http(&client, &prepared, &engine, &ctx, scheduled, &stats, cancel).await;
+-                execute_http(&client, &prepared, &engine, &ctx, scheduled, &stats, cancel).await;
++                execute_http(&client, &prepared, &engine, ctx, scheduled, &stats, cancel).await;
              }
-@@ -298,7 +278,7 @@ impl LoadEngine {
+         });
+     }
+@@ -298,7 +304,7 @@ impl LoadEngine {
      /// The grace period is a backstop: requests now observe cancellation and
      /// release their drain permit promptly. It exists so no future execution
      /// path can hold terminal teardown hostage to a hung task.
@@ -3286,7 +3609,7 @@ index 8478d8f..e8ca4c2 100644
          let started = Instant::now();
          while self.stats.inflight_count() > 0 {
              if started.elapsed() >= Duration::from_secs(DRAIN_GRACE_SECS) {
-@@ -313,10 +293,76 @@ impl LoadEngine {
+@@ -313,10 +319,99 @@ impl LoadEngine {
      }
  }
  
@@ -3357,6 +3680,29 @@ index 8478d8f..e8ca4c2 100644
 +        assert!(engine.stats().get_results().is_empty());
 +    }
 +
++    /// A static open-loop request carries the shared non-empty thread
++    /// name instead of the old empty default context.
++    #[tokio::test]
++    async fn a_static_scheduled_request_reports_the_open_loop_thread_name() {
++        let (tx, _rx) = tokio::sync::mpsc::channel(STATS_CHANNEL_CAPACITY);
++        let engine = LoadEngine::new_with_retention(test_cfg(), tx, true).expect("valid config");
++
++        let permit = engine
++            .permits
++            .clone()
++            .try_acquire_owned()
++            .expect("permit available");
++        engine.spawn_scheduled(Instant::now(), permit, CancellationToken::new());
++        engine.await_drain().await;
++
++        let results = engine.stats().get_results();
++        assert_eq!(results.len(), 1, "the scheduled request must be recorded");
++        assert_eq!(
++            results[0].user_id, "open-loop",
++            "a static RPS result must carry a stable non-empty thread name"
++        );
++    }
++
 +    /// The script command compiles at construction: a degenerate literal
 +    /// directive fails `LoadEngine::new`, not the first request.
 +    #[test]
@@ -3369,7 +3715,7 @@ index 8478d8f..e8ca4c2 100644
      }
  }
 diff --git a/src/runner/executor.rs b/src/runner/executor.rs
-index 969684b..7188431 100644
+index 969684b..22d80e3 100644
 --- a/src/runner/executor.rs
 +++ b/src/runner/executor.rs
 @@ -8,18 +8,19 @@ use tokio::process::Command;
@@ -3459,7 +3805,7 @@ index 969684b..7188431 100644
                  if captured.len() < MAX_CAPTURED_BODY_BYTES {
                      let room = MAX_CAPTURED_BODY_BYTES - captured.len();
                      let take = room.min(chunk.len());
-@@ -142,8 +154,14 @@ async fn read_response(mut response: Response) -> HttpOutcome {
+@@ -142,8 +154,17 @@ async fn read_response(mut response: Response) -> HttpOutcome {
              }
          }
      }
@@ -3469,14 +3815,17 @@ index 969684b..7188431 100644
 +    // at EOF it returns the drained connection to the pool for reuse.
 +    drop(response);
 +
-+    // Errors keep their diagnostic body as before. A truncated capture below
-+    // 400 (F-26) is also retained, with the marker, so a cut 2xx/3xx body is
-+    // never mistaken for a complete one; an untruncated success body stays `None`.
-+    let captured_body = if !captured.is_empty() && (status >= 400 || truncated) {
++    // Errors keep their diagnostic body. The capture Vec above still
++    // fills (bounded at the 2 KiB capture cap) for every response; this
++    // gate only skips materialising it into a retained String for a clean
++    // response below 400, whose body the collector ignores anyway.
++    // Retention happens only for an error status or a mid-body stream
++    // failure (which includes the drain cap).
++    let captured_body = if !captured.is_empty() && (status >= 400 || stream_error.is_some()) {
          let mut text = String::from_utf8_lossy(&captured).into_owned();
          if truncated {
              text.push_str(TRUNCATION_MARKER);
-@@ -162,9 +180,15 @@ async fn read_response(mut response: Response) -> HttpOutcome {
+@@ -162,9 +183,15 @@ async fn read_response(mut response: Response) -> HttpOutcome {
  }
  
  /// Execute a single shell command via `sh -c` and fold the outcome into `stats`.
@@ -3492,7 +3841,7 @@ index 969684b..7188431 100644
      ctx: &TemplateContext,
      scheduled: Instant,
      stats: &RunStats,
-@@ -177,8 +201,8 @@ pub async fn execute_script(
+@@ -177,8 +204,8 @@ pub async fn execute_script(
      // A render error must fail the request. Falling back to the raw text would
      // hand an unrendered `{{ ... }}` string to `sh -c` and could run a command
      // the user never asked for, with no error recorded.
@@ -3503,7 +3852,7 @@ index 969684b..7188431 100644
              Ok(rendered) => rendered,
              Err(e) => {
                  record_script_failure(
-@@ -190,9 +214,8 @@ pub async fn execute_script(
+@@ -190,9 +217,8 @@ pub async fn execute_script(
                  );
                  return;
              }
@@ -3515,7 +3864,7 @@ index 969684b..7188431 100644
      };
  
      // A script has the same whole-request timeout as an HTTP exchange. Without
-@@ -227,14 +250,17 @@ pub async fn execute_script(
+@@ -227,14 +253,17 @@ pub async fn execute_script(
          output.code.unwrap_or(500) as u16
      };
      let error = (!success).then(|| clean_error_msg(&output.stderr));
@@ -3536,7 +3885,7 @@ index 969684b..7188431 100644
          queue_wait,
          status,
          success,
-@@ -279,8 +305,14 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
+@@ -279,8 +308,14 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
          .stderr(Stdio::piped())
          .spawn()?;
  
@@ -3553,7 +3902,7 @@ index 969684b..7188431 100644
  
      let stdout_task = tokio::spawn(async move {
          let mut buf = [0u8; 8 * 1024];
-@@ -323,13 +355,12 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
+@@ -323,13 +358,12 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
          }
      }
  
@@ -3571,7 +3920,7 @@ index 969684b..7188431 100644
  
      Ok(ScriptOutput {
          stdout_bytes,
-@@ -366,10 +397,11 @@ fn failed_outcome(
+@@ -366,10 +400,11 @@ fn failed_outcome(
      error: String,
      query: Option<String>,
  ) -> ExperimentResult {
@@ -3585,7 +3934,7 @@ index 969684b..7188431 100644
          queue_wait: actual_start.saturating_duration_since(scheduled),
          status,
          success: false,
-@@ -381,9 +413,20 @@ fn failed_outcome(
+@@ -381,9 +416,20 @@ fn failed_outcome(
      }
  }
  
@@ -3609,7 +3958,7 @@ index 969684b..7188431 100644
  }
  
  /// Strip redundant transport prefixes from a reqwest error message.
-@@ -417,27 +460,43 @@ mod tests {
+@@ -417,27 +463,43 @@ mod tests {
      #[test]
      fn truncate_capture_bounds_length() {
          let huge = "a".repeat(MAX_CAPTURED_BODY_BYTES * 4);
@@ -3659,7 +4008,7 @@ index 969684b..7188431 100644
              text,
              "a capture of exactly the cap is complete and must pass through byte \
               for byte, marker or not"
-@@ -447,8 +506,12 @@ mod tests {
+@@ -447,8 +509,12 @@ mod tests {
      #[test]
      fn truncate_capture_never_splits_a_multibyte_character() {
          let multibyte = "é".repeat(MAX_CAPTURED_BODY_BYTES + 8);
@@ -3674,7 +4023,7 @@ index 969684b..7188431 100644
          assert!(
              std::str::from_utf8(capped.as_bytes()).is_ok(),
              "a cut diagnostic must remain valid UTF-8; a split character is written \
-@@ -457,11 +520,14 @@ mod tests {
+@@ -457,11 +523,14 @@ mod tests {
      }
  
      #[test]
@@ -3693,7 +4042,7 @@ index 969684b..7188431 100644
      }
  
      /// A script's output is untrusted input, exactly like a response body.
-@@ -485,6 +551,106 @@ mod tests {
+@@ -485,6 +554,91 @@ mod tests {
          );
      }
  
@@ -3714,7 +4063,7 @@ index 969684b..7188431 100644
 +    // MUTANT: remove the drain-cap check in read_response; the over-cap case
 +    // becomes a success with the full body counted and this test goes red.
 +    #[tokio::test]
-+    async fn read_response_caps_draining_and_marks_truncated_success_capture() {
++    async fn read_response_caps_draining_and_retains_only_error_captures() {
 +        use axum::{Router, http::StatusCode, routing::get};
 +
 +        async fn at_cap() -> (StatusCode, Vec<u8>) {
@@ -3749,25 +4098,10 @@ index 969684b..7188431 100644
 +            "exactly at the cap is not over it: {:?}",
 +            outcome.error
 +        );
-+        let body = outcome
-+            .captured_body
-+            .expect("a truncated 2xx capture must be retained (F-26)");
 +        assert!(
-+            body.ends_with(TRUNCATION_MARKER),
-+            "a truncated 2xx capture must carry the marker, got {body:?}"
-+        );
-+        // Chunking-independent: the retained prefix must be body bytes only,
-+        // within the capture cap, whatever boundaries the chunks arrived on.
-+        let retained = body
-+            .strip_suffix(TRUNCATION_MARKER)
-+            .expect("marker checked above");
-+        assert!(
-+            !retained.is_empty()
-+                && retained.len() <= MAX_CAPTURED_BODY_BYTES
-+                && retained.bytes().all(|b| b == b'x'),
-+            "retained capture must be a non-empty prefix of the body within \
-+             the capture cap, got {} bytes",
-+            retained.len()
++            outcome.captured_body.is_none(),
++            "a clean 200 over the capture cap must retain no body, got {:?}",
++            outcome.captured_body.as_ref().map(|b| b.len())
 +        );
 +
 +        let response = client
@@ -3810,7 +4144,7 @@ index 95d12e8..100ce2b 100644
  pub use stats::RunStats;
 +mod scheduler;
 diff --git a/src/runner/request.rs b/src/runner/request.rs
-index 860004e..3601444 100644
+index 860004e..cef9ac0 100644
 --- a/src/runner/request.rs
 +++ b/src/runner/request.rs
 @@ -1,9 +1,11 @@
@@ -3853,7 +4187,7 @@ index 860004e..3601444 100644
      inject_content_type: bool,
      /// Label recorded on every result produced by this request.
      pub label: String,
-@@ -37,25 +43,47 @@ impl PreparedRequest {
+@@ -37,24 +43,53 @@ impl PreparedRequest {
      /// per-request file lookup and the hazard of splicing an arbitrary path
      /// into a template literal. A missing file is reported at construction
      /// instead of silently producing empty bodies mid-run.
@@ -3873,25 +4207,31 @@ index 860004e..3601444 100644
 -                    .get_raw(path)
 -                    .map_err(|e| anyhow::anyhow!("failed to load body file '{path}': {e}"))?;
 -                split_template(&contents)
--            }
--            Some(body) => split_template(body),
 +            .map_err(|_| RunnerError::InvalidMethod(cfg.method.clone()))?;
 +
 +        // Eager compile: broken syntax and literal degenerate directives
-+        // fail construction (startup), before any request is sent.
++        // fail construction (startup), before any request is sent. Literal
++        // template-file paths preload here too: a missing literal file
++        // fails construction, not the first request's render. Dynamic
++        // paths keep their render-time behaviour.
 +        let url_template = match has_template(&cfg.url) {
-+            true => Some(
-+                engine
++            true => {
++                let compiled = engine
 +                    .compile(&cfg.url)
-+                    .map_err(|source| RunnerError::UrlTemplate { source })?,
-+            ),
++                    .map_err(|source| RunnerError::UrlTemplate { source })?;
++                engine
++                    .preload_literal_files(&compiled)
++                    .map_err(|source| RunnerError::UrlTemplate { source })?;
++                Some(compiled)
+             }
+-            Some(body) => split_template(body),
 +            false => None,
-+        };
+         };
 +        let static_url = match &url_template {
 +            Some(_) => String::new(),
 +            None => cfg.url.clone(),
-         };
- 
++        };
++
 +        let (static_body, body_template) =
 +            match cfg.body.as_deref() {
 +                None | Some("") => (None, None),
@@ -3913,11 +4253,10 @@ index 860004e..3601444 100644
 +                }
 +                Some(body) => split_template(engine, body)?,
 +            };
-+
+ 
          let mut has_content_type = false;
          let mut static_headers = Vec::with_capacity(cfg.headers.len());
-         let mut templated_headers = Vec::new();
-@@ -64,14 +92,28 @@ impl PreparedRequest {
+@@ -64,14 +99,34 @@ impl PreparedRequest {
              // Silently dropping a malformed header means an auth header never
              // reaches the target and every request 401s with no explanation.
              let header_name = HeaderName::from_bytes(name.as_bytes())
@@ -3935,6 +4274,12 @@ index 860004e..3601444 100644
 +                            name: name.clone(),
 +                            source,
 +                        })?;
++                engine.preload_literal_files(&compiled).map_err(|source| {
++                    RunnerError::HeaderTemplate {
++                        name: name.clone(),
++                        source,
++                    }
++                })?;
 +                templated_headers.push((header_name, compiled));
              } else {
 -                static_headers.push((header_name, value.clone()));
@@ -3949,7 +4294,7 @@ index 860004e..3601444 100644
              }
          }
  
-@@ -79,7 +121,7 @@ impl PreparedRequest {
+@@ -79,7 +134,7 @@ impl PreparedRequest {
  
          Ok(Self {
              method,
@@ -3958,7 +4303,7 @@ index 860004e..3601444 100644
              url_template,
              body_template,
              static_body,
-@@ -107,28 +149,35 @@ impl PreparedRequest {
+@@ -107,28 +162,35 @@ impl PreparedRequest {
          client: &Client,
          engine: &TemplateEngine,
          ctx: &TemplateContext,
@@ -4003,7 +4348,7 @@ index 860004e..3601444 100644
          }
  
          if self.inject_content_type {
-@@ -144,28 +193,35 @@ fn has_template(value: &str) -> bool {
+@@ -144,28 +206,38 @@ fn has_template(value: &str) -> bool {
      value.contains("{{")
  }
  
@@ -4023,6 +4368,9 @@ index 860004e..3601444 100644
 -        (None, Some(body.to_string()))
 +        let compiled = engine
 +            .compile(body)
++            .map_err(|source| RunnerError::BodyTemplate { source })?;
++        engine
++            .preload_literal_files(&compiled)
 +            .map_err(|source| RunnerError::BodyTemplate { source })?;
 +        Ok((None, Some(compiled)))
      } else {
@@ -4049,7 +4397,7 @@ index 860004e..3601444 100644
  }
  
  #[cfg(test)]
-@@ -253,7 +309,7 @@ mod tests {
+@@ -253,7 +325,7 @@ mod tests {
          let path = format!("@{}", file.path().display());
          let p = prepared(&cfg_with(IndexMap::new(), Some(&path)));
  
@@ -4058,7 +4406,7 @@ index 860004e..3601444 100644
          assert!(p.body_template.is_none());
      }
  
-@@ -277,7 +333,7 @@ mod tests {
+@@ -277,7 +349,7 @@ mod tests {
          let cfg = cfg_with(IndexMap::new(), Some(&arg));
          let p = prepared(&cfg);
  
@@ -4067,7 +4415,7 @@ index 860004e..3601444 100644
      }
  
      #[test]
-@@ -296,6 +352,14 @@ mod tests {
+@@ -296,6 +368,14 @@ mod tests {
          assert!(err.to_string().contains("invalid header name"), "{err}");
      }
  
@@ -4082,7 +4430,7 @@ index 860004e..3601444 100644
      #[test]
      fn invalid_method_is_rejected_rather_than_becoming_get() {
          let mut cfg = cfg_with(IndexMap::new(), None);
-@@ -313,7 +377,7 @@ mod tests {
+@@ -313,7 +393,7 @@ mod tests {
          let err = p
              .build(&client, &engine(), &TemplateContext::default())
              .unwrap_err();
@@ -4091,7 +4439,7 @@ index 860004e..3601444 100644
      }
  
      #[test]
-@@ -396,24 +460,22 @@ mod tests {
+@@ -396,24 +476,22 @@ mod tests {
          );
      }
  
@@ -4275,7 +4623,7 @@ index e7b226d..2fc82a6 100644
      #[test]
 diff --git a/src/runner/scheduler.rs b/src/runner/scheduler.rs
 new file mode 100644
-index 0000000..6cf8682
+index 0000000..f57bdaa
 --- /dev/null
 +++ b/src/runner/scheduler.rs
 @@ -0,0 +1,140 @@
@@ -4317,7 +4665,7 @@ index 0000000..6cf8682
 +                    _ = cancel.cancelled() => break,
 +                }
 +            }
-+            handles.push(self.spawn_virtual_user(cancel.clone(), start, total_duration));
++            handles.push(self.spawn_virtual_user(index, cancel.clone(), start, total_duration));
 +        }
 +
 +        for handle in handles {
@@ -4592,15 +4940,15 @@ index 8251fb5..5442a85 100644
  
      fn sample(status: u16) -> ExperimentResult {
 diff --git a/src/templates/cache.rs b/src/templates/cache.rs
-index e0acf55..5598164 100644
+index e0acf55..1d68aac 100644
 --- a/src/templates/cache.rs
 +++ b/src/templates/cache.rs
-@@ -1,19 +1,45 @@
+@@ -1,19 +1,47 @@
 -use parking_lot::RwLock;
 +use parking_lot::{Mutex, RwLock};
  use std::collections::HashMap;
  use std::fs;
-+use std::io::Read;
++use std::io::{self, BufRead, BufReader, Read};
  use std::path::Path;
 +use std::sync::Arc;
  
@@ -4613,10 +4961,11 @@ index e0acf55..5598164 100644
 +/// All file-cache state behind one lock, so the shared entry cap and the
 +/// shared aggregate byte cap cannot drift apart between the two maps.
 +///
-+/// `total_bytes` is the honest charge of retained entries plus any live
-+/// reservation for a load in flight (see `reserve`). A reservation is
-+/// released on failure and reconciled to the actual charge at insert, so the
-+/// field never double-counts a completed load.
++/// `total_bytes` is the honest charge of retained entries only. There is no
++/// reservation: a load streams under `load_lock`, charges each retained
++/// chunk against the remaining budget as it arrives, and is inserted only
++/// after the streamed charge fits, so a completed load is never counted
++/// twice and a failed load charges nothing.
 +#[derive(Debug, Default)]
 +struct CacheInner {
 +    lines: HashMap<String, Arc<Vec<String>>>,
@@ -4643,12 +4992,13 @@ index e0acf55..5598164 100644
 +    /// materialised at a time, so N concurrent misses on distinct paths
 +    /// cannot multiply the in-flight bytes by N. This lock is separate from
 +    /// `inner`, which is never held during file IO; hit reads under `inner`
-+    /// stay lock-free of the loader entirely.
++    /// stay lock-free of the loader entirely. `clear()` takes this lock too,
++    /// so no load in flight can insert after a clear and resurrect entries.
 +    load_lock: Mutex<()>,
  }
  
  impl FileCache {
-@@ -21,80 +47,240 @@ impl FileCache {
+@@ -21,81 +49,304 @@ impl FileCache {
          Self::default()
      }
  
@@ -4663,8 +5013,9 @@ index e0acf55..5598164 100644
 -                "template file cache is full ({MAX_CACHED_TEMPLATE_FILES} entries); refusing '{path}'"
 -            );
 -        }
-+    /// Runs outside any lock, before the file is read. The length feeds the
-+    /// reservation taken before any bytes are materialised.
++    /// Runs outside `inner`, before the file is read. The streaming loaders
++    /// re-check the byte count as they read, which closes the gap between
++    /// this check and a file that grows in between.
 +    fn metadata_len(path: &str) -> Result<u64, TemplateError> {
          let len = fs::metadata(path)
 -            .map_err(|e| anyhow::anyhow!("failed to read metadata for '{path}': {e}"))?
@@ -4686,113 +5037,238 @@ index e0acf55..5598164 100644
 +        Ok(len)
 +    }
 +
-+    /// Honest retained charge for a lines entry.
++    /// Honest retained charge for one kept line:
++    /// `2 * size_of::<String>() + 16 + len.max(24)`.
 +    ///
-+    /// Formula: `Vec` capacity x `size_of::<String>()`, plus for each line
-+    /// its allocation capacity + `size_of::<String>()` + 16 bytes of
-+    /// allocation slack. Payload lengths alone (`l.len()`) understated this:
-+    /// a 64 MiB file of one-character lines retains over 1 GiB of `String`
-+    /// overhead. Callers `shrink_to_fit` first, so capacity is not a
-+    /// doubling-growth artefact.
-+    fn lines_charge(lines: &Vec<String>) -> u64 {
-+        let vec_bytes = lines.capacity() as u64 * std::mem::size_of::<String>() as u64;
-+        let per_string: u64 = lines
++    /// Each `size_of::<String>()` covers one term: the `Vec<String>` slot
++    /// and the `String` header. The 16 bytes are overallocation headroom
++    /// for the payload buffer, and `len.max(24)` rounds the payload up to
++    /// a 24-byte malloc-chunk minimum. On 64-bit, a one-character line
++    /// charges 88 bytes and a 100-byte line charges 164 bytes — short
++    /// lines cannot hide their per-line overhead behind a tiny payload.
++    fn line_charge(line: &str) -> u64 {
++        (2 * std::mem::size_of::<String>() as u64)
++            .saturating_add(16)
++            .saturating_add((line.len() as u64).max(24))
++    }
++
++    /// Honest retained charge for a lines entry: `line_charge` per line.
++    fn lines_charge(lines: &[String]) -> u64 {
++        lines
 +            .iter()
-+            .map(|l| l.capacity() as u64 + std::mem::size_of::<String>() as u64 + 16)
-+            .fold(0u64, u64::saturating_add);
-+        vec_bytes.saturating_add(per_string)
++            .map(|l| Self::line_charge(l))
++            .fold(0u64, u64::saturating_add)
 +    }
 +
-+    /// Worst-case honest charge for the lines of a file of `metadata_len`
-+    /// bytes, used as the pre-read reservation.
-+    ///
-+    /// The worst case is one-character lines: `ceil(len / 2)` lines (a
-+    /// character plus its newline), each charging its byte in `len`, one
-+    /// `Vec` slot (`size_of::<String>()`), and per-string overhead
-+    /// (`size_of::<String>()` + 16 slack) — the reservation is therefore
-+    /// `len + ceil(len / 2) * (2 * size_of::<String>() + 16)`, an upper bound
-+    /// on `lines_charge` for any content of that length. It is conservative
-+    /// for long-line files, which is the safe direction for a bound.
-+    fn lines_reserve(metadata_len: u64) -> u64 {
-+        let max_lines = metadata_len.div_ceil(2);
-+        let per_line_overhead = 2 * std::mem::size_of::<String>() as u64 + 16;
-+        metadata_len.saturating_add(max_lines.saturating_mul(per_line_overhead))
++    fn map_io(path: &str) -> impl Fn(io::Error) -> TemplateError + '_ {
++        move |source| TemplateError::Io {
++            path: path.to_string(),
++            source,
++        }
 +    }
 +
-+    /// Reserve `reserved` bytes against the aggregate cap under the lock,
-+    /// before any file bytes are read. The single-loader lock guarantees at
-+    /// most one live reservation, so the entry check cannot be raced.
-+    fn reserve(&self, path: &str, reserved: u64) -> Result<(), TemplateError> {
-+        let mut inner = self.inner.write();
-+        Self::check_insert(&inner, path, reserved)?;
-+        inner.total_bytes = inner.total_bytes.saturating_add(reserved);
-+        Ok(())
-+    }
-+
-+    /// Release a reservation taken by `reserve` after a failed load.
-+    fn release_reservation(&self, reserved: u64) {
-+        let mut inner = self.inner.write();
-+        inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-+    }
-+
-+    /// Reconcile a reservation to the actual charge at insert time.
-+    ///
-+    /// Runs under the write lock. On refusal the reservation is released
-+    /// (the insertion does not happen), so the cap accounting is left
-+    /// exactly as it was before the attempt.
-+    fn settle_reservation(
-+        inner: &mut CacheInner,
-+        path: &str,
-+        reserved: u64,
-+        actual: u64,
-+    ) -> Result<(), TemplateError> {
-+        let without_reservation = inner.total_bytes.saturating_sub(reserved);
++    /// Remaining aggregate budget and the shared entry-cap check, taken
++    /// under the read lock. Called on the miss path under `load_lock`
++    /// (which `clear()` also takes), so the snapshot cannot change while
++    /// the caller streams.
++    fn remaining_budget(&self, path: &str) -> Result<u64, TemplateError> {
++        let inner = self.inner.read();
 +        let entry_count = inner.lines.len() + inner.raw.len();
 +        if entry_count >= MAX_CACHED_TEMPLATE_FILES {
-+            inner.total_bytes = without_reservation;
 +            return Err(TemplateError::CacheFull {
 +                cap: MAX_CACHED_TEMPLATE_FILES,
 +                path: path.to_string(),
 +            });
+         }
++        Ok(MAX_TEMPLATE_CACHE_TOTAL_BYTES.saturating_sub(inner.total_bytes))
++    }
++
++    /// Finish one streamed line: strip a trailing `\r`, validate UTF-8,
++    /// drop blank lines, and charge the line against `remaining` before it
++    /// is retained. The moment the running charge would exceed the
++    /// remaining budget the load aborts; nothing is retained.
++    fn finish_line(
++        path: &str,
++        current: &mut Vec<u8>,
++        lines: &mut Vec<String>,
++        charge: &mut u64,
++        remaining: u64,
++    ) -> Result<(), TemplateError> {
++        if current.last() == Some(&b'\r') {
++            current.pop();
 +        }
-+        if without_reservation.saturating_add(actual) > MAX_TEMPLATE_CACHE_TOTAL_BYTES {
-+            inner.total_bytes = without_reservation;
++        let bytes = std::mem::take(current);
++        let line = String::from_utf8(bytes).map_err(|e| TemplateError::Io {
++            path: path.to_string(),
++            source: io::Error::new(io::ErrorKind::InvalidData, e),
++        })?;
++        if line.trim().is_empty() {
++            return Ok(());
++        }
++        let next = charge.saturating_add(Self::line_charge(&line));
++        if next > remaining {
 +            return Err(TemplateError::CacheByteLimit {
 +                cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
 +                path: path.to_string(),
-+                bytes: actual,
++                bytes: next,
 +            });
 +        }
-+        inner.total_bytes = without_reservation.saturating_add(actual);
-+        Ok(())
++        *charge = next;
++        lines.push(line);
+         Ok(())
+     }
+ 
+-    /// Get lines from a file, loading from disk on first access.
+-    pub fn get_lines(&self, path: &str) -> anyhow::Result<Vec<String>> {
+-        // Fast path: check read lock first.
+-        {
+-            let cache = self.line_cache.read();
+-            if let Some(lines) = cache.get(path) {
+-                return Ok(lines.clone());
++    /// Stream a file's lines through a buffered reader, charging each kept
++    /// line as it completes. Reads run outside `inner`; the reader is
++    /// capped at the per-file limit plus one byte, so the current-line
++    /// buffer is bounded by that limit however the file grows mid-read.
++    /// A line's trailing `\n` is dropped, and a trailing `\r` with it.
++    fn load_lines(path: &str, remaining: u64) -> Result<Vec<String>, TemplateError> {
++        let file = fs::File::open(path).map_err(Self::map_io(path))?;
++        let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
++        let mut lines: Vec<String> = Vec::new();
++        let mut current: Vec<u8> = Vec::new();
++        let mut charge: u64 = 0;
++        let mut file_bytes: u64 = 0;
++        loop {
++            let consumed = {
++                let buf = reader.fill_buf().map_err(Self::map_io(path))?;
++                if buf.is_empty() {
++                    0
++                } else {
++                    file_bytes = file_bytes.saturating_add(buf.len() as u64);
++                    if file_bytes > MAX_TEMPLATE_FILE_BYTES {
++                        return Err(TemplateError::FileTooLarge {
++                            path: path.to_string(),
++                            len: file_bytes,
++                            limit: MAX_TEMPLATE_FILE_BYTES,
++                        });
++                    }
++                    let mut start = 0usize;
++                    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
++                        current.extend_from_slice(&buf[start..start + rel]);
++                        Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
++                        start += rel + 1;
++                    }
++                    current.extend_from_slice(&buf[start..]);
++                    buf.len()
++                }
++            };
++            if consumed == 0 {
++                break;
+             }
++            reader.consume(consumed);
+         }
++        if !current.is_empty() {
++            Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
++        }
++        Ok(lines)
 +    }
-+
-+    /// Read a whole file, bounded at the per-file limit plus one byte.
-+    ///
-+    /// The `take` bound closes the gap between the metadata check and the
-+    /// read: a file that grows in between is refused, not materialised
-+    /// without limit. Runs outside any lock.
-+    fn read_bounded(path: &str) -> Result<String, TemplateError> {
-+        let map_io = |source| TemplateError::Io {
+ 
+-        // Slow path: acquire write lock and load.
+-        let mut cache = self.line_cache.write();
+-        // Double-check after acquiring write lock.
+-        if let Some(lines) = cache.get(path) {
+-            return Ok(lines.clone());
++    /// Stream a file's full contents, charging the retained byte length
++    /// chunk by chunk against `remaining`. Same bounding as `load_lines`;
++    /// UTF-8 is validated once at the end, and invalid UTF-8 fails the
++    /// load exactly as `read_to_string` did.
++    fn load_raw(path: &str, remaining: u64, hint_len: u64) -> Result<String, TemplateError> {
++        let file = fs::File::open(path).map_err(Self::map_io(path))?;
++        let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
++        // Pre-size to the metadata length (capped by the remaining budget)
++        // so streaming does not grow through repeated copies up to a
++        // second full buffer alongside the retained one.
++        let hint = hint_len.min(remaining) as usize;
++        let mut content: Vec<u8> = Vec::with_capacity(hint);
++        let mut file_bytes: u64 = 0;
++        loop {
++            let consumed = {
++                let buf = reader.fill_buf().map_err(Self::map_io(path))?;
++                if buf.is_empty() {
++                    0
++                } else {
++                    file_bytes = file_bytes.saturating_add(buf.len() as u64);
++                    if file_bytes > MAX_TEMPLATE_FILE_BYTES {
++                        return Err(TemplateError::FileTooLarge {
++                            path: path.to_string(),
++                            len: file_bytes,
++                            limit: MAX_TEMPLATE_FILE_BYTES,
++                        });
++                    }
++                    let new_len = (content.len() as u64).saturating_add(buf.len() as u64);
++                    if new_len > remaining {
++                        return Err(TemplateError::CacheByteLimit {
++                            cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
++                            path: path.to_string(),
++                            bytes: new_len,
++                        });
++                    }
++                    content.extend_from_slice(buf);
++                    buf.len()
++                }
++            };
++            if consumed == 0 {
++                break;
++            }
++            reader.consume(consumed);
+         }
+-        Self::check_new_entry(path, cache.len())?;
++        String::from_utf8(content).map_err(|e| TemplateError::Io {
 +            path: path.to_string(),
-+            source,
-+        };
-+        let file = fs::File::open(path).map_err(map_io)?;
-+        let mut content = String::new();
-+        file.take(MAX_TEMPLATE_FILE_BYTES + 1)
-+            .read_to_string(&mut content)
-+            .map_err(map_io)?;
-+        let len = content.len() as u64;
-+        if len > MAX_TEMPLATE_FILE_BYTES {
-+            return Err(TemplateError::FileTooLarge {
-+                path: path.to_string(),
-+                len,
-+                limit: MAX_TEMPLATE_FILE_BYTES,
-+            });
++            source: io::Error::new(io::ErrorKind::InvalidData, e),
++        })
++    }
+ 
+-        let content = fs::read_to_string(path)
+-            .map_err(|e| anyhow::anyhow!("failed to read file '{}': {}", path, e))?;
++    /// Insert under the write lock after a streamed load, re-checking the
++    /// caps against current accounting. Returns the already-cached entry
++    /// when another loader inserted the same path first; in that case this
++    /// load's charge is discarded and never added, so nothing double-counts.
++    fn insert_lines(
++        &self,
++        path: &str,
++        lines: Arc<Vec<String>>,
++    ) -> Result<Arc<Vec<String>>, TemplateError> {
++        let actual = Self::lines_charge(&lines);
++        let mut inner = self.inner.write();
++        if let Some(cached) = inner.lines.get(path) {
++            return Ok(Arc::clone(cached));
 +        }
++        Self::check_insert(&inner, path, actual)?;
++        inner.total_bytes = inner.total_bytes.saturating_add(actual);
++        inner.lines.insert(path.to_string(), Arc::clone(&lines));
++        Ok(lines)
++    }
+ 
+-        let lines: Vec<String> = content
+-            .lines()
+-            .filter(|l| !l.trim().is_empty())
+-            .map(String::from)
+-            .collect();
++    fn insert_raw(&self, path: &str, content: Arc<str>) -> Result<Arc<str>, TemplateError> {
++        let actual = content.len() as u64;
++        let mut inner = self.inner.write();
++        if let Some(cached) = inner.raw.get(path) {
++            return Ok(Arc::clone(cached));
++        }
++        Self::check_insert(&inner, path, actual)?;
++        inner.total_bytes = inner.total_bytes.saturating_add(actual);
++        inner.raw.insert(path.to_string(), Arc::clone(&content));
 +        Ok(content)
 +    }
-+
+ 
+-        cache.insert(path.to_string(), lines.clone());
+-        Ok(lines)
 +    /// Refuse a new entry that would break the shared entry cap or the
 +    /// shared aggregate byte cap. Called under the write lock at insert
 +    /// time, so the accounting cannot race another insertion.
@@ -4810,18 +5286,19 @@ index e0acf55..5598164 100644
 +                path: path.to_string(),
 +                bytes: entry_bytes,
 +            });
-         }
-         Ok(())
++        }
++        Ok(())
      }
  
-     /// Get lines from a file, loading from disk on first access.
--    pub fn get_lines(&self, path: &str) -> anyhow::Result<Vec<String>> {
+-    /// Get full file contents, loading from disk on first access.
+-    pub fn get_raw(&self, path: &str) -> anyhow::Result<String> {
 -        // Fast path: check read lock first.
++    /// Get lines from a file, loading from disk on first access.
 +    pub fn get_lines(&self, path: &str) -> Result<Arc<Vec<String>>, TemplateError> {
          {
--            let cache = self.line_cache.read();
--            if let Some(lines) = cache.get(path) {
--                return Ok(lines.clone());
+-            let cache = self.raw_cache.read();
+-            if let Some(content) = cache.get(path) {
+-                return Ok(content.clone());
 +            let inner = self.inner.read();
 +            if let Some(lines) = inner.lines.get(path) {
 +                return Ok(Arc::clone(lines));
@@ -4829,10 +5306,10 @@ index e0acf55..5598164 100644
          }
  
 -        // Slow path: acquire write lock and load.
--        let mut cache = self.line_cache.write();
+-        let mut cache = self.raw_cache.write();
 -        // Double-check after acquiring write lock.
--        if let Some(lines) = cache.get(path) {
--            return Ok(lines.clone());
+-        if let Some(content) = cache.get(path) {
+-            return Ok(content.clone());
 +        // Slow path, serialised: at most one miss materialises a file at a
 +        // time. `inner` is not held during IO; only `load_lock` is.
 +        let _load = self.load_lock.lock();
@@ -4844,102 +5321,53 @@ index e0acf55..5598164 100644
 +            }
          }
 -        Self::check_new_entry(path, cache.len())?;
--
++        Self::metadata_len(path)?;
++        let remaining = self.remaining_budget(path)?;
++        let lines = Arc::new(Self::load_lines(path, remaining)?);
++        self.insert_lines(path, lines)
++    }
+ 
 -        let content = fs::read_to_string(path)
 -            .map_err(|e| anyhow::anyhow!("failed to read file '{}': {}", path, e))?;
--
--        let lines: Vec<String> = content
-+        let reserved = Self::lines_reserve(Self::metadata_len(path)?);
-+        self.reserve(path, reserved)?;
-+        let content = match Self::read_bounded(path) {
-+            Ok(content) => content,
-+            Err(e) => {
-+                self.release_reservation(reserved);
-+                return Err(e);
-+            }
-+        };
-+        let mut collected: Vec<String> = content
-             .lines()
-             .filter(|l| !l.trim().is_empty())
-             .map(String::from)
-             .collect();
-+        collected.shrink_to_fit();
-+        let lines: Arc<Vec<String>> = Arc::new(collected);
-+        let actual = Self::lines_charge(&lines);
- 
--        cache.insert(path.to_string(), lines.clone());
-+        let mut inner = self.inner.write();
-+        if let Some(cached) = inner.lines.get(path) {
-+            let cached = Arc::clone(cached);
-+            inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-+            return Ok(cached);
-+        }
-+        Self::settle_reservation(&mut inner, path, reserved, actual)?;
-+        inner.lines.insert(path.to_string(), Arc::clone(&lines));
-         Ok(lines)
-     }
- 
-     /// Get full file contents, loading from disk on first access.
--    pub fn get_raw(&self, path: &str) -> anyhow::Result<String> {
--        // Fast path: check read lock first.
++    /// Get full file contents, loading from disk on first access.
 +    pub fn get_raw(&self, path: &str) -> Result<Arc<str>, TemplateError> {
-         {
--            let cache = self.raw_cache.read();
--            if let Some(content) = cache.get(path) {
--                return Ok(content.clone());
++        {
 +            let inner = self.inner.read();
 +            if let Some(content) = inner.raw.get(path) {
 +                return Ok(Arc::clone(content));
-             }
-         }
++            }
++        }
  
--        // Slow path: acquire write lock and load.
--        let mut cache = self.raw_cache.write();
--        // Double-check after acquiring write lock.
--        if let Some(content) = cache.get(path) {
--            return Ok(content.clone());
+-        cache.insert(path.to_string(), content.clone());
+-        Ok(content)
 +        let _load = self.load_lock.lock();
 +        {
 +            let inner = self.inner.read();
 +            if let Some(content) = inner.raw.get(path) {
 +                return Ok(Arc::clone(content));
 +            }
-         }
--        Self::check_new_entry(path, cache.len())?;
--
--        let content = fs::read_to_string(path)
--            .map_err(|e| anyhow::anyhow!("failed to read file '{}': {}", path, e))?;
-+        // Raw reservation is the metadata length itself: the honest charge
-+        // of an `Arc<str>` is its byte length.
-+        let reserved = Self::metadata_len(path)?;
-+        self.reserve(path, reserved)?;
-+        let content: Arc<str> = match Self::read_bounded(path) {
-+            Ok(content) => content.into(),
-+            Err(e) => {
-+                self.release_reservation(reserved);
-+                return Err(e);
-+            }
-+        };
-+        let actual = content.len() as u64;
- 
--        cache.insert(path.to_string(), content.clone());
-+        let mut inner = self.inner.write();
-+        if let Some(cached) = inner.raw.get(path) {
-+            let cached = Arc::clone(cached);
-+            inner.total_bytes = inner.total_bytes.saturating_sub(reserved);
-+            return Ok(cached);
 +        }
-+        Self::settle_reservation(&mut inner, path, reserved, actual)?;
-+        inner.raw.insert(path.to_string(), Arc::clone(&content));
-         Ok(content)
++        let hint_len = Self::metadata_len(path)?;
++        let remaining = self.remaining_budget(path)?;
++        let content: Arc<str> = Self::load_raw(path, remaining, hint_len)?.into();
++        self.insert_raw(path, content)
      }
  
-@@ -105,8 +291,10 @@ impl FileCache {
+     /// Check if a file exists on disk.
+@@ -104,9 +355,18 @@ impl FileCache {
+     }
  
      /// Clear all cached files.
++    ///
++    /// Takes `load_lock` before the inner write lock (the same order every
++    /// loader takes them). A load in flight therefore finishes its insert
++    /// before the clear runs and is emptied by it; a load that starts after
++    /// the clear reads fresh content. No cleared entry can be resurrected
++    /// by an in-flight load.
      pub fn clear(&self) {
 -        self.line_cache.write().clear();
 -        self.raw_cache.write().clear();
++        let _load = self.load_lock.lock();
 +        let mut inner = self.inner.write();
 +        inner.lines.clear();
 +        inner.raw.clear();
@@ -4947,7 +5375,7 @@ index e0acf55..5598164 100644
      }
  }
  
-@@ -161,12 +349,68 @@ mod tests {
+@@ -161,12 +421,71 @@ mod tests {
          fs::write(&path, "value").expect("write fixture");
          let cache = FileCache::new();
          for _ in 0..2 {
@@ -4995,9 +5423,10 @@ index e0acf55..5598164 100644
 +        let dir = tempfile::tempdir().expect("temp dir");
 +
 +        // 2,000,000 one-character lines: 4 MiB of payload, but an honest
-+        // charge of roughly 65 bytes per line (Vec slot + String overhead +
-+        // slack + capacity) — about 130 MB against a 64 MiB aggregate cap.
-+        // A payload-only charge of 2,000,000 bytes would wrongly admit it.
++        // charge of 2 * size_of::<String>() (48) + 16 slack + max(1, 24)
++        // = 88 bytes per line — about 176 MB against a 64 MiB aggregate
++        // cap. A payload-only charge of 2,000,000 bytes would wrongly
++        // admit it.
 +        let over_path = dir.path().join("many-short-lines.txt");
 +        fs::write(&over_path, "a\n".repeat(2_000_000)).expect("write fixture");
 +        let over_cache = FileCache::new();
@@ -5009,10 +5438,12 @@ index e0acf55..5598164 100644
 +            "the refusal must name the aggregate byte bound: {err}"
 +        );
 +
-+        // Just under: 1,000,000 one-character lines charge 65,000,000 bytes
-+        // honestly, and the worst-case reservation for this content is
-+        // 66,000,000 bytes, both under the 67,108,864-byte cap.
-+        let under_count = 1_000_000usize;
++        // Just under the new boundary: 750,000 one-character lines charge
++        // 88 bytes each (66,000,000 bytes honestly), under the
++        // 67,108,864-byte cap (admission ceiling: 67,108,864 / 88 =
++        // ~762,600 lines; 1,000,000 lines at 88 MB is now refused), and
++        // the streamed charge admits them.
++        let under_count = 750_000usize;
 +        let under_path = dir.path().join("just-under.txt");
 +        fs::write(&under_path, "a\n".repeat(under_count)).expect("write fixture");
 +        let under_cache = FileCache::new();
@@ -5023,10 +5454,10 @@ index e0acf55..5598164 100644
 +    }
  }
 diff --git a/src/templates/engine.rs b/src/templates/engine.rs
-index 2e94864..e9714dd 100644
+index 2e94864..78e3ab9 100644
 --- a/src/templates/engine.rs
 +++ b/src/templates/engine.rs
-@@ -1,16 +1,65 @@
+@@ -1,15 +1,100 @@
  use minijinja::Environment;
  use parking_lot::RwLock;
  use rand::Rng;
@@ -5040,9 +5471,30 @@ index 2e94864..e9714dd 100644
 +use crate::core::constants::MAX_COMPILED_TEMPLATES;
 +use crate::core::error::TemplateError;
  
- /// Pre-parsed template ready for execution.
- pub type ParsedTemplate = Arc<String>;
- 
+-/// Pre-parsed template ready for execution.
+-pub type ParsedTemplate = Arc<String>;
++/// A template registered by caller-chosen name via [`TemplateEngine::parse`].
++///
++/// Stores the name it is registered under in the parsing engine (plus the
++/// processed source and that engine's identity), so `execute` renders by
++/// name directly instead of re-registering the source under a generated
++/// `__compiled_N` name on every call. On a foreign engine the name is
++/// never trusted (it may name a different template there); the source is
++/// compiled once into that engine instead, mirroring [`CompiledTemplate`].
++#[derive(Debug, Clone)]
++pub struct ParsedTemplate {
++    name: Arc<str>,
++    source: Arc<str>,
++    engine_id: u64,
++}
++
++impl ParsedTemplate {
++    /// The name this template is registered under in its parsing engine.
++    pub fn name(&self) -> &str {
++        &self.name
++    }
++}
++
 +/// Next per-engine identity, handed out once at `TemplateEngine::new`.
 +static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 +
@@ -5089,10 +5541,26 @@ index 2e94864..e9714dd 100644
 +    }
 +}
 +
++/// Which file-cache map a literal template-file argument preloads into.
++#[derive(Debug, Clone, Copy)]
++enum LiteralFileKind {
++    /// `random_line("...")` preloads through `get_lines`.
++    Lines,
++    /// `read_file("...")` preloads through `get_raw`.
++    Raw,
++}
++
++/// One literal `read_file` / `random_line` path found by scanning a
++/// compiled template's source.
++#[derive(Debug)]
++struct LiteralFileRef {
++    kind: LiteralFileKind,
++    path: String,
++}
+ 
  /// Template engine with custom functions and file caching.
  ///
- /// # Compilation happens once
-@@ -32,22 +81,29 @@ pub type ParsedTemplate = Arc<String>;
+@@ -32,22 +117,42 @@ pub type ParsedTemplate = Arc<String>;
  /// - `{{ random_int(min, max) }}` — random integer in range [min, max)
  /// - `{{ uuid() }}` — generates a new UUID v4
  /// - `{{ user_id }}` — the current user ID, provided as a context variable
@@ -5101,9 +5569,10 @@ index 2e94864..e9714dd 100644
  /// - `{{ random_line(path) }}` — picks a random line from a file
  /// - `{{ read_file(path) }}` — reads entire file content
 +///
-+/// Go-style aliases with any inner whitespace (`{{userID}}`, `{{ userID }}`,
-+/// `{{uuid}}`, `{{ uuid }}`, `{{requestID}}`, `{{ requestID }}`) are
-+/// rewritten once, at compile time.
++/// Go-style aliases with any inner whitespace and optional
++/// whitespace-control dashes (`{{userID}}`, `{{ userID }}`,
++/// `{{- userID -}}`, `{{uuid}}`, `{{ uuid }}`,
++/// `{{requestID}}`, `{{ requestID }}`) are rewritten once, at compile time.
  pub struct TemplateEngine {
      file_cache: Arc<FileCache>,
      /// The single environment every template is compiled into.
@@ -5117,6 +5586,18 @@ index 2e94864..e9714dd 100644
 +    /// to the already-compiled template. The production request path stores
 +    /// a [`CompiledTemplate`] handle instead and never looks up by text.
 +    compiled: RwLock<HashMap<String, Arc<str>>>,
++    /// Raw (unpreprocessed) text -> the name it is registered under.
++    ///
++    /// `compiled` is keyed by *processed* text, so an alias form such as
++    /// `{{- userID -}}` never probes hit there and would pay preprocess
++    /// per `execute_str` call. This parallel map, capped at
++    /// `MAX_COMPILED_TEMPLATES` entries (past the cap new mappings are
++    /// skipped and callers fall through to the preprocess path), lets
++    /// `execute_str` resolve a previously seen raw text directly.
++    raw_names: RwLock<HashMap<String, Arc<str>>>,
++    /// `execute_str` raw-map hits. A test seam proving the alias fast
++    /// path is taken, instead of merely producing identical output.
++    raw_hits: AtomicU64,
      /// Source templates registered by `parse`, by caller-chosen name.
      templates: RwLock<HashMap<String, ParsedTemplate>>,
      /// Disambiguates generated template names.
@@ -5126,8 +5607,12 @@ index 2e94864..e9714dd 100644
  }
  
  impl TemplateEngine {
-@@ -62,62 +118,129 @@ impl TemplateEngine {
+@@ -60,64 +165,202 @@ impl TemplateEngine {
+             file_cache,
+             env: RwLock::new(env),
              compiled: RwLock::new(HashMap::new()),
++            raw_names: RwLock::new(HashMap::new()),
++            raw_hits: AtomicU64::new(0),
              templates: RwLock::new(HashMap::new()),
              next_id: AtomicU64::new(0),
 +            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
@@ -5142,16 +5627,81 @@ index 2e94864..e9714dd 100644
 +    /// Broken syntax and literal `random_int(min >= max)` /
 +    /// `random_choice([])` fail here, at startup, never at first render.
 +    /// Non-literal arguments cannot be judged here; the functions
-+    /// themselves return explicit render errors for those.
++    /// themselves return explicit render errors for those. Expression
++    /// (`random_int(5, 5+0)`) and variable (`random_int(a, a)`) arguments
++    /// are likewise left to the render-time function errors.
 +    pub fn compile(&self, raw: &str) -> Result<CompiledTemplate, TemplateError> {
 +        let processed = Self::preprocess(raw);
-+        Self::validate_literals(&processed)?;
-+        let name = self.compile_once(&processed)?;
++        let name = self.compile_name(&processed)?;
++        self.remember_raw(raw, &name);
 +        Ok(CompiledTemplate {
 +            source: Arc::from(processed.as_ref()),
 +            name,
 +            engine_id: self.engine_id,
 +        })
++    }
++
++    /// Name of the already-registered template for `processed`, or validate
++    /// literal arguments and compile it once. Already-compiled text skips
++    /// the literal scan: it passed that scan when first compiled.
++    fn compile_name(&self, processed: &str) -> Result<Arc<str>, TemplateError> {
++        if let Some(name) = self.compiled.read().get(processed) {
++            return Ok(Arc::clone(name));
++        }
++        Self::validate_literals(processed)?;
++        self.compile_once(processed)
++    }
++
++    /// Record a raw-text -> registered-name mapping for `execute_str`.
++    ///
++    /// Bounded at `MAX_COMPILED_TEMPLATES` total entries: past the cap a
++    /// new mapping is skipped and later calls fall through to the
++    /// preprocess path (which still hits `compiled` by processed text).
++    /// An existing mapping is never replaced: preprocessing is
++    /// deterministic, so one raw text always maps to one name.
++    fn remember_raw(&self, raw: &str, name: &Arc<str>) {
++        let mut names = self.raw_names.write();
++        if names.len() >= MAX_COMPILED_TEMPLATES && !names.contains_key(raw) {
++            return;
++        }
++        names
++            .entry(raw.to_string())
++            .or_insert_with(|| Arc::clone(name));
++    }
++
++    /// How many `execute_str` calls resolved through the raw->name map.
++    ///
++    /// A test seam: alias forms (`{{- userID -}}`) produce identical
++    /// output through the preprocess path, so only this counter proves
++    /// the fast path — no preprocess, validation, or allocation — ran.
++    #[cfg(test)]
++    pub(crate) fn execute_str_raw_hit_count(&self) -> u64 {
++        self.raw_hits.load(Ordering::Relaxed)
++    }
++
++    /// Load every literal file path named by `read_file("...")` /
++    /// `random_line("...")` in `template` through this engine's file
++    /// cache, once, at construction time.
++    ///
++    /// A missing or unreadable literal file is a construction error here,
++    /// never a per-request render failure mid-run. Only a plain
++    /// string-literal single argument counts; a dynamic argument (a
++    /// variable, an expression, a concatenation) keeps its render-time
++    /// behaviour, because its path may be built per request. Rendering
++    /// itself is unchanged: the render-time functions hit the cache this
++    /// preload filled.
++    pub fn preload_literal_files(&self, template: &CompiledTemplate) -> Result<(), TemplateError> {
++        for file_ref in Self::literal_file_refs(&template.source) {
++            match file_ref.kind {
++                LiteralFileKind::Lines => {
++                    self.file_cache.get_lines(&file_ref.path)?;
++                }
++                LiteralFileKind::Raw => {
++                    self.file_cache.get_raw(&file_ref.path)?;
++                }
++            }
++        }
++        Ok(())
 +    }
 +
 +    /// Render by registered name, falling back to compile-once by source
@@ -5267,23 +5817,30 @@ index 2e94864..e9714dd 100644
 +                message: e.to_string(),
 +            })?;
  
-         let tpl = Arc::new(processed);
+-        let tpl = Arc::new(processed);
 -        self.templates
 -            .write()
 -            .insert(name.to_string(), Arc::clone(&tpl));
-+        templates.insert(name.to_string(), Arc::clone(&tpl));
++        let tpl = ParsedTemplate {
++            name: Arc::from(name),
++            source: Arc::from(processed.as_str()),
++            engine_id: self.engine_id,
++        };
++        templates.insert(name.to_string(), tpl.clone());
          Ok(tpl)
      }
  
-@@ -125,25 +248,27 @@ impl TemplateEngine {
+@@ -125,24 +368,70 @@ impl TemplateEngine {
      /// Note: only `user_id` is passed as a variable; `uuid` is always produced
      /// by the `uuid()` function, so passing it here would shadow the function
      /// with a string.
 +    ///
-+    /// Retained public API delegates to the one compile+render path, so a
-+    /// hand-built `ParsedTemplate` gets the same alias rewriting and literal
-+    /// validation as every other entry point. The runner itself renders
-+    /// precompiled [`CompiledTemplate`] handles and never calls this.
++    /// Renders by the name `parse` registered the template under, so no
++    /// second generated registration is made per execute. On a foreign
++    /// engine the name is never trusted; the stored source (already
++    /// preprocessed and validated by `parse` on its own engine) is
++    /// compiled once there instead. The runner itself renders precompiled
++    /// [`CompiledTemplate`] handles and never calls this.
      pub fn execute(
          &self,
          template: &ParsedTemplate,
@@ -5292,7 +5849,29 @@ index 2e94864..e9714dd 100644
 -        let name = self.compile_once(template.as_str())?;
 -        self.render_named(&name, ctx)
 +    ) -> Result<String, TemplateError> {
-+        self.compile(template.as_str())?.render(self, ctx)
++        if template.engine_id == self.engine_id {
++            // `parse` allows replacing a name, so a stale handle's name
++            // may now point at different source in the environment.
++            // Trust the name only while the registry entry for it still
++            // carries this handle's source; on mismatch (or absence)
++            // compile the handle's own source once instead of silently
++            // rendering the replacement text.
++            let current = self
++                .templates
++                .read()
++                .get(template.name.as_ref())
++                .map(|entry| entry.source == template.source)
++                .unwrap_or(false);
++            if current {
++                self.render_named(&template.name, ctx)
++            } else {
++                let name = self.compile_once(&template.source)?;
++                self.render_named(&name, ctx)
++            }
++        } else {
++            let name = self.compile_once(&template.source)?;
++            self.render_named(&name, ctx)
++        }
      }
  
      /// Execute a template string directly (convenience method).
@@ -5302,19 +5881,36 @@ index 2e94864..e9714dd 100644
 -    /// not compile. Identical text resolves to the same already-compiled
 -    /// template after the first call.
 -    pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> anyhow::Result<String> {
--        let processed = Self::preprocess(text);
--        let name = self.compile_once(&processed)?;
--        self.render_named(&name, ctx)
 +    /// Retained public API for benches, examples, and embedders outside the
-+    /// runner; it delegates to [`compile`](Self::compile) plus render, the
-+    /// same single path the runner uses with precompiled handles. Prefer
-+    /// `compile` once and render many times on any hot path.
++    /// runner; it shares the one compile path with the runner. A raw-map
++    /// hit (`raw_names`, keyed by the text exactly as passed in) renders
++    /// by name directly: no preprocess, no re-validation, no source
++    /// allocation — this is also the path alias forms such as
++    /// `{{- userID -}}` take, since `compiled` is keyed by processed
++    /// text and would never match the raw alias. A processed-text hit in
++    /// `compiled` renders directly too. Only a miss runs preprocess,
++    /// literal validation, and compile-once, and records the raw mapping
++    /// for the next call (bounded; see `remember_raw`). Prefer `compile`
++    /// once and render many times on any hot path.
 +    pub fn execute_str(&self, text: &str, ctx: &TemplateContext) -> Result<String, TemplateError> {
-+        self.compile(text)?.render(self, ctx)
++        let raw_hit = self.raw_names.read().get(text).cloned();
++        if let Some(name) = raw_hit {
++            self.raw_hits.fetch_add(1, Ordering::Relaxed);
++            return self.render_named(&name, ctx);
++        }
++        let hit = self.compiled.read().get(text).cloned();
++        if let Some(name) = hit {
++            self.remember_raw(text, &name);
++            return self.render_named(&name, ctx);
++        }
+         let processed = Self::preprocess(text);
+-        let name = self.compile_once(&processed)?;
++        let name = self.compile_name(&processed)?;
++        self.remember_raw(text, &name);
+         self.render_named(&name, ctx)
      }
  
-     /// How many distinct templates have been compiled into the environment.
-@@ -166,32 +291,51 @@ impl TemplateEngine {
+@@ -166,32 +455,51 @@ impl TemplateEngine {
      fn register_functions(env: &mut Environment<'static>, file_cache: Arc<FileCache>) {
          let file_cache = Arc::clone(&file_cache);
  
@@ -5381,7 +5977,7 @@ index 2e94864..e9714dd 100644
                  }
                  let idx = rand::thread_rng().gen_range(0..lines.len());
                  Ok(lines[idx].clone())
-@@ -201,7 +345,7 @@ impl TemplateEngine {
+@@ -201,7 +509,7 @@ impl TemplateEngine {
          let fc2 = Arc::clone(&file_cache);
          env.add_function(
              "read_file",
@@ -5390,7 +5986,7 @@ index 2e94864..e9714dd 100644
                  fc2.get_raw(&path).map_err(template_file_error)
              },
          );
-@@ -212,15 +356,313 @@ impl TemplateEngine {
+@@ -212,15 +520,454 @@ impl TemplateEngine {
  
      /// Preprocess template text to support Go-style syntax.
      ///
@@ -5408,6 +6004,10 @@ index 2e94864..e9714dd 100644
 +    /// whitespace:
 +    /// - `{{ userID }}` → `{{ user_id }}`
 +    /// - `{{ uuid }}` / `{{ requestID }}` → `{{ uuid() }}`
++    ///
++    /// Whitespace-control dashes (`{{- userID -}}`) are recognised the
++    /// same way and preserved in the rewrite, so the surrounding
++    /// whitespace trimming still applies.
 +    ///
 +    /// Anything else (filters, calls like `uuid()`, string literals) is
 +    /// left verbatim. Returns a borrow when no alias is present, so the
@@ -5446,15 +6046,32 @@ index 2e94864..e9714dd 100644
 +                        break;
 +                    };
 +                    let end = start + 2 + end_rel;
-+                    let replacement = match input[start + 2..end].trim() {
-+                        "userID" => Some("{{ user_id }}"),
-+                        "uuid" | "requestID" => Some("{{ uuid() }}"),
-+                        _ => None,
++                    // Optional whitespace-control dashes and inner
++                    // whitespace around the alias are not part of the
++                    // alias; a matched rewrite preserves the dashes.
++                    let inner = input[start + 2..end].trim();
++                    let (lead_dash, inner) = match inner.strip_prefix('-') {
++                        Some(rest) => (true, rest.trim()),
++                        None => (false, inner),
 +                    };
++                    let (trail_dash, core) = match inner.strip_suffix('-') {
++                        Some(rest) => (true, rest.trim()),
++                        None => (false, inner),
++                    };
++                    let replacement = match core {
++                        "userID" => Some("user_id"),
++                        "uuid" | "requestID" => Some("uuid()"),
++                        _ => None,
++                    }
++                    .map(|expr| {
++                        let open = if lead_dash { "{{-" } else { "{{" };
++                        let close = if trail_dash { "-}}" } else { "}}" };
++                        format!("{open} {expr} {close}")
++                    });
 +                    if let Some(replacement) = replacement {
 +                        let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
 +                        buf.push_str(&input[copied_up_to..start]);
-+                        buf.push_str(replacement);
++                        buf.push_str(&replacement);
 +                        copied_up_to = end + 2;
 +                    }
 +                    search_from = end + 2;
@@ -5560,11 +6177,13 @@ index 2e94864..e9714dd 100644
 +                            None => break,
 +                        }
 +                    } else {
-+                        i = Self::scan_block(source, i + 2, *b"%}")?;
++                        let mut unused_refs = Vec::new();
++                        i = Self::scan_block(source, i + 2, *b"%}", &mut unused_refs)?;
 +                    }
 +                }
 +                b'{' => {
-+                    i = Self::scan_block(source, i + 2, *b"}}")?;
++                    let mut unused_refs = Vec::new();
++                    i = Self::scan_block(source, i + 2, *b"}}", &mut unused_refs)?;
 +                }
 +                _ => i += 1,
 +            }
@@ -5572,15 +6191,117 @@ index 2e94864..e9714dd 100644
 +        Ok(())
 +    }
 +
++    /// Collect the literal file arguments of `read_file("...")` and
++    /// `random_line("...")` calls in `source`, under the same block rules
++    /// as `validate_literals`: only inside `{{ ... }}` / `{% ... %}`
++    /// blocks, quoted strings and raw/comment contents are not judged,
++    /// and an identifier preceded by `.` or an identifier character is
++    /// not the global function.
++    fn literal_file_refs(source: &str) -> Vec<LiteralFileRef> {
++        let bytes = source.as_bytes();
++        let mut refs = Vec::new();
++        let mut i = 0usize;
++        while i < bytes.len() {
++            if bytes[i] != b'{' || i + 1 >= bytes.len() {
++                i += 1;
++                continue;
++            }
++            match bytes[i + 1] {
++                b'#' => match Self::find_subslice(bytes, b"#}", i + 2) {
++                    Some(end) => i = end + 2,
++                    None => break,
++                },
++                b'%' => {
++                    if let Some(after_raw) = Self::tag_keyword_end(bytes, i, b"raw") {
++                        match Self::find_endraw_end(bytes, after_raw) {
++                            Some(end) => i = end,
++                            None => break,
++                        }
++                    } else {
++                        match Self::scan_block(source, i + 2, *b"%}", &mut refs) {
++                            Ok(next) => i = next,
++                            // A degenerate literal elsewhere in the block
++                            // is a compile error already reported by
++                            // `validate_literals`; collection stops here.
++                            Err(_) => break,
++                        }
++                    }
++                }
++                b'{' => match Self::scan_block(source, i + 2, *b"}}", &mut refs) {
++                    Ok(next) => i = next,
++                    Err(_) => break,
++                },
++                _ => i += 1,
++            }
++        }
++        refs
++    }
++
++    /// The plain string-literal path of a call whose name ends at
++    /// `after_name`: `( <ws> '...' <ws> )` or the double-quoted form.
++    /// `None` means the argument is not a plain literal (a variable, an
++    /// expression, a concatenation, extra arguments), so the call keeps
++    /// its render-time behaviour. Simple escapes (`\n`, `\t`, `\r`,
++    /// `\\`, `\'`, `\"`) are decoded; any other escaped byte stands for
++    /// itself.
++    fn literal_string_arg(source: &str, after_name: usize) -> Option<String> {
++        let bytes = source.as_bytes();
++        let mut pos = Self::skip_inline_ws(bytes, after_name);
++        if pos >= bytes.len() || bytes[pos] != b'(' {
++            return None;
++        }
++        pos = Self::skip_inline_ws(bytes, pos + 1);
++        if pos >= bytes.len() || (bytes[pos] != b'\'' && bytes[pos] != b'"') {
++            return None;
++        }
++        let quote = bytes[pos];
++        let mut decoded: Vec<u8> = Vec::new();
++        let mut j = pos + 1;
++        let end = loop {
++            if j >= bytes.len() {
++                return None;
++            }
++            match bytes[j] {
++                b'\\' => {
++                    let escaped = *bytes.get(j + 1)?;
++                    decoded.push(match escaped {
++                        b'n' => b'\n',
++                        b't' => b'\t',
++                        b'r' => b'\r',
++                        other => other,
++                    });
++                    j += 2;
++                }
++                b if b == quote => break j,
++                b => {
++                    decoded.push(b);
++                    j += 1;
++                }
++            }
++        };
++        let after = Self::skip_inline_ws(bytes, end + 1);
++        if after >= bytes.len() || bytes[after] != b')' {
++            return None;
++        }
++        String::from_utf8(decoded).ok()
++    }
++
 +    /// Scan one `{{ ... }}` / `{% ... %}` block starting at `start`, judging
-+    /// literal `random_int` / `random_choice` calls. Returns the index just
-+    /// past the closing delimiter (or the end of input if unterminated, in
-+    /// which case the template parse in `compile_once` reports the error).
++    /// literal `random_int` / `random_choice` calls and collecting literal
++    /// `read_file` / `random_line` path arguments into `refs`. Returns the
++    /// index just past the closing delimiter (or the end of input if
++    /// unterminated, in which case the template parse in `compile_once`
++    /// reports the error).
 +    ///
 +    /// An identifier preceded by `.` or an identifier character is not the
 +    /// global function (e.g. `ns.random_int(...)` method-style or glued
 +    /// text), so it is not judged here.
-+    fn scan_block(source: &str, mut i: usize, delim: [u8; 2]) -> Result<usize, TemplateError> {
++    fn scan_block(
++        source: &str,
++        mut i: usize,
++        delim: [u8; 2],
++        refs: &mut Vec<LiteralFileRef>,
++    ) -> Result<usize, TemplateError> {
 +        let bytes = source.as_bytes();
 +        let mut quote: Option<u8> = None;
 +        while i < bytes.len() {
@@ -5616,6 +6337,22 @@ index 2e94864..e9714dd 100644
 +                    match &source[start..i] {
 +                        "random_int" => Self::check_random_int_literal(bytes, i)?,
 +                        "random_choice" => Self::check_random_choice_literal(bytes, i)?,
++                        "read_file" => {
++                            if let Some(path) = Self::literal_string_arg(source, i) {
++                                refs.push(LiteralFileRef {
++                                    kind: LiteralFileKind::Raw,
++                                    path,
++                                });
++                            }
++                        }
++                        "random_line" => {
++                            if let Some(path) = Self::literal_string_arg(source, i) {
++                                refs.push(LiteralFileRef {
++                                    kind: LiteralFileKind::Lines,
++                                    path,
++                                });
++                            }
++                        }
 +                        _ => {}
 +                    }
 +                }
@@ -5713,7 +6450,7 @@ index 2e94864..e9714dd 100644
      }
  }
  
-@@ -234,7 +676,7 @@ impl Default for TemplateEngine {
+@@ -234,7 +981,7 @@ impl Default for TemplateEngine {
  ///
  /// Swallowing it would send a body missing its data while the run reports a
  /// clean result — the silent-fallback class the style guide forbids.
@@ -5722,7 +6459,7 @@ index 2e94864..e9714dd 100644
      minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
  }
  
-@@ -262,6 +704,95 @@ mod tests {
+@@ -262,6 +1009,225 @@ mod tests {
          );
      }
  
@@ -5738,6 +6475,136 @@ index 2e94864..e9714dd 100644
 +            .render(&engine, &ctx)
 +            .expect("render uuid alias");
 +        assert_eq!(by_uuid.len(), 36, "uuid alias renders a uuid: {by_uuid}");
++    }
++
++    #[test]
++    fn whitespace_control_aliases_compile_and_render() {
++        let engine = TemplateEngine::new();
++        let ctx = TemplateContext::new("user-9".to_string());
++
++        let by_id = engine
++            .compile("a  {{- userID -}}  b")
++            .expect("compile dashed userID alias")
++            .render(&engine, &ctx)
++            .expect("render dashed userID alias");
++        assert_eq!(
++            by_id, "auser-9b",
++            "dashes keep trimming the surrounding whitespace"
++        );
++
++        for text in [
++            "{{- uuid -}}",
++            "{{-  uuid\t-}}",
++            "{{- requestID -}}",
++            "{{-requestID-}}",
++        ] {
++            let rendered = engine
++                .compile(text)
++                .expect("compile dashed uuid alias")
++                .render(&engine, &ctx)
++                .expect("render dashed uuid alias");
++            assert_eq!(rendered.len(), 36, "{text} renders a uuid: {rendered}");
++        }
++    }
++
++    #[test]
++    fn repeated_execute_str_and_parsed_execute_do_not_recompile() {
++        let engine = TemplateEngine::new();
++        let ctx = TemplateContext::new("user-1".to_string());
++        engine
++            .execute_str("{{- userID -}}", &ctx)
++            .expect("first render");
++        let compiled = engine.compiled_template_count();
++        // The alias form never keys `compiled` (processed text), so
++        // identical output alone cannot prove the fast path. The raw-hit
++        // counter is the observable: after the first (miss) render, every
++        // repeat must resolve through the raw->name map.
++        let hits_before = engine.execute_str_raw_hit_count();
++        for _ in 0..100 {
++            assert_eq!(
++                engine
++                    .execute_str("{{- userID -}}", &ctx)
++                    .expect("cached render"),
++                "user-1"
++            );
++        }
++        assert_eq!(
++            engine.execute_str_raw_hit_count() - hits_before,
++            100,
++            "every repeat of the alias form must hit the raw->name fast path"
++        );
++        assert_eq!(engine.compiled_template_count(), compiled);
++
++        let parsed = engine.parse("greeting", "id={{ userID }}").expect("parse");
++        assert_eq!(parsed.name(), "greeting");
++        let before = engine.compiled_template_count();
++        for _ in 0..10 {
++            assert_eq!(
++                engine.execute(&parsed, &ctx).expect("execute parsed"),
++                "id=user-1"
++            );
++        }
++        assert_eq!(
++            engine.compiled_template_count(),
++            before,
++            "execute(parsed) renders by registered name, never re-registers"
++        );
++    }
++
++    /// `parse` may replace a name; the earlier handle must still render
++    /// its own source, never the replacement registered under its name.
++    #[test]
++    fn a_stale_parsed_handle_renders_its_own_source_after_name_replacement() {
++        let engine = TemplateEngine::new();
++        let ctx = TemplateContext::new("user-1".to_string());
++
++        let handle_a = engine
++            .parse("greeting", "A:{{ user_id }}")
++            .expect("parse A");
++        let handle_b = engine
++            .parse("greeting", "B:{{ user_id }}")
++            .expect("re-parse replaces the name");
++
++        assert_eq!(
++            engine
++                .execute(&handle_a, &ctx)
++                .expect("execute stale handle"),
++            "A:user-1",
++            "a stale handle renders its own source, not the replacement"
++        );
++        assert_eq!(
++            engine
++                .execute(&handle_b, &ctx)
++                .expect("execute current handle"),
++            "B:user-1"
++        );
++    }
++
++    #[test]
++    fn expression_and_variable_random_int_args_fail_at_render_not_compile() {
++        let engine = TemplateEngine::new();
++        let ctx = TemplateContext::new("user-9".to_string());
++        let expr = engine
++            .compile("{{ random_int(5, 5+0) }}")
++            .expect("expression args are not judged at compile");
++        assert!(
++            expr.render(&engine, &ctx).is_err(),
++            "degenerate expression range fails at render"
++        );
++        let var = engine
++            .compile("{% set a = 5 %}{{ random_int(a, a) }}")
++            .expect("variable args are not judged at compile");
++        assert!(
++            var.render(&engine, &ctx).is_err(),
++            "degenerate variable range fails at render"
++        );
++        // A valid whitespace-control form is not falsely rejected.
++        let dashed = engine
++            .compile("{{- random_int(1, 5) -}}")
++            .expect("valid dashed call compiles")
++            .render(&engine, &ctx)
++            .expect("valid dashed call renders");
++        assert_eq!(dashed.len(), 1, "renders one digit: {dashed}");
 +    }
 +
 +    #[test]
@@ -5829,7 +6696,7 @@ index deb000b..87f8597 100644
 -pub use engine::TemplateEngine;
 +pub use engine::{CompiledTemplate, TemplateEngine};
 diff --git a/src/tui/app.rs b/src/tui/app.rs
-index e5b688a..3060ff5 100644
+index e5b688a..5a2fa79 100644
 --- a/src/tui/app.rs
 +++ b/src/tui/app.rs
 @@ -8,9 +8,11 @@ use tokio_util::sync::CancellationToken;
@@ -5840,12 +6707,24 @@ index e5b688a..3060ff5 100644
 +use crate::core::config::{Config, Mode};
 +use crate::core::error::RunnerError;
  use crate::core::snapshot::StatsSnapshot;
- use crate::runner::RunController;
+-use crate::runner::RunController;
 +use crate::runner::controller::ShutdownSignals;
++use crate::runner::{RunController, RunStats};
  use crate::tui::views::helpers::vertical_chunks;
  use crate::tui::views::{DashboardView, RunnerView};
  
-@@ -39,11 +41,15 @@ impl App {
+@@ -31,6 +33,10 @@ pub struct App {
+     /// Owns the actual load run. The dashboard used to render "RUNNING" with
+     /// no traffic behind it because the engine was constructed and dropped.
+     pub controller: RunController,
++    /// Finished-with-error outcome of the last run, when it failed.
++    /// `check_completion` fills this from the controller; `run_tui`
++    /// returns it as an error so the process exits nonzero.
++    pub run_failure: Option<String>,
+     pub width: u16,
+     pub height: u16,
+ }
+@@ -39,11 +45,15 @@ impl App {
      pub fn new(cfg: Config) -> Self {
          let theme = Theme::default();
          let runner_view = RunnerView::new(cfg.clone());
@@ -5862,7 +6741,15 @@ index e5b688a..3060ff5 100644
              format!("{:?}", cfg.mode).to_lowercase(),
          );
          Self {
-@@ -76,15 +82,6 @@ impl App {
+@@ -55,6 +65,7 @@ impl App {
+             run_active: false,
+             draining: false,
+             controller: RunController::new(),
++            run_failure: None,
+             width: 80,
+             height: 24,
+         }
+@@ -76,15 +87,6 @@ impl App {
                  self.stop_run();
                  return false;
              }
@@ -5878,7 +6765,7 @@ index e5b688a..3060ff5 100644
              (_, KeyCode::Tab) if self.view == AppView::Dashboard => {
                  self.view = AppView::Runner;
                  return false;
-@@ -104,50 +101,40 @@ impl App {
+@@ -104,50 +106,42 @@ impl App {
              _ => {}
          }
  
@@ -5952,6 +6839,8 @@ index e5b688a..3060ff5 100644
 +            Ok(()) => {
 +                self.run_active = true;
 +                self.draining = false;
++                // A previous run's failure must not poison this run's exit.
++                self.run_failure = None;
 +                self.dash_view.refresh_from_config(&refresh);
 +                self.status_msg = None;
 +                self.view = AppView::Dashboard;
@@ -5961,7 +6850,73 @@ index e5b688a..3060ff5 100644
              }
          }
      }
-@@ -261,7 +248,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
+@@ -169,22 +163,49 @@ impl App {
+         if self.run_active && !self.draining {
+             let elapsed = self.dash_view.start_time.elapsed();
+             if elapsed >= self.dash_view.duration {
++                // Natural expiry only observes the drain (B3): the engine
++                // stops dispatch itself and finishes in-flight requests.
++                // controller.stop() is reserved for explicit Ctrl+S / quit /
++                // signal, where the operator asked for a prompt stop.
+                 self.draining = true;
+-                self.controller.stop();
+                 self.dash_view.status = String::from("DRAINING");
+                 self.status_msg = Some("Draining: waiting for in-flight requests...".to_string());
+             }
+         }
+ 
+-        // FINISHED is decided by the run task completing, not by an in-flight
+-        // count reaching zero. `inflight` is admitted at dispatch, so it can
+-        // read 0 during a ramp before any request is admitted, which would
+-        // report a finished run that has not started.
+-        if self.draining && !self.controller.is_running() {
++        self.check_completion();
++    }
++
++    /// Transition an ended run to FINISHED. Returns true on the transition.
++    ///
++    /// FINISHED is decided by the run task completing, not by an in-flight
++    /// count reaching zero. `inflight` is admitted at dispatch, so it can
++    /// read 0 during a ramp before any request is admitted, which would
++    /// report a finished run that has not started.
++    ///
++    /// The loop calls this every tick, not only when a snapshot arrives
++    /// (B4): the run can finish between snapshot ticks, and no further
++    /// snapshot is produced after that, so a poll-only check wedges the
++    /// dashboard in DRAINING. `render` calls it too, so a frame can never
++    /// be drawn from the wedged state.
++    pub fn check_completion(&mut self) -> bool {
++        if self.run_active && !self.controller.is_running() {
+             self.run_active = false;
+             self.draining = false;
+-            self.dash_view.status = String::from("FINISHED");
+-            self.status_msg = Some("Test completed.".to_string());
++            if let Some(failure) = self.controller.take_failure() {
++                // A panicked run task is a failure, not a completion:
++                // neither FINISHED nor "Test completed." may hide it.
++                self.dash_view.status = String::from("FAILED");
++                self.status_msg = Some(format!("Test failed: {failure}"));
++                self.run_failure = Some(failure);
++            } else {
++                self.dash_view.status = String::from("FINISHED");
++                self.status_msg = Some("Test completed.".to_string());
++                self.run_failure = None;
++            }
++            true
++        } else {
++            false
+         }
+     }
+ 
+@@ -196,6 +217,7 @@ impl App {
+     }
+ 
+     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
++        self.check_completion();
+         self.width = area.width;
+         self.height = area.height;
+         self.runner_view.resize(area.width, area.height);
+@@ -261,7 +283,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
          .collect();
  
      let left = Span::styled(
@@ -5970,7 +6925,7 @@ index e5b688a..3060ff5 100644
          Style::default()
              .fg(theme.primary)
              .add_modifier(Modifier::BOLD),
-@@ -280,18 +267,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
+@@ -280,18 +302,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
  fn render_help_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &str) {
      let bindings: Vec<(&str, &str)> = if active_tab == "Config" {
          vec![
@@ -5993,12 +6948,30 @@ index e5b688a..3060ff5 100644
          ]
      };
  
-@@ -355,7 +342,11 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
+@@ -353,9 +375,27 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
+     frame.render_widget(para, popup_area);
+ }
  
- pub async fn run_tui(
-     cfg: Config,
+-pub async fn run_tui(
+-    cfg: Config,
 -) -> anyhow::Result<Option<std::sync::Arc<crate::runner::RunStats>>> {
-+) -> Result<Option<std::sync::Arc<crate::runner::RunStats>>, RunnerError> {
++/// What a TUI session produced, carried back to the CLI shell (B7).
++///
++/// `stats` is the run's counters handle when a run happened, so the shell
++/// can export reports through the same path headless uses. `signalled`
++/// marks a drained exit the operator interrupted (process signal or
++/// Ctrl+C key): the shell exports the partial results, then reports the
++/// SignalShutdown marker (exit 130), mirroring headless. A force-quit
++/// during drain does not come back this way: it returns the
++/// `RunnerError::SignalShutdown` error directly, with no export attempt,
++/// because the run never drained and the terminal restoration outranks
++/// the report.
++pub struct TuiRunOutcome {
++    pub stats: Option<std::sync::Arc<RunStats>>,
++    pub signalled: bool,
++}
++
++pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
 +    // Register the process-signal streams eagerly, before the terminal is
 +    // taken over: on Unix, `signal()` installs the handler at creation, so a
 +    // SIGINT/SIGTERM landing during guard entry is captured, not fatal.
@@ -6006,7 +6979,7 @@ index e5b688a..3060ff5 100644
      // The guard owns raw mode, the alternate screen, and mouse capture. It is
      // dropped on every exit path, including `?` returns and panics, so the host
      // terminal is never left unusable.
-@@ -377,6 +368,11 @@ pub async fn run_tui(
+@@ -377,6 +417,11 @@ pub async fn run_tui(
      // A broken pipe or resize error must not bypass the drain barrier below.
      // Store the error, break, tear down, then return it.
      let mut draw_error = None;
@@ -6018,7 +6991,7 @@ index e5b688a..3060ff5 100644
  
      loop {
          if dirty {
-@@ -392,9 +388,20 @@ pub async fn run_tui(
+@@ -392,9 +437,20 @@ pub async fn run_tui(
          // The event source runs on a blocking thread, so this loop awaits
          // every iteration. A single-thread runtime can still poll the engine.
          tokio::select! {
@@ -6039,7 +7012,7 @@ index e5b688a..3060ff5 100644
                          break;
                      }
                      dirty = true;
-@@ -403,6 +410,9 @@ pub async fn run_tui(
+@@ -403,6 +459,9 @@ pub async fn run_tui(
                      app.handle_mouse(mouse);
                      dirty = true;
                  }
@@ -6049,62 +7022,111 @@ index e5b688a..3060ff5 100644
                  Some(_) => {}
                  None => break,
              },
-@@ -417,20 +427,54 @@ pub async fn run_tui(
+@@ -413,24 +472,95 @@ pub async fn run_tui(
+             app.handle_stats(snap);
+             dirty = true;
+         }
++
++        // Every tick, not only on a snapshot (B4): the run can finish
++        // between snapshot ticks and produce no further frame.
++        if app.check_completion() {
++            dirty = true;
++        }
+     }
  
-     // Stop the blocking input thread before the terminal is torn down, then
-     // drain the run. Both are bounded, so neither can wedge teardown.
-+    //
-+    // A second signal during drain force-quits: race both joins against a
-+    // fresh signal watch (registered now, so it sees the *next* signal, not
-+    // the one that broke the loop). On a second signal the guard is dropped
-+    // explicitly — restoring the terminal immediately — and the run reports
-+    // SignalShutdown (130) without waiting for the drain to finish.
+-    // Stop the blocking input thread before the terminal is torn down, then
+-    // drain the run. Both are bounded, so neither can wedge teardown.
+-    event_cancel.cancel();
+-    let _ = event_task.await;
++    // Drain the run *before* the guard drops. A run task still in flight
++    // while the terminal is torn down would race the engine's own teardown,
++    // and the post-run summary needs the counters to have stopped moving.
++    // The input task stays alive for the whole drain (B5b): a second signal
++    // force-quits, raced against both a fresh process-signal watch
++    // (registered now, so it sees the *next* signal, not the one that broke
++    // the loop) and a second Ctrl+C key event. The key arm is load-bearing:
++    // in raw mode a second Ctrl+C arrives as byte 0x03, never as SIGINT, so
++    // the process-signal arm alone would miss it. On either, the guard is
++    // dropped explicitly — restoring the terminal immediately — and the run
++    // reports SignalShutdown (130) without waiting for the drain. The input
++    // task is cancelled only after the drain completes normally.
 +    let mut drain_signals = ShutdownSignals::new();
 +    let mut force_quit = false;
-     event_cancel.cancel();
--    let _ = event_task.await;
-+    tokio::select! {
-+        joined = event_task => {
-+            if let Err(e) = joined {
-+                tracing::error!("terminal input task failed during shutdown: {e}");
-+            }
-+        }
-+        _ = drain_signals.wait() => {
-+            force_quit = true;
-+        }
-+    }
- 
-     // Cancel and wait for the drain barrier *before* the guard drops. A run
-     // task still in flight while the terminal is torn down would race the
-     // engine's own teardown, and the post-run summary needs the counters to
-     // have stopped moving.
--    app.controller.shutdown().await;
-+    if !force_quit {
-+        tokio::select! {
-+            () = app.controller.shutdown() => {}
-+            _ = drain_signals.wait() => {
-+                force_quit = true;
++    {
++        // Pinned so an ignored event cannot drop the shutdown future
++        // mid-await and detach the run handle it owns.
++        let shutdown_fut = app.controller.shutdown();
++        tokio::pin!(shutdown_fut);
++        let mut events_open = true;
++        loop {
++            tokio::select! {
++                biased;
++                () = &mut shutdown_fut => break,
++                _ = drain_signals.wait() => {
++                    force_quit = true;
++                    break;
++                }
++                maybe_event = event_rx.recv(), if events_open => match maybe_event {
++                    Some(crossterm::event::Event::Key(key))
++                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
++                            && key.code == crossterm::event::KeyCode::Char('c') =>
++                    {
++                        force_quit = true;
++                        break;
++                    }
++                    Some(_) => {}
++                    None => {
++                        events_open = false;
++                    }
++                },
 +            }
 +        }
 +    }
 +
 +    if force_quit {
++        // Stop the blocking input thread before restoring the terminal,
++        // so it cannot deliver another event into a torn-down session.
++        event_cancel.cancel();
 +        drop(terminal);
 +        drop(guard);
 +        return Err(RunnerError::SignalShutdown);
 +    }
  
+-    // Cancel and wait for the drain barrier *before* the guard drops. A run
+-    // task still in flight while the terminal is torn down would race the
+-    // engine's own teardown, and the post-run summary needs the counters to
+-    // have stopped moving.
+-    app.controller.shutdown().await;
++    // The drain completed: now stop the blocking input thread.
++    event_cancel.cancel();
++    if let Err(e) = event_task.await {
++        tracing::error!("terminal input task failed during shutdown: {e}");
++    }
+ 
      let stats = app.controller.stats().cloned();
  
 -    // Teardown happens in TerminalGuard::drop.
++    // A run that finished during the drain may not have had its final
++    // completion check yet (the loop broke on the quit key first).
++    // Run it now so a recorded task failure surfaces on this path too.
++    app.check_completion();
++
 +    // Teardown happens in TerminalGuard::drop when this function returns, on
-+    // every arm below. A signalled exit reports the marker so the binary
-+    // entry point can map it to exit 130 after this drain; a draw failure
-+    // outranks it because that run already failed on its own terms.
++    // every arm below. A signalled exit is reported in the outcome (B7) so
++    // the CLI shell can export its partial results before mapping it to
++    // exit 130, mirroring headless; a draw failure outranks it because that
++    // run already failed on its own terms. A failed run task likewise
++    // returns an error (the entry point's default exit 1) instead of the
++    // success outcome, so a panic is never reported as a completed test.
      match draw_error {
          Some(e) => Err(e.into()),
-+        None if signalled => Err(RunnerError::SignalShutdown),
-         None => Ok(stats),
+-        None => Ok(stats),
++        None => match app.run_failure.take() {
++            Some(failure) => Err(RunnerError::Io(std::io::Error::other(format!(
++                "load run failed: {failure}"
++            )))),
++            None => Ok(TuiRunOutcome { stats, signalled }),
++        },
      }
  }
 diff --git a/src/tui/event.rs b/src/tui/event.rs
