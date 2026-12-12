@@ -1,5 +1,8 @@
 # Export, Dummy Server & Public Library Surface — Current-State Spec
 
+> **Phase 1 target (0.1.3) — source of truth.** The block below supersedes 0.1.2 descriptions where they conflict. Locked decisions: `summary.json` carries `schema_version: 1` plus bytes, `mean_service_ms`, `avg_queue_wait_ms`, `status_codes`, `error_counts`, and reads `measurement_valid` from the snapshot; CSV drops the false JMeter-compatibility claim and placeholder columns (honest headers or real values); `/random` route documentation deleted (route does not exist); dummy binds loopback by default with explicit opt-in for other addresses; `BIG_BODY_BYTES` re-exported from `dummy`. Library errors typed via `thiserror` (`core/error.rs`); `anyhow`/`String`/`Vec<String>` leave library signatures.
+
+
 - Version: `0.1.2` (`Cargo.toml:3`)
 - Status: Current-state (as-is). Code is the single source of truth (SSOT).
 - Seam: Export, Dummy & Public Library Surface

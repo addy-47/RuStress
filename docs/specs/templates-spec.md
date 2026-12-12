@@ -1,5 +1,8 @@
 # RuStress Templates — Current-State Specification
 
+> **Phase 1 target (0.1.3) — source of truth.** The block below supersedes 0.1.2 descriptions where they conflict. Locked decisions: eager compile in `PreparedRequest::new` via `CompiledTemplate(Arc<str>)` + `TemplateEngine::compile()` (preprocess once, whitespace-tolerant aliases `{{ userID }}`/`{{ uuid }}`/`{{ requestID }}`); one shared cache cap — 256 entries and `MAX_TEMPLATE_CACHE_TOTAL_BYTES` (64 MiB) aggregate across both maps; compiled templates capped at `MAX_COMPILED_TEMPLATES` (256) in both registries; `get_lines` returns `Arc<Vec<String>>`, `get_raw` returns `Arc<str>` (zero per-request clone); file reads happen outside the write lock; `random_int(min >= max)`, `random_choice([])`, and empty `random_line` files are explicit template errors, never silent fallbacks.
+
+
 ## 1. Header
 
 | Item | Value |

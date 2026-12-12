@@ -1,5 +1,8 @@
 # TUI Specification — RuStress 0.1.2
 
+> **Phase 1 target (0.1.3) — source of truth.** The block below supersedes 0.1.2 descriptions where they conflict. Locked decisions: process signals (SIGINT/SIGTERM) break the loop, join the input task, drain, then `TerminalGuard::drop` restores — the Ctrl+C key event is not the only clean exit; global `1`/`2` keys and display-only `+/-` removed so form fields accept digits; `Esc` quits from Dashboard; `Ctrl+R` refreshes dashboard config from the restarted run (no stale drain timer); dashboard starts `IDLE`; `Resize` sets dirty; full input channel drops one event, closed channel ends input; `get_config()` preserves CLI timeout/concurrency/pool values; brand string reads `RUSTRESS`. No visual overhaul in Phase 1 (Phase 2).
+
+
 | Field | Value |
 | :--- | :--- |
 | Version | 0.1.2 (`Cargo.toml:3`) |

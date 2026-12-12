@@ -1,14 +1,16 @@
-# Architecture Spec — RuStress 0.1.2 (current-state)
+# Architecture Spec — RuStress 0.1.3 Phase 1 target
 
-- **Status:** Accepted as-is description of the 0.1.2 codebase (2026-12-12). Code is the source of truth; seam specs hold the detail.
+> **Phase 1 target (0.1.3) — source of truth.** This spec is amended from the 0.1.2 current-state description. Locked structure: keep the single crate and 8 domains; `cli` becomes binary-only (`mod cli` in `main.rs`); `lib.rs` is a narrow facade (`Config`, `Mode`, `LoadEngine`, `RunController`, `StatsSnapshot`, typed errors from new `core/error.rs`); internals default `pub(crate)`; target additions are `core/error.rs`, `runner/scheduler.rs` (open/closed split), authoritative `core/snapshot.rs` with `measurement_valid`. Sections below that describe 0.1.2 traps (zeroing collector snapshot, `pub mod cli`, unwired constants) are defect descriptions tickets must remove, not accepted design.
+
+- **Status:** Phase 1 target contract (2026-12-12 retro). Spec is the source of truth; seam specs hold per-seam detail.
 - **Seam specs:** `core-config-spec.md`, `runner-scheduling-spec.md`, `metrics-telemetry-spec.md`, `templates-spec.md`, `cli-spec.md`, `tui-spec.md`, `export-dummy-spec.md`.
-- **Decisions:** `docs/adr/0.1.2-adr-*.md`. Future work: ADR-0001/0002 + `cli-and-sandbox-spec.md`.
+- **Decisions:** `docs/adr/0.1.2-adr-*.md` plus ADR-0001 amendment (cgroup v2). Phase 2 future work: ADR-0001/0002 + `docs/future/cli-and-sandbox-spec.md`.
 
 ## 1. Intent and scope
 
 RuStress is one crate publishing a library (`rustress`) and a binary (`rustress`). The binary is a thin shell; the library is the product. This spec fixes the module shape, dependency direction, and cross-seam contracts that the seam specs assume.
 
-Out of scope: any 0.1.3 behaviour (sandbox, renames, thresholds). Where 0.1.2 code contradicts a rule in `.agents/rules/`, the seam spec records the code and the audit report (`docs/0.1.2-spec-vs-rules-audit.md`) flags it.
+Out of scope for Phase 1 (0.1.3): sandbox enforcement, flag renames, thresholds, `--json` — all Phase 2 per `docs/future/cli-and-sandbox-spec.md`. In scope: every F-01–F-44 defect the two tech-lead reports mark Phase 1, plus the five source-review bugs (low-RPS cancellation hang, `random_line` full-file clone, unconditional `ResultLog`, per-request header re-parse, contradictory pool help/dead headless loop). Where 0.1.2 code contradicts a rule, the audit flags it and Phase 1 tickets close it; specs no longer record defects as accepted behaviour.
 
 ## 2. Module map and dependency direction
 
@@ -32,7 +34,7 @@ core/  = leaf. Imports nothing from other crate modules except its own files.
 | `dummy` | production axum target server | axum, `core` constants |
 | `cli` | clap parsing, dispatch, headless/report/dummy/tui modes | all of the above (entry layer) |
 
-Rules: Entry (`main`, `cli`) → Feature (`runner`, `tui`, `export`, `templates`) → Leaf (`core`, `metrics`). No feature reaches into another feature's internals; the TUI talks to `RunController` and `StatsSnapshot`, never to `LoadEngine` internals. `lib.rs` re-exports only: `Config`, `Mode`, `ExperimentResult`, `StatsSnapshot`, `LoadEngine`.
+Rules: Entry (`main`, `cli`) → Feature (`runner`, `tui`, `export`, `templates`) → Leaf (`core`, `metrics`). No feature reaches into another feature's internals; the TUI talks to `RunController` and `StatsSnapshot`, never to `LoadEngine` internals. `lib.rs` re-exports only: `Config`, `Mode`, `ExperimentResult`, `StatsSnapshot`, `LoadEngine`, `RunController`, typed errors. `cli` is declared in `main.rs` only; `StatsCollector` is `pub(crate)`; `core/error.rs` holds `thiserror` enums (`ConfigError`, `TemplateError`, `RunnerError`, `ExportError`).
 
 ## 3. Runtime flow (both run modes)
 
@@ -58,9 +60,10 @@ Engine flow: `LoadEngine::new` validates and pre-builds client + `PreparedReques
 
 Single-crate domain modules (ADR `0.1.2-adr-single-crate-domain-modules`); bounded memory by construction (ADR `0.1.2-adr-bounded-memory`); measurement validity over apparent success (ADR `0.1.2-adr-measurement-validity`); RAII terminal guard (ADR `0.1.2-adr-terminal-guard-raii`); zero-mock testing against the real dummy server (ADR `0.1.2-adr-zero-mock-testing`).
 
-## 6. Known structural tensions (detail in audit report)
+## 6. Phase 1 structural targets (supersedes 0.1.2 tensions)
 
-- Bounds declared but not wired (`MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `MAX_DRAINED_BODY_BYTES`, `DEFAULT_THINK_TIME_MS`).
-- One public API (`execute_str`, collector `snapshot`) can bypass the bounded/authoritative paths the engine uses.
-- The TUI observes the engine (`RunController`) but cannot steer it (`+/-` is display-only); the headless path can steer nothing at runtime either.
-- Error typing is aspirational: `anyhow`/`String`/`Vec<String>` cross the library boundary today.
+- Zero dead constants: every bound in `core/constants.rs` is wired with a `validate()` rule and a crash-safety test, or deleted (`MAX_IDLE_CONNS`, `MAX_CONNS_PER_HOST`, `DEFAULT_THINK_TIME_MS` deleted; `MAX_DRAINED_BODY_BYTES` enforced in the executor).
+- No bypass APIs: `execute_str` is bounded by the compiled-template cap; collector `snapshot()` is `pub(crate)` and never zeroes run fields.
+- TUI controls tell the truth or are removed (`+/-`, global `1`/`2` removed in Phase 1; real steering is Phase 2).
+- Typed `thiserror` errors cross the library boundary; `anyhow` stays in `cli/` and `main.rs` only.
+- Hot path: `Arc<PreparedRequest>` + `bytes::Bytes`, eager template compile, optional `ResultLog`, lock-minimal aggregation (sharded histograms / atomic status array) proven by `--release` benches.

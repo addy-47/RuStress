@@ -1,5 +1,8 @@
 # RuStress 0.1.2 — Core & Config Specification
 
+> **Phase 1 target (0.1.3) — source of truth.** Where this text describes 0.1.2 behaviour that conflicts with the block below, the block wins and the described behaviour is a defect ticketed for removal. Locked decisions: `#[serde(deny_unknown_fields)]`; `saturating_add` in `total_duration()`; `MAX_DURATION_SECS` (604800) on steady/ramp-up/ramp-down and total; `MAX_THINK_TIME_MS` (300000), default `think_time_ms = 0`, dead `DEFAULT_THINK_TIME_MS` deleted; validate `headers.len() <= MAX_REQUEST_HEADERS`, non-empty valid method, non-blank `command`, non-empty host after scheme (bare `http://` rejected); dead pool constants deleted. Deviation sections below become the Phase 1 defect list, not accepted behaviour.
+
+
 | Item | Value |
 | :--- | :--- |
 | Version | 0.1.2 |

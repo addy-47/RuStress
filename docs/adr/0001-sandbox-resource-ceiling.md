@@ -17,6 +17,10 @@ Enforce ceilings with OS limits applied to a **child worker process** spawned by
 - `RLIMIT_AS` inside the terminal-owning process turns memory pressure into allocation failure → Rust abort → `Drop` skipped → terminal left in raw mode. That violates the P0 terminal invariant (`cli-and-tui.md` §5) to satisfy the P0 memory invariant. Unacceptable trade.
 - A killed process writes no summary: the operator gets a corpse, not a measurement-invalid verdict.
 
+## Amendment (2026-12-12, tech-lead review) — `RLIMIT_AS` row superseded
+
+`RLIMIT_AS` caps virtual address space, not RSS. A threaded Rust/Tokio binary reserves large virtual arenas (glibc per-thread arenas, Tokio stacks) before touching physical pages, so mapping `--max-rss-mb` to `RLIMIT_AS` via a fudge factor either fails child startup with `ENOMEM` at low RSS or protects nothing. Amended mechanism for Phase 2: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `scripts/safe-cargo.sh` mechanism) as the Linux primary; in-process RSS watchdog (`/proc/self/statm` on Linux, `mach_task_basic_info` on macOS) with graceful cancel + drain as the library fallback, hard abort as backstop; `RLIMIT_CPU` retained on the child. Host protection (this ADR) stays separate from target protection (error/latency circuit breaker). The supervisor/child split and terminal invariants above are unchanged. Phase 1 (0.1.3 hardening) implements none of this; it is Phase 2.
+
 ## Consequences
 
 - (+) Hard OS ceiling; terminal safety preserved under kill; portable to non-Unix via the watchdog fallback.

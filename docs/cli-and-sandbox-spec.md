@@ -1,6 +1,8 @@
-# Spec — 0.1.3: CLI terminology, sandbox ceiling, thresholds
+# Spec — Phase 2: CLI terminology, sandbox ceiling, thresholds
 
-- **Status:** Draft for implementation (calibrated 2026-12-12). Decisions: ADR-0001 (sandbox), ADR-0002 (renames).
+> **Phase split (2026-12-12).** Version 0.1.3 is Phase 1 hardening only (specs in `docs/specs/`, tickets in `.scratch/phase1-hardening/`). Everything in this document is Phase 2 (post-0.1.3). The `RLIMIT_AS` sandbox row in §2 is superseded by the ADR-0001 amendment: cgroup v2 primary, RSS watchdog fallback. `NO_COLOR` stripping moves into Phase 1; `--json` and thresholds stay Phase 2.
+
+- **Status:** Draft for Phase 2 implementation (calibrated 2026-12-12; amended 2026-12-12). Decisions: ADR-0001 as amended (sandbox), ADR-0002 (renames).
 - **Tier:** Production (`PRODUCT.md`). Every behaviour below lands with tests per `testing-governance.md`; sandbox + rename paths are `create-test` → `qa` → `mutate` mandatory.
 
 ## 1. Terminology and flags (ADR-0002)
@@ -20,7 +22,7 @@ Conflict rule: passing both a flag and its alias — last one wins is **banned**
 | Behaviour | Requirement |
 |---|---|
 | Flags | `--max-rss-mb <N>` (0 = off), `--max-cpu-secs <N>` (0 = off). Validate: bounds named in `constants.rs`, `validate()` rules, maxima documented. |
-| Binary path | Supervisor re-execs worker child; child gets `RLIMIT_AS` ≈ derived from `--max-rss-mb` (document the AS≈RSS×factor fudge honestly) and `RLIMIT_CPU`. Supervisor forwards SIGINT/SIGTERM, waits, restores terminal, maps child death to exit `1` with stderr message naming the ceiling hit. |
+| Binary path | Supervisor re-execs worker child under cgroup v2 `memory.max`/`cpu.max` (`systemd-run --user --scope`); `RLIMIT_CPU` on the child. `RLIMIT_AS` is **not** used as an RSS proxy (ADR-0001 amendment). Supervisor forwards SIGINT/SIGTERM, waits, restores terminal, maps child death to exit `1` with stderr message naming the ceiling hit. |
 | Library path | Watchdog samples RSS each stats tick; past ceiling ⇒ cancel token ⇒ drain ⇒ partial summary flagged invalid; `LoadEngine::run` returns normally so embedders decide exit codes. |
 | Tests | Real dummy target + `/big`: run with ceiling below steady RSS ⇒ run aborts before host pressure, terminal-guard structural test still green, exit code asserted. Positive control: same run with ceiling off completes. `#[ignore]` the heavy variant per hazard rule. Non-Unix: watchdog-only test path. |
 

@@ -1,5 +1,8 @@
 # Metrics and Telemetry Spec — RuStress 0.1.2
 
+> **Phase 1 target (0.1.3) — source of truth.** The block below supersedes 0.1.2 descriptions where they conflict. Locked decisions: `StatsSnapshot` carries `measurement_valid: bool` as single-owner truth; run counters (`inflight`, `dropped_scheduled`, `dropped_results`) move into `StatsCollector` and its `snapshot()` is `pub(crate)`; success derives as `success && error.is_none()`; no nested locks in `add()` (drop status/error guards before `response_samples`); all percentiles read under one histogram lock; `ResultLog` exists only when exporting (`Option<ResultLog>`); truncated samples append a marker and `MAX_SAMPLE_CHARS` moves to `core/constants.rs`; headless labels service-time percentiles `Service Time`, never `Latency`.
+
+
 | Field | Value |
 | :--- | :--- |
 | Version | 0.1.2 (`Cargo.toml:3`) |

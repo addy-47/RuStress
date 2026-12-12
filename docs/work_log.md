@@ -72,3 +72,9 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Changed:** `AGENTS.md` + 9 files in `.agents/rules/`. Added checkable gates for F-01–F-44 classes: aggregate entry+byte bounds (`architecture-invariants.md` §6), dead-constant ban, binary-only `cli`, single snapshot owner with `measurement_valid`, mechanical grep gates (`stack-conventions.md` §6), process-signal P0 path, `deny_unknown_fields`, exit code `1` on shed runs, `RLIMIT_AS` trap correction (cgroup v2 primary, Phase 2), loopback dummy, test-first pipeline (`testing-governance.md` §6). Fixed 5 stale rule statements (`/random` removed, exit table labelled/wired target, `Environment::new()` gap replaced by eager-compile rule).
 - **Verification:** `git diff --check` clean. Docs-only batch; cargo gates run at code batches.
 - **Open blockers:** specs update next (Step 2), then tickets and test baseline.
+
+## 2026-12-12 — Phase 1 Step 2: specs become 0.1.3 target contracts
+
+- **Changed:** all 8 files in `docs/specs/` gain a Phase 1 target block (locked tech-lead decisions per seam) that supersedes conflicting 0.1.2 body text; `docs/specs/README.md` flips SSOT from code to spec; `architecture-spec.md` §6 tensions become structural targets (binary-only `cli`, `core/error.rs`, `runner/scheduler.rs`); ADR-0001 amended (`RLIMIT_AS` trap → cgroup v2 primary, watchdog fallback); `docs/future/cli-and-sandbox-spec.md` retitled Phase 2 (0.1.3 = Phase 1 hardening only).
+- **Verification:** `git diff --check` clean (docs-only batch).
+- **Open blockers:** ticket breakdown next (Step 3), then test baseline (Step 4).

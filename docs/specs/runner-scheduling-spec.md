@@ -1,5 +1,8 @@
 # Runner and Scheduling Specification
 
+> **Phase 1 target (0.1.3) — source of truth.** The block below supersedes 0.1.2 descriptions where they conflict. Locked decisions: shared async `shutdown_signal()` (ctrl_c + SIGTERM) races TUI and headless loops, exit `130` after drain; `run_rps` sleeps select on `cancelled()` (low-RPS cancellation cannot hang); `read_response` enforces `MAX_DRAINED_BODY_BYTES` (8 MiB) — exceed stops reading, records a failure, drops the socket; script path has zero `expect()` and no double truncation (marker preserved, UTF-8-safe cap); `JoinHandle` failures log via `tracing::error!`, never `let _ =`; engine holds `Arc<PreparedRequest>`, static body `bytes::Bytes`, headers pre-parsed `(HeaderName, HeaderValue)`; empty `@file` body maps to `(None, None)` with no Content-Type; one `Instant::now()` per request. Scheduling splits to `runner/scheduler.rs` in 1C/1D.
+
+
 | Field | Value |
 |---|---|
 | Version | 0.1.2 |
