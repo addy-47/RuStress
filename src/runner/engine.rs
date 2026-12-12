@@ -17,13 +17,6 @@ use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 /// Interval used while waiting for in-flight work to drain.
 const DRAIN_POLL_INTERVAL_MS: u64 = 20;
 
-/// How far the open-loop schedule may lag before it resynchronises.
-///
-/// Beyond this the generator is not keeping up with the requested rate, and
-/// catching up by replaying the backlog would queue work the schedule already
-/// committed to sending.
-const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
-
 /// The main load generation engine.
 ///
 /// Owns scheduling only. Request execution lives in [`crate::runner::executor`]
@@ -31,18 +24,18 @@ const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
 pub struct LoadEngine {
     /// Shared so a request task clones an `Arc`, not the headers and auth
     /// tokens inside a `Config`.
-    cfg: Arc<Config>,
-    client: reqwest::Client,
+    pub(crate) cfg: Arc<Config>,
+    pub(crate) client: reqwest::Client,
     /// Shared plan: spawn paths clone this `Arc` (one refcount), never the
     /// request's strings, headers, or body.
-    prepared: Arc<PreparedRequest>,
+    pub(crate) prepared: Arc<PreparedRequest>,
     /// The script command compiled once at construction (`Some` only when
     /// the command contains a directive); rendered per request on
     /// `template_engine`, never recompiled.
-    script_template: Option<CompiledTemplate>,
-    template_engine: Arc<TemplateEngine>,
-    stats: Arc<RunStats>,
-    permits: Arc<tokio::sync::Semaphore>,
+    pub(crate) script_template: Option<CompiledTemplate>,
+    pub(crate) template_engine: Arc<TemplateEngine>,
+    pub(crate) stats: Arc<RunStats>,
+    pub(crate) permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl LoadEngine {
@@ -156,35 +149,8 @@ impl LoadEngine {
         })
     }
 
-    /// Closed-loop mode: a fixed pool of virtual users, each looping.
-    async fn run_users(&self, cancel: CancellationToken) {
-        let total_duration = self.cfg.total_duration();
-        let start = Instant::now();
-        let spawn_interval = self.user_spawn_interval();
-
-        let mut handles = Vec::with_capacity(self.cfg.num_users.min(1_024) as usize);
-        for index in 0..self.cfg.num_users {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if index > 0 && !spawn_interval.is_zero() {
-                tokio::select! {
-                    _ = tokio::time::sleep(spawn_interval) => {}
-                    _ = cancel.cancelled() => break,
-                }
-            }
-            handles.push(self.spawn_virtual_user(cancel.clone(), start, total_duration));
-        }
-
-        for handle in handles {
-            if let Err(e) = handle.await {
-                tracing::error!("virtual user task failed during drain: {e}");
-            }
-        }
-    }
-
     /// Delay between virtual user spawns during ramp-up.
-    fn user_spawn_interval(&self) -> Duration {
+    pub(crate) fn user_spawn_interval(&self) -> Duration {
         if self.cfg.ramp_up_secs > 0 && self.cfg.num_users > 1 {
             Duration::from_secs_f64(self.cfg.ramp_up_secs as f64 / self.cfg.num_users as f64)
         } else {
@@ -193,7 +159,7 @@ impl LoadEngine {
     }
 
     /// Spawn one looping virtual user.
-    fn spawn_virtual_user(
+    pub(crate) fn spawn_virtual_user(
         &self,
         cancel: CancellationToken,
         start: Instant,
@@ -262,86 +228,8 @@ impl LoadEngine {
         })
     }
 
-    /// Open-loop mode: schedule requests against a wall-clock timeline.
-    ///
-    /// Concurrency is capped by a semaphore permit acquired *before* spawning.
-    /// When no permit is available the scheduled request is dropped and counted
-    /// rather than queued, which keeps resident memory bounded and keeps the
-    /// open-loop rate honest. A non-zero drop count is the signal that the
-    /// generator, not the target, was the bottleneck.
-    async fn run_rps(&self, cancel: CancellationToken) {
-        let total_duration = self.cfg.total_duration();
-        let start = Instant::now();
-        let mut next_request_time = start;
-
-        loop {
-            if cancel.is_cancelled() || start.elapsed() >= total_duration {
-                break;
-            }
-
-            let target_rps = current_rps(&self.cfg, start.elapsed().as_secs_f64());
-            if target_rps <= 0.001 {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                    _ = cancel.cancelled() => break,
-                }
-                next_request_time = Instant::now();
-                continue;
-            }
-
-            let period = Duration::from_secs_f64(1.0 / target_rps);
-            self.absorb_schedule_slip(&mut next_request_time, period);
-            self.dispatch_due_requests(&mut next_request_time, period, &cancel);
-            sleep_until(next_request_time, &cancel).await;
-        }
-
-        self.await_drain().await;
-    }
-
-    /// Resynchronise the schedule after the generator falls behind.
-    ///
-    /// A backlog is never replayed: replaying it would queue requests the open
-    /// loop already committed to sending, converting a generator limit into
-    /// apparent target latency. Every slot skipped by the resynchronisation is
-    /// counted as a shed request so the run reports what it actually did
-    /// instead of silently under-reporting its request count.
-    fn absorb_schedule_slip(&self, next_request_time: &mut Instant, period: Duration) {
-        let now = Instant::now();
-        let behind = now.saturating_duration_since(*next_request_time);
-        if behind <= MAX_SCHEDULE_SLIP {
-            return;
-        }
-
-        let period_ns = period.max(Duration::from_nanos(1)).as_nanos();
-        let skipped = (behind.as_nanos() / period_ns).min(u64::MAX as u128) as u64;
-        self.stats.record_scheduled_drops(skipped);
-        *next_request_time = now;
-    }
-
-    /// Spawn every request whose scheduled time has arrived.
-    fn dispatch_due_requests(
-        &self,
-        next_request_time: &mut Instant,
-        period: Duration,
-        cancel: &CancellationToken,
-    ) {
-        let now = Instant::now();
-        while *next_request_time <= now {
-            if cancel.is_cancelled() {
-                return;
-            }
-            match self.permits.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    self.spawn_scheduled(*next_request_time, permit, cancel.clone());
-                }
-                Err(_) => self.stats.record_scheduled_drop(),
-            }
-            *next_request_time += period;
-        }
-    }
-
     /// Spawn one open-loop request holding an owned concurrency permit.
-    fn spawn_scheduled(
+    pub(crate) fn spawn_scheduled(
         &self,
         scheduled: Instant,
         permit: tokio::sync::OwnedSemaphorePermit,
@@ -391,7 +279,7 @@ impl LoadEngine {
     /// The grace period is a backstop: requests now observe cancellation and
     /// release their drain permit promptly. It exists so no future execution
     /// path can hold terminal teardown hostage to a hung task.
-    async fn await_drain(&self) {
+    pub(crate) async fn await_drain(&self) {
         let started = Instant::now();
         while self.stats.inflight_count() > 0 {
             if started.elapsed() >= Duration::from_secs(DRAIN_GRACE_SECS) {
@@ -409,20 +297,6 @@ impl LoadEngine {
 /// Whether the script command needs per-request rendering.
 fn command_is_templated(cfg: &Config) -> bool {
     cfg.command.as_deref().is_some_and(|c| c.contains("{{"))
-}
-
-/// Sleep until `deadline`, yielding immediately if it has already passed.
-///
-/// Returns at once on cancellation so a long low-RPS period cannot park the
-/// scheduler; the caller observes the token at the top of its loop.
-async fn sleep_until(deadline: Instant, cancel: &CancellationToken) {
-    let wait = deadline.saturating_duration_since(Instant::now());
-    if !wait.is_zero() {
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = cancel.cancelled() => {}
-        }
-    }
 }
 
 #[cfg(test)]
