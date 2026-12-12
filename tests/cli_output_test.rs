@@ -52,6 +52,12 @@ async fn output_of(cmd: &mut Command) -> std::process::Output {
         .expect("spawn the CLI")
 }
 
+// SCENE:   CI operator runs a valid headless load test under --quiet
+// SEAM:    real binary -> exit code and stdout summary
+// ASSERTS: a valid run (no shed requests) exits exactly 0 and the summary
+//          survives quiet mode without preamble or ANSI escapes
+// MUTANT:  map every completed headless run to exit 1; the exact-code
+//          assertion goes red (ticket 09)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiet_emits_the_summary_without_preamble_or_ansi() {
     let server = serve(Router::new().route("/fast", get(|| async { "ok" }))).await;
@@ -66,9 +72,10 @@ async fn quiet_emits_the_summary_without_preamble_or_ansi() {
         "--quiet",
     ]))
     .await;
-    assert!(
-        out.status.success(),
-        "stderr: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a valid headless run must exit 0: stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
@@ -115,6 +122,13 @@ async fn a_pipe_suppresses_the_ansi_banner_even_without_quiet() {
     );
 }
 
+// SCENE:   CI operator gates a pipeline on a saturated headless run
+// SEAM:    real binary -> exit code and stdout summary
+// ASSERTS: a shed run (!measurement_valid) exits exactly 1, and the
+//          MEASUREMENT INVALID warning still survives --quiet
+// MUTANT:  return Ok(()) unconditionally from the headless path (the 0.1.2
+//          behaviour mirrored by the previous success() assertion); the
+//          run exits 0 and this test goes red (F-12, ticket 09)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shed_warning_survives_quiet_mode() {
     let server = serve(rustress::dummy::server::DummyServer::router()).await;
@@ -131,9 +145,11 @@ async fn the_shed_warning_survives_quiet_mode() {
         "--quiet",
     ]))
     .await;
-    assert!(
-        out.status.success(),
-        "stderr: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a shed run is measurement-invalid and must exit 1 so a pipeline \
+         cannot gate on numbers the generator voided: stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 

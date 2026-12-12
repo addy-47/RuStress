@@ -25,6 +25,7 @@ mod common;
 use clap::Parser;
 use indexmap::IndexMap;
 use std::path::Path;
+use std::time::Duration;
 
 use rustress::cli::args::Cli;
 use rustress::core::config::{Config, Mode};
@@ -413,6 +414,262 @@ fn quiet_and_no_progress_are_the_same_flag() {
     }
     let cli = Cli::parse_from(["rustress", "-u", "http://127.0.0.1:9/x"]);
     assert!(!cli.quiet, "quiet is opt-in");
+}
+
+// SCENE:   operator typos a key in the TOML config file
+// SEAM:    real binary `--config` load -> process exit code and stderr
+// ASSERTS: an unknown key (`targt_rps`) is a hard parse failure at load:
+//          exit 2 naming the config file, no run started. In-process
+//          Cli::into_config cannot be used: on parse failure it exits the
+//          process, so the binary is the only honest seam.
+// MUTANT:  drop #[serde(deny_unknown_fields)] from Config; the typo key is
+//          silently ignored, the run starts and exits 0 (F-05, ticket 05)
+#[test]
+fn an_unknown_toml_key_is_rejected_at_config_load() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("typo.toml");
+    std::fs::write(
+        &path,
+        "url = \"http://127.0.0.1:9/x\"\ntarget_rps = 10\nsteady_dur_secs = 1\ntargt_rps = 10\n",
+    )
+    .expect("write typo config");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args(["--config", path.to_str().unwrap(), "--quiet"])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "an unknown TOML key must be a config-load failure (exit 2), \
+         not a silently ignored typo: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to parse config file"),
+        "the diagnostic must name the config parse failure: {stderr}"
+    );
+}
+
+// SCENE:   operator sets a run-stage duration past the one-week maximum
+// SEAM:    LoadEngine::new (production construction entry, calls validate())
+// ASSERTS: steady, ramp-up and ramp-down each reject 604_801 s (spec value,
+//          independent oracle) naming the offending field; the maximum
+//          itself (steady = 604_800) is accepted
+// MUTANT:  drop the per-stage MAX_DURATION_SECS check from validate(); a
+//          604_801 s stage is accepted and this test goes red (F-19, ticket 05)
+#[test]
+fn a_duration_stage_above_the_maximum_is_rejected_at_construction() {
+    let at_max = {
+        let mut cfg = cfg_for("http://127.0.0.1:9/x");
+        cfg.steady_dur_secs = 604_800;
+        cfg
+    };
+    let (tx, _rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    assert!(
+        LoadEngine::new(at_max, tx).is_ok(),
+        "steady_dur_secs at the 604_800 maximum must itself be accepted"
+    );
+
+    let cases = [
+        ("steady_dur_secs", {
+            let mut cfg = cfg_for("http://127.0.0.1:9/x");
+            cfg.steady_dur_secs = 604_801;
+            cfg
+        }),
+        ("ramp_up_secs", {
+            let mut cfg = cfg_for("http://127.0.0.1:9/x");
+            cfg.ramp_up_secs = 604_801;
+            cfg
+        }),
+        ("ramp_down_secs", {
+            let mut cfg = cfg_for("http://127.0.0.1:9/x");
+            cfg.ramp_down_secs = 604_801;
+            cfg
+        }),
+    ];
+    for (field, cfg) in cases {
+        let reason = rejection_reason(cfg);
+        assert!(
+            reason.contains(field),
+            "the rejection must name {field}: {reason}"
+        );
+    }
+}
+
+// SCENE:   each stage is under the maximum but the whole run is not
+// SEAM:    LoadEngine::new (production construction entry)
+// ASSERTS: a total above 604_800 s is rejected even when every stage is
+//          individually within the maximum, naming a duration field
+// MUTANT:  check only per-stage bounds and never the total; 400_000 + 400_000
+//          validates and this test goes red (F-19, ticket 05)
+#[test]
+fn a_total_duration_above_the_maximum_is_rejected_even_when_each_stage_is_within_it() {
+    let mut cfg = cfg_for("http://127.0.0.1:9/x");
+    cfg.steady_dur_secs = 400_000;
+    cfg.ramp_up_secs = 400_000;
+    let reason = rejection_reason(cfg);
+    assert!(
+        reason.contains("duration") || reason.contains("secs"),
+        "the rejection must name a duration bound: {reason}"
+    );
+}
+
+// SCENE:   embedder reads total_duration() for configs at u64 extremes
+// SEAM:    Config::total_duration (public API consumed by the headless
+//          monitor and the scheduler)
+// ASSERTS: the sum saturates at u64::MAX seconds: no wrap to a small
+//          duration, no panic, for all-max and mixed-extreme stage values
+// MUTANT:  keep the unchecked `a + b + c` addition; at u64::MAX the sum
+//          wraps (release) or panics (debug) and this test goes red
+//          (F-20, ticket 05)
+#[test]
+fn total_duration_saturates_at_u64_extremes_without_wrapping_or_panicking() {
+    let all_max = Config {
+        ramp_up_secs: u64::MAX,
+        steady_dur_secs: u64::MAX,
+        ramp_down_secs: u64::MAX,
+        ..Default::default()
+    };
+    assert_eq!(all_max.total_duration(), Duration::from_secs(u64::MAX));
+
+    let mixed = Config {
+        ramp_up_secs: u64::MAX,
+        steady_dur_secs: 1,
+        ramp_down_secs: 0,
+        ..Default::default()
+    };
+    assert_eq!(mixed.total_duration(), Duration::from_secs(u64::MAX));
+
+    let mixed = Config {
+        ramp_up_secs: 0,
+        steady_dur_secs: u64::MAX,
+        ramp_down_secs: 1,
+        ..Default::default()
+    };
+    assert_eq!(mixed.total_duration(), Duration::from_secs(u64::MAX));
+}
+
+// SCENE:   operator sends more headers than the request ceiling allows
+// SEAM:    LoadEngine::new (production construction entry)
+// ASSERTS: 129 headers are rejected naming headers; exactly 128 headers
+//          (the spec maximum, literal oracle: no MAX_REQUEST_HEADERS
+//          constant exists yet) are accepted
+// MUTANT:  drop the headers.len() check from validate(); 129 headers are
+//          accepted and retained per request without bound (ticket 05)
+#[test]
+fn more_than_128_headers_are_rejected_at_construction() {
+    let headers_with = |count: usize| {
+        let mut cfg = cfg_for("http://127.0.0.1:9/x");
+        for i in 0..count {
+            cfg.headers.insert(format!("X-Extra-{i}"), "v".to_string());
+        }
+        cfg
+    };
+
+    let (tx, _rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    assert!(
+        LoadEngine::new(headers_with(128), tx).is_ok(),
+        "exactly 128 headers (the maximum) must be accepted"
+    );
+
+    let reason = rejection_reason(headers_with(129));
+    assert!(
+        reason.contains("header"),
+        "the rejection must name headers: {reason}"
+    );
+}
+
+// SCENE:   operator sets an empty or syntactically invalid HTTP method
+// SEAM:    Config::validate (the construction-time validation entry the
+//          engine gates on)
+// ASSERTS: "" and "GE T" are rejected naming method; the valid token
+//          "POST" still validates (control against reject-everything)
+// MUTANT:  drop the method check from validate(); "" and "GE T" validate
+//          and fail later per-request instead of at construction (ticket 05)
+#[test]
+fn an_empty_or_invalid_method_is_rejected_at_validation() {
+    for method in ["", "GE T"] {
+        let mut cfg = cfg_for("http://127.0.0.1:9/x");
+        cfg.method = method.to_string();
+        let errors = cfg
+            .validate()
+            .expect_err("an empty/invalid method must be rejected at validation");
+        assert!(
+            errors.iter().any(|e| e.contains("method")),
+            "the rejection must name method for {method:?}: {errors:?}"
+        );
+    }
+
+    let mut valid = cfg_for("http://127.0.0.1:9/x");
+    valid.method = "POST".to_string();
+    assert!(
+        valid.validate().is_ok(),
+        "a valid method token must still validate: {:?}",
+        valid.validate()
+    );
+}
+
+// SCENE:   operator selects script mode with an empty or blank command
+// SEAM:    Config::validate (the construction-time validation entry)
+// ASSERTS: Some("") and Some("   ") are rejected naming command, even
+//          though script mode legitimately needs no URL; a real command
+//          still validates (control)
+// MUTANT:  restore the is_none()-only presence test; Some("") counts as
+//          script mode, validates, and runs an empty shell command per
+//          request (F-21, ticket 05)
+#[test]
+fn a_blank_script_command_is_rejected_at_validation() {
+    for command in ["", "   "] {
+        let cfg = Config {
+            url: String::new(),
+            command: Some(command.to_string()),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+        let errors = cfg
+            .validate()
+            .expect_err("a blank command must be rejected at validation");
+        assert!(
+            errors.iter().any(|e| e.contains("command")),
+            "the rejection must name command for {command:?}: {errors:?}"
+        );
+    }
+
+    let valid = Config {
+        url: String::new(),
+        command: Some("echo hello".to_string()),
+        steady_dur_secs: 1,
+        ..Default::default()
+    };
+    assert!(
+        valid.validate().is_ok(),
+        "a real script command with no URL must still validate: {:?}",
+        valid.validate()
+    );
+}
+
+// SCENE:   operator sets a bare scheme with no host as the target URL
+// SEAM:    LoadEngine::new (production construction entry)
+// ASSERTS: "http://" and "https://" (empty host after the scheme) are
+//          rejected naming url at construction, not per-request
+// MUTANT:  keep the prefix-only scheme check; a bare scheme passes
+//          has_http_scheme, validates, and fails in the client on every
+//          request (F-21, ticket 05)
+#[test]
+fn a_bare_scheme_url_with_no_host_is_rejected_at_construction() {
+    for url in ["http://", "https://"] {
+        let mut cfg = cfg_for("http://127.0.0.1:9/x");
+        cfg.url = url.to_string();
+        let reason = rejection_reason(cfg);
+        assert!(
+            reason.contains("url"),
+            "the rejection must name url for {url:?}: {reason}"
+        );
+    }
 }
 
 /// Write a load profile to a real file in `dir` and return its path.
