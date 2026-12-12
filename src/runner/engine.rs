@@ -207,7 +207,10 @@ impl LoadEngine {
 
             let target_rps = current_rps(&self.cfg, start.elapsed().as_secs_f64());
             if target_rps <= 0.001 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = cancel.cancelled() => break,
+                }
                 next_request_time = Instant::now();
                 continue;
             }
@@ -215,7 +218,7 @@ impl LoadEngine {
             let period = Duration::from_secs_f64(1.0 / target_rps);
             self.absorb_schedule_slip(&mut next_request_time, period);
             self.dispatch_due_requests(&mut next_request_time, period, &cancel);
-            sleep_until(next_request_time).await;
+            sleep_until(next_request_time, &cancel).await;
         }
 
         self.await_drain().await;
@@ -314,9 +317,15 @@ impl LoadEngine {
 }
 
 /// Sleep until `deadline`, yielding immediately if it has already passed.
-async fn sleep_until(deadline: Instant) {
+///
+/// Returns at once on cancellation so a long low-RPS period cannot park the
+/// scheduler; the caller observes the token at the top of its loop.
+async fn sleep_until(deadline: Instant, cancel: &CancellationToken) {
     let wait = deadline.saturating_duration_since(Instant::now());
     if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = cancel.cancelled() => {}
+        }
     }
 }
