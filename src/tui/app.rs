@@ -11,8 +11,8 @@ use super::Theme;
 use crate::core::config::{Config, Mode};
 use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
-use crate::runner::RunController;
 use crate::runner::controller::ShutdownSignals;
+use crate::runner::{RunController, RunStats};
 use crate::tui::views::helpers::vertical_chunks;
 use crate::tui::views::{DashboardView, RunnerView};
 
@@ -156,22 +156,40 @@ impl App {
         if self.run_active && !self.draining {
             let elapsed = self.dash_view.start_time.elapsed();
             if elapsed >= self.dash_view.duration {
+                // Natural expiry only observes the drain (B3): the engine
+                // stops dispatch itself and finishes in-flight requests.
+                // controller.stop() is reserved for explicit Ctrl+S / quit /
+                // signal, where the operator asked for a prompt stop.
                 self.draining = true;
-                self.controller.stop();
                 self.dash_view.status = String::from("DRAINING");
                 self.status_msg = Some("Draining: waiting for in-flight requests...".to_string());
             }
         }
 
-        // FINISHED is decided by the run task completing, not by an in-flight
-        // count reaching zero. `inflight` is admitted at dispatch, so it can
-        // read 0 during a ramp before any request is admitted, which would
-        // report a finished run that has not started.
-        if self.draining && !self.controller.is_running() {
+        self.check_completion();
+    }
+
+    /// Transition an ended run to FINISHED. Returns true on the transition.
+    ///
+    /// FINISHED is decided by the run task completing, not by an in-flight
+    /// count reaching zero. `inflight` is admitted at dispatch, so it can
+    /// read 0 during a ramp before any request is admitted, which would
+    /// report a finished run that has not started.
+    ///
+    /// The loop calls this every tick, not only when a snapshot arrives
+    /// (B4): the run can finish between snapshot ticks, and no further
+    /// snapshot is produced after that, so a poll-only check wedges the
+    /// dashboard in DRAINING. `render` calls it too, so a frame can never
+    /// be drawn from the wedged state.
+    pub fn check_completion(&mut self) -> bool {
+        if self.run_active && !self.controller.is_running() {
             self.run_active = false;
             self.draining = false;
             self.dash_view.status = String::from("FINISHED");
             self.status_msg = Some("Test completed.".to_string());
+            true
+        } else {
+            false
         }
     }
 
@@ -183,6 +201,7 @@ impl App {
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.check_completion();
         self.width = area.width;
         self.height = area.height;
         self.runner_view.resize(area.width, area.height);
@@ -340,9 +359,23 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
     frame.render_widget(para, popup_area);
 }
 
-pub async fn run_tui(
-    cfg: Config,
-) -> Result<Option<std::sync::Arc<crate::runner::RunStats>>, RunnerError> {
+/// What a TUI session produced, carried back to the CLI shell (B7).
+///
+/// `stats` is the run's counters handle when a run happened, so the shell
+/// can export reports through the same path headless uses. `signalled`
+/// marks a drained exit the operator interrupted (process signal or
+/// Ctrl+C key): the shell exports the partial results, then reports the
+/// SignalShutdown marker (exit 130), mirroring headless. A force-quit
+/// during drain does not come back this way: it returns the
+/// `RunnerError::SignalShutdown` error directly, with no export attempt,
+/// because the run never drained and the terminal restoration outranks
+/// the report.
+pub struct TuiRunOutcome {
+    pub stats: Option<std::sync::Arc<RunStats>>,
+    pub signalled: bool,
+}
+
+pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
     // Register the process-signal streams eagerly, before the terminal is
     // taken over: on Unix, `signal()` installs the handler at creation, so a
     // SIGINT/SIGTERM landing during guard entry is captured, not fatal.
@@ -423,39 +456,55 @@ pub async fn run_tui(
             app.handle_stats(snap);
             dirty = true;
         }
+
+        // Every tick, not only on a snapshot (B4): the run can finish
+        // between snapshot ticks and produce no further frame.
+        if app.check_completion() {
+            dirty = true;
+        }
     }
 
-    // Stop the blocking input thread before the terminal is torn down, then
-    // drain the run. Both are bounded, so neither can wedge teardown.
-    //
-    // A second signal during drain force-quits: race both joins against a
-    // fresh signal watch (registered now, so it sees the *next* signal, not
-    // the one that broke the loop). On a second signal the guard is dropped
-    // explicitly — restoring the terminal immediately — and the run reports
-    // SignalShutdown (130) without waiting for the drain to finish.
+    // Drain the run *before* the guard drops. A run task still in flight
+    // while the terminal is torn down would race the engine's own teardown,
+    // and the post-run summary needs the counters to have stopped moving.
+    // The input task stays alive for the whole drain (B5b): a second signal
+    // force-quits, raced against both a fresh process-signal watch
+    // (registered now, so it sees the *next* signal, not the one that broke
+    // the loop) and a second Ctrl+C key event. The key arm is load-bearing:
+    // in raw mode a second Ctrl+C arrives as byte 0x03, never as SIGINT, so
+    // the process-signal arm alone would miss it. On either, the guard is
+    // dropped explicitly — restoring the terminal immediately — and the run
+    // reports SignalShutdown (130) without waiting for the drain. The input
+    // task is cancelled only after the drain completes normally.
     let mut drain_signals = ShutdownSignals::new();
     let mut force_quit = false;
-    event_cancel.cancel();
-    tokio::select! {
-        joined = event_task => {
-            if let Err(e) = joined {
-                tracing::error!("terminal input task failed during shutdown: {e}");
-            }
-        }
-        _ = drain_signals.wait() => {
-            force_quit = true;
-        }
-    }
-
-    // Cancel and wait for the drain barrier *before* the guard drops. A run
-    // task still in flight while the terminal is torn down would race the
-    // engine's own teardown, and the post-run summary needs the counters to
-    // have stopped moving.
-    if !force_quit {
-        tokio::select! {
-            () = app.controller.shutdown() => {}
-            _ = drain_signals.wait() => {
-                force_quit = true;
+    {
+        // Pinned so an ignored event cannot drop the shutdown future
+        // mid-await and detach the run handle it owns.
+        let shutdown_fut = app.controller.shutdown();
+        tokio::pin!(shutdown_fut);
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown_fut => break,
+                _ = drain_signals.wait() => {
+                    force_quit = true;
+                    break;
+                }
+                maybe_event = event_rx.recv(), if events_open => match maybe_event {
+                    Some(crossterm::event::Event::Key(key))
+                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                            && key.code == crossterm::event::KeyCode::Char('c') =>
+                    {
+                        force_quit = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        events_open = false;
+                    }
+                },
             }
         }
     }
@@ -466,15 +515,21 @@ pub async fn run_tui(
         return Err(RunnerError::SignalShutdown);
     }
 
+    // The drain completed: now stop the blocking input thread.
+    event_cancel.cancel();
+    if let Err(e) = event_task.await {
+        tracing::error!("terminal input task failed during shutdown: {e}");
+    }
+
     let stats = app.controller.stats().cloned();
 
     // Teardown happens in TerminalGuard::drop when this function returns, on
-    // every arm below. A signalled exit reports the marker so the binary
-    // entry point can map it to exit 130 after this drain; a draw failure
-    // outranks it because that run already failed on its own terms.
+    // every arm below. A signalled exit is reported in the outcome (B7) so
+    // the CLI shell can export its partial results before mapping it to
+    // exit 130, mirroring headless; a draw failure outranks it because that
+    // run already failed on its own terms.
     match draw_error {
         Some(e) => Err(e.into()),
-        None if signalled => Err(RunnerError::SignalShutdown),
-        None => Ok(stats),
+        None => Ok(TuiRunOutcome { stats, signalled }),
     }
 }

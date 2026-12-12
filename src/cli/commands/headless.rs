@@ -56,7 +56,7 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     let engine_cancel = cancel.clone();
 
     // Run engine in background
-    let engine_handle = tokio::spawn(async move {
+    let mut engine_handle = tokio::spawn(async move {
         engine.run(engine_cancel).await;
     });
 
@@ -82,8 +82,9 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     let mut stats_rx = rx;
     let mut last_snap = StatsSnapshot::default();
     // Race the monitor against the shared signal owner. The streams stay
-    // registered between ticks because the owner holds them; cancelling the
-    // engine below is the same drain path a completed run takes.
+    // registered between ticks because the owner holds them. How the loop
+    // exits decides the drain below: a signal cancels (prompt drain), a
+    // natural expiry does not (the engine stops dispatch itself, B3).
     let mut signalled = false;
 
     loop {
@@ -131,23 +132,59 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     // Wait for engine to drain, then read counters directly. The final
     // snapshot is produced during drain, after the monitor loop has stopped
     // reading, so a channel frame cannot be trusted to carry the run's totals.
-    cancel.cancel();
-    // Keep a JoinError instead of dropping it: the summary and export below
-    // still print, then the error propagates so the binary exits 1. The
-    // tracing line serves library embedders. No tracing subscriber is
-    // installed in `src/` by this path, so the returned error is the
-    // propagation for the binary.
-    let engine_error = match engine_handle.await {
-        Ok(()) => None,
-        Err(e) => {
-            tracing::error!("load engine task failed during drain: {e}");
-            Some(e)
+    //
+    // Natural expiry must NOT cancel (B3): the engine stops dispatch itself
+    // at duration and its own drain lets in-flight requests complete.
+    // Cancelling here recorded the last period's in-flight requests as
+    // "cancelled" failures. Only a signalled exit cancels, to prompt the
+    // drain. Keep a JoinError instead of dropping it: the summary and
+    // export below still print, then the error propagates so the binary
+    // exits 1. No tracing subscriber is installed in `src/` by this path,
+    // so the returned error is the propagation for the binary.
+    let mut engine_error = None;
+    let mut drained = false;
+    while !drained {
+        if signalled {
+            cancel.cancel();
+            // Second signal during drain force-quits (B5a): race the drain
+            // against a fresh signal registration, so it sees the *next*
+            // signal, not the one that broke the monitor loop.
+            let mut drain_signals = ShutdownSignals::new();
+            tokio::select! {
+                joined = &mut engine_handle => {
+                    if let Err(e) = joined {
+                        tracing::error!("load engine task failed during drain: {e}");
+                        engine_error = Some(e);
+                    }
+                    drained = true;
+                }
+                _ = drain_signals.wait() => {
+                    eprintln!("second shutdown signal received; forcing exit");
+                    return Err(SignalShutdown.into());
+                }
+            }
+        } else {
+            tokio::select! {
+                joined = &mut engine_handle => {
+                    if let Err(e) = joined {
+                        tracing::error!("load engine task failed during drain: {e}");
+                        engine_error = Some(e);
+                    }
+                    drained = true;
+                }
+                _ = shutdown_signals.wait() => {
+                    // First signal landed during the natural drain: it
+                    // decides the exit code, and the loop re-enters through
+                    // the signalled branch (cancel + second-signal race).
+                    signalled = true;
+                }
+            }
         }
-    };
+    }
 
-    // A signal that landed during the drain (after the monitor loop had
-    // already exited, e.g. at natural duration) still decides the exit code.
-    if shutdown_signals.is_signalled() {
+    // A signal that landed at the same moment the engine finished still
+    // decides the exit code.
+    if !signalled && shutdown_signals.is_signalled() {
         signalled = true;
     }
 
@@ -257,7 +294,7 @@ fn print_summary(snap: &StatsSnapshot) {
     println!("{}", "═".repeat(60));
 }
 
-fn export_reports(
+pub(crate) fn export_reports(
     results: &[rustress::core::result::ExperimentResult],
     snap: &StatsSnapshot,
     prefix: &str,
