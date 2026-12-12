@@ -15,9 +15,15 @@ pub fn export_summary(
     path: &str,
 ) -> Result<(), ExportError> {
     let summary = json!({
+        "schema_version": 1,
         "total_requests": snap.requests,
         "total_success": snap.success,
         "total_fail": snap.fail,
+        "bytes": snap.bytes,
+        "mean_service_ms": snap.mean_service_ms,
+        "avg_queue_wait_ms": snap.avg_queue_wait_ms,
+        "status_codes": snap.status_codes,
+        "error_counts": snap.error_counts,
         "dropped_scheduled": snap.dropped_scheduled,
         "results_retained": results_len,
         "results_evicted_from_ring": snap.dropped_results,

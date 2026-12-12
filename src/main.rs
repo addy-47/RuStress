@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     let cli = parse_cli();
 
     let result = match cli.command {
-        Some(Commands::Dummy { port }) => commands::dummy::run(port).await,
+        Some(Commands::Dummy { port, bind }) => commands::dummy::run(port, bind).await,
         Some(Commands::Report { input }) => commands::report::run(&input),
         None => {
             let quiet = cli.quiet;

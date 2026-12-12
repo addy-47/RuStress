@@ -2,4 +2,4 @@
 
 pub mod server;
 
-pub use server::DummyServer;
+pub use server::{BIG_BODY_BYTES, DummyServer};

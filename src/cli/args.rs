@@ -195,6 +195,10 @@ pub enum Commands {
         /// Port to listen on
         #[arg(short, long, default_value_t = 8080)]
         port: u16,
+        /// Address to bind. Defaults to loopback; a non-loopback address
+        /// exposes the dummy on that interface.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
     },
     /// Export report from existing CSV/JSON data
     Report {

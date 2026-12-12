@@ -8,11 +8,25 @@ use crate::core::error::RunnerError;
 /// Built-in test HTTP server with varied endpoints for load testing.
 pub struct DummyServer {
     port: u16,
+    bind: std::net::IpAddr,
 }
 
 impl DummyServer {
+    /// Build a server that binds loopback (`127.0.0.1`) by default.
     pub fn new(port: u16) -> Self {
-        Self { port }
+        Self {
+            port,
+            bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        }
+    }
+
+    /// Bind a specific address instead of the loopback default.
+    ///
+    /// A non-loopback bind exposes the dummy on that interface; callers
+    /// must opt in explicitly.
+    pub fn with_bind(mut self, bind: std::net::IpAddr) -> Self {
+        self.bind = bind;
+        self
     }
 
     /// Build the reference target's route table without binding a socket.
@@ -44,11 +58,11 @@ impl DummyServer {
     pub async fn run(&self) -> Result<(), RunnerError> {
         let app = Self::router();
 
-        let addr = format!("0.0.0.0:{}", self.port);
+        let addr = std::net::SocketAddr::new(self.bind, self.port);
         info!("Dummy server listening on {}", addr);
-        info!("  /fast    — 10-50ms jitter");
-        info!("  /medium  — 100-300ms jitter");
-        info!("  /slow    — 1000-2000ms jitter");
+        info!("  /fast    — 10-49ms jitter");
+        info!("  /medium  — 100-299ms jitter");
+        info!("  /slow    — 1000-1999ms jitter");
         info!("  /spike   — 95% 20ms, 5% 2000ms");
         info!("  /error   — 20% 500, 20% 429, 60% 200");
         info!("  /big     — 8 MB 500 body (memory-bound regression fixture)");

@@ -1,31 +1,26 @@
 use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
-/// JMeter-compatible CSV column order.
-const JMETER_HEADER: [&str; 17] = [
+/// CSV column order. Every column carries a value from the result row;
+/// columns with no per-result source (URL, sent bytes, thread counts,
+/// idle/connect times, data type) are absent rather than constant-filled.
+const CSV_HEADER: [&str; 10] = [
     "timeStamp",
     "elapsed",
     "label",
     "responseCode",
     "responseMessage",
     "threadName",
-    "dataType",
     "success",
     "failureMessage",
     "bytes",
-    "sentBytes",
-    "grpThreads",
-    "allThreads",
-    "URL",
     "Latency",
-    "IdleTime",
-    "Connect",
 ];
 
-/// Write results to a JMeter-compatible CSV file.
+/// Write results to a CSV file, one row per result.
 pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), ExportError> {
     let mut wtr = csv::Writer::from_path(path).map_err(|e| ExportError::Csv(e.to_string()))?;
-    wtr.write_record(JMETER_HEADER)
+    wtr.write_record(CSV_HEADER)
         .map_err(|e| ExportError::Csv(e.to_string()))?;
 
     for r in results {
@@ -37,17 +32,10 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), Export
             r.status.to_string(),
             message.clone(),
             r.user_id.clone(),
-            "text".to_string(),
             r.success.to_string(),
             message,
             r.bytes.max(0).to_string(),
-            "0".to_string(),
-            "1".to_string(),
-            "1".to_string(),
-            String::new(),
             r.latency.as_micros().to_string(),
-            "0".to_string(),
-            "0".to_string(),
         ])
         .map_err(|e| ExportError::Csv(e.to_string()))?;
     }
@@ -80,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn export_csv_writes_jmeter_header() {
+    fn export_csv_writes_header() {
         let dir = std::env::temp_dir().join("rustress-export-csv-header");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.csv");
@@ -89,7 +77,7 @@ mod tests {
 
         let contents = std::fs::read_to_string(&path).unwrap();
         let header = contents.lines().next().unwrap();
-        assert_eq!(header, JMETER_HEADER.join(","));
+        assert_eq!(header, CSV_HEADER.join(","));
         std::fs::remove_dir_all(&dir).ok();
     }
 
