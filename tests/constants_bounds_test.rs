@@ -20,10 +20,8 @@ use std::process::Command;
 use rustress::core::config::Config;
 
 fn constants_source() -> String {
-    std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/constants.rs"),
-    )
-    .expect("read constants")
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/constants.rs"))
+        .expect("read constants")
 }
 
 /// The help segment for one flag: from its flag name to the next flag (or a
@@ -49,7 +47,11 @@ fn help_segment<'a>(help: &'a str, flag: &str, next_flag: Option<&str>) -> &'a s
 #[test]
 fn dead_pool_and_think_time_constants_are_deleted() {
     let source = constants_source();
-    for dead in ["MAX_IDLE_CONNS:", "MAX_CONNS_PER_HOST:", "DEFAULT_THINK_TIME_MS:"] {
+    for dead in [
+        "MAX_IDLE_CONNS:",
+        "MAX_CONNS_PER_HOST:",
+        "DEFAULT_THINK_TIME_MS:",
+    ] {
         assert!(
             !source.contains(&format!("pub const {dead}")),
             "{dead} is a declared-but-unwired bound; it must be deleted, \
@@ -148,7 +150,11 @@ fn bound_flag_help_states_default_maximum_and_memory_consequence() {
         "--max-concurrency help must state its memory consequence: {concurrency}"
     );
 
-    let pool = help_segment(&help, "--pool-max-idle-per-host", Some("--pool-idle-timeout"));
+    let pool = help_segment(
+        &help,
+        "--pool-max-idle-per-host",
+        Some("--pool-idle-timeout"),
+    );
     assert!(
         pool.contains("2000") || pool.contains("2_000"),
         "--pool-max-idle-per-host help must state its maximum 2000: {pool}"

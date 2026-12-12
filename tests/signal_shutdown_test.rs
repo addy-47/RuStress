@@ -77,8 +77,7 @@ async fn signalled_headless_run(signal: &str, url: &str) -> (Option<i32>, String
 async fn sigterm_to_a_headless_run_drains_and_exits_130() {
     let server = dummy_server().await;
 
-    let (code, stdout, _stderr) =
-        signalled_headless_run("-TERM", &server.url("/fast")).await;
+    let (code, stdout, _stderr) = signalled_headless_run("-TERM", &server.url("/fast")).await;
 
     assert_eq!(
         code,
@@ -101,8 +100,7 @@ async fn sigterm_to_a_headless_run_drains_and_exits_130() {
 async fn sigint_to_a_headless_run_drains_and_exits_130() {
     let server = dummy_server().await;
 
-    let (code, stdout, _stderr) =
-        signalled_headless_run("-INT", &server.url("/fast")).await;
+    let (code, stdout, _stderr) = signalled_headless_run("-INT", &server.url("/fast")).await;
 
     assert_eq!(
         code,

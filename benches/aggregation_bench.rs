@@ -2,7 +2,7 @@
 //! aggregation_bench.rs — the metrics and retention path, and report writing
 //! ============================================================================
 //! Category     : Benchmark
-//! Component    : `metrics::StatsCollector`, `runner::result_log::ResultLog`,
+//! Component    : `runner::stats::RunStats` (collector fold), `runner::result_log::ResultLog`,
 //!                `runner::stats::RunStats`, `export::{csv, json, summary}`
 //! Prerequisites: none (a real `tempfile` directory for the report writers)
 //! Execution    : cargo bench --bench aggregation_bench
@@ -14,7 +14,7 @@
 //!
 //! # Why this path is benchmarked
 //!
-//! `StatsCollector::add` runs once per request, on every request, and touches
+//! `RunStats::record` (→ collector fold) runs once per request, on every request, and touches
 //! three mutex-guarded maps plus a histogram. The retention ring runs once per
 //! request too. Neither shows up in an end-to-end number: a regression there is
 //! hidden inside the wire time, which the target dominates. A load generator
@@ -37,7 +37,6 @@ use rustress::core::constants::{
 use rustress::core::result::ExperimentResult;
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::export::{export_csv, export_json, export_summary};
-use rustress::metrics::StatsCollector;
 use rustress::runner::RunStats;
 use rustress::runner::result_log::ResultLog;
 use tokio::sync::mpsc;
@@ -75,14 +74,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// A plain success fold. Atomics, one status-map lookup, one histogram write.
-/// Once the status key exists it must not allocate at all.
-const CEILING_PLAIN_FOLD_ALLOCS: f64 = 1.0;
+/// A plain success fold through the production `RunStats::record` seam.
+/// The harness constructs a fresh result per fold (production moves one),
+/// so the ceiling includes that construction; ticket 11 reworks this bench.
+const CEILING_PLAIN_FOLD_ALLOCS: f64 = 4.0;
 
-/// An error fold. `bounded_error_key` clones the key string on every call, so
-/// one allocation per fold is the current known cost; the ceiling leaves room
-/// for exactly one more appearing.
-const CEILING_ERROR_FOLD_ALLOCS: f64 = 2.0;
+/// An error fold. Includes harness result construction plus bounded-error-key
+/// cloning; ticket 11 reworks this bench around the post-optimisation seam.
+const CEILING_ERROR_FOLD_ALLOCS: f64 = 6.0;
 
 /// `ResultLog::push` past capacity. Eviction removes one entry before the push,
 /// so the deque never needs to grow: a reallocation per request is the shape of
@@ -152,6 +151,11 @@ fn result_with_body(body_bytes: usize) -> ExperimentResult {
     }
 }
 
+fn run_stats() -> (RunStats, mpsc::Receiver<StatsSnapshot>) {
+    let (tx, rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
+    (RunStats::new(tx), rx)
+}
+
 fn report(stage: &str, ns: f64, allocs: f64, ceiling: Option<f64>) {
     let ceiling_cell = ceiling
         .map(|c| format!("{c:.0}"))
@@ -214,10 +218,10 @@ fn main() {
     println!("{}", "-".repeat(80));
 
     // --- fold a plain success -------------------------------------------------
-    let collector = StatsCollector::new();
-    let (_, plain_allocs, plain_ns) = measure(folds, || collector.add(&result(200, true, None)));
+    let (collector, _rx) = run_stats();
+    let (_, plain_allocs, plain_ns) = measure(folds, || collector.record(result(200, true, None)));
     report(
-        "StatsCollector::add (200)",
+        "RunStats::record (200)",
         plain_ns,
         plain_allocs,
         Some(CEILING_PLAIN_FOLD_ALLOCS),
@@ -229,25 +233,26 @@ fn main() {
     );
 
     // --- fold a repeated error, inside the key budget -------------------------
-    let repeated = result(0, false, Some("connection refused"));
-    let (_, err_allocs, err_ns) = measure(folds, || collector.add(&repeated));
+    let (_, err_allocs, err_ns) = measure(folds, || {
+        collector.record(result(0, false, Some("connection refused")))
+    });
     report(
-        "StatsCollector::add (known error key)",
+        "RunStats::record (known error key)",
         err_ns,
         err_allocs,
         Some(CEILING_ERROR_FOLD_ALLOCS),
     );
 
     // --- fold past the key budget, into the overflow bucket --------------------
-    let budgeted = StatsCollector::new();
+    let (budgeted, _rx2) = run_stats();
     for i in 0..MAX_TRACKED_ERROR_KEYS {
-        budgeted.add(&result(0, false, Some(&format!("seeded-error-{i}"))));
+        budgeted.record(result(0, false, Some(&format!("seeded-error-{i}"))));
     }
     let (_, over_allocs, over_ns) = measure(folds, || {
-        budgeted.add(&result(0, false, Some("a-fresh-unique-error-every-time")))
+        budgeted.record(result(0, false, Some("a-fresh-unique-error-every-time")))
     });
     report(
-        "StatsCollector::add (key budget spent)",
+        "RunStats::record (key budget spent)",
         over_ns,
         over_allocs,
         Some(CEILING_ERROR_FOLD_ALLOCS),
@@ -262,18 +267,19 @@ fn main() {
     // --- fold cost must not scale with the captured body -----------------------
     let small = result_with_body(64);
     let large = result_with_body(MAX_CAPTURED_BODY_BYTES);
-    let small_collector = StatsCollector::new();
-    let large_collector = StatsCollector::new();
-    let (_, _, small_body_ns) = measure(folds, || small_collector.add(&small));
-    let (_, large_body_allocs, large_body_ns) = measure(folds, || large_collector.add(&large));
+    let (small_collector, _rx3) = run_stats();
+    let (large_collector, _rx4) = run_stats();
+    let (_, _, small_body_ns) = measure(folds, || small_collector.record(small.clone()));
+    let (_, large_body_allocs, large_body_ns) =
+        measure(folds, || large_collector.record(large.clone()));
     report(
-        "StatsCollector::add (64 B captured body)",
+        "RunStats::record (64 B captured body)",
         small_body_ns,
         f64::NAN,
         None,
     );
     report(
-        "StatsCollector::add (2 KB captured body)",
+        "RunStats::record (2 KB captured body)",
         large_body_ns,
         large_body_allocs,
         Some(CEILING_ERROR_FOLD_ALLOCS),

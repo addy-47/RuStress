@@ -142,8 +142,7 @@ async fn a_body_past_the_drain_cap_is_a_recorded_failure_and_reading_stops() {
         "the fixture must stream exactly twice the cap, or it cannot tell \
          cap-stopped reading apart from drain-to-EOF"
     );
-    let harness =
-        Harness::new(one_shot_config(&server.url("/finite"))).expect("engine");
+    let harness = Harness::new(one_shot_config(&server.url("/finite"))).expect("engine");
 
     tokio::time::timeout(Duration::from_secs(15), harness.run())
         .await
@@ -174,8 +173,7 @@ async fn a_body_past_the_drain_cap_is_a_recorded_failure_and_reading_stops() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endless_stream_is_cut_at_the_drain_cap_not_by_the_timeout() {
     let server = oversized_server().await;
-    let harness =
-        Harness::new(one_shot_config(&server.url("/endless"))).expect("engine");
+    let harness = Harness::new(one_shot_config(&server.url("/endless"))).expect("engine");
 
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(8), harness.run())
