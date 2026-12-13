@@ -1218,36 +1218,67 @@ async fn natural_expiry_completes_in_flight_without_cancelling() {
     );
 }
 
-// SCENE:   operator sends SIGINT to a headless run stalled on a 60 s
-//          target, then a second SIGINT during the drain
-// SEAM:    real binary process -> SIGINT -> drain -> second SIGINT ->
-//          exit 130
-// ASSERTS: exit code is Some(130) and the wall clock from the first
-//          signal to exit is bounded (< 10 s, well before the 30 s drain
-//          grace). Because the executor is cancellation-aware, the first
-//          signal already prompts the drain in current code; this pins
-//          the bounded-exit contract the second-signal force-quit must
-//          preserve if drain ever blocks (see baseline report, B5a).
-// MUTANT:  ignore signals after the first and wait out the full drain
-//          grace against cancelled-blind work; the process lingers past
-//          the bound and this test goes red (B5a)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// SCENE:   operator sends SIGINT to a headless run whose first request is
+//          blocked forever in a synchronous template render (a FIFO read
+//          with a writer that never sends EOF), so the normal drain
+//          cannot complete, then sends a second SIGINT during the drain
+// SEAM:    real binary process -> template render blocks one dispatch ->
+//          SIGINT -> token cancel cannot unblock the render or the
+//          30 s drain grace -> second SIGINT -> headless drain select
+//          force-quit -> exit 130 with no summary
+// ASSERTS: after the first SIGINT the child is provably still running
+//          (normal drain is blocked, not merely slow to notice), the
+//          second SIGINT exits 130 within 10 s of the first, stderr
+//          carries the force-quit notice, and stdout carries NO summary
+//          — that signature is reachable only through the force-quit
+//          branch, which returns before printing partial results
+// MUTANT:  delete the second-signal arm of the headless drain select;
+//          the first SIGINT's drain waits out the blocked render to the
+//          30 s grace, the 10 s deadline expires, and this test goes
+//          red. The previous stall-target version passed on the first
+//          signal alone because the executor is cancellation-aware
+//          (false green, ticket 03).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_sigint_during_drain_exits_130_promptly() {
-    let server = serve(Router::new().route(
-        "/stall60",
-        get(|| async {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            "ok"
-        }),
-    ))
-    .await;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fifo = dir.path().join("blocking-redirect");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo must create the FIFO fixture");
+
+    // Real writer: rendezvous with the render's open, then hold the FIFO
+    // open without writing or EOF, so the synchronous read never returns.
+    let opened = std::sync::Arc::new(AtomicBool::new(false));
+    let writer_opened = std::sync::Arc::clone(&opened);
+    let writer_path = fifo.clone();
+    std::thread::spawn(move || {
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_path)
+            .expect("open FIFO for writing");
+        writer_opened.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(20));
+    });
+
+    // A concatenated (non-literal) read_file argument: construction does
+    // not preload it, so the block happens per request at render time,
+    // after the first signal handler is registered.
+    let fifo_prefix = dir.path().join("blocking");
+    let url = format!(
+        "http://127.0.0.1:9/x/{{{{ read_file('{}' ~ '-redirect') }}}}",
+        fifo_prefix.display()
+    );
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
         .args([
             "--url",
-            &server.url("/stall60"),
+            &url,
             "--rate",
-            "20",
+            "1",
             "--duration",
             "60",
             "--timeout",
@@ -1259,7 +1290,21 @@ async fn a_second_sigint_during_drain_exits_130_promptly() {
         .spawn()
         .expect("spawn the rustress binary");
 
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // Positive proof the render is genuinely blocked: the writer's open
+    // only returns once the render has opened the FIFO for reading.
+    let open_deadline = Instant::now() + Duration::from_secs(10);
+    while !opened.load(Ordering::SeqCst) && Instant::now() < open_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let render_blocked = opened.load(Ordering::SeqCst);
+    if !render_blocked {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        render_blocked,
+        "control: the first request must be blocked inside the FIFO render"
+    );
 
     let first = Instant::now();
     let killed = std::process::Command::new("kill")
@@ -1272,37 +1317,59 @@ async fn a_second_sigint_during_drain_exits_130_promptly() {
         String::from_utf8_lossy(&killed.stderr)
     );
 
-    // Second SIGINT during drain, if the child is still there to take it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    if child.try_wait().expect("poll child").is_none() {
-        let _ = std::process::Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .output()
-            .expect("run second kill");
-    }
+    // Quiescence proof for the blocked drain: with the render parked, the
+    // first signal alone cannot finish the run, so the child must still
+    // be alive when the second signal is sent. (The old test sent the
+    // second signal only "if still there" and passed without it.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let still_blocked = child.try_wait().expect("poll child").is_none();
+    assert!(
+        still_blocked,
+        "normal drain must be blocked by the parked render after the first          SIGINT; the child exited without the force-quit branch"
+    );
+
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .output()
+        .expect("run second kill");
+    assert!(
+        killed.status.success(),
+        "second SIGINT must reach the child: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
 
     let deadline = first + Duration::from_secs(10);
     while child.try_wait().expect("poll child").is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the binary did not exit within 10s of the first SIGINT \
-             (30s drain grace would fire first); stdout/stderr follow"
-        );
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the binary did not exit within 10s of the first SIGINT;                  the second-signal force-quit did not fire (30s drain                  grace would fire first)"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let elapsed = first.elapsed();
     let output = child.wait_with_output().expect("collect binary output");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert!(
         elapsed < Duration::from_secs(10),
-        "exit must land well before the 30s drain grace, took {elapsed:?}"
+        "force-quit must land well before the 30s drain grace, took {elapsed:?}"
     );
     assert_eq!(
         output.status.code(),
         Some(130),
-        "both SIGINTs must become a clean exit 130 after drain: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "the second SIGINT must become a force-quit exit 130: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("second shutdown signal"),
+        "the force-quit branch must announce itself on stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("RESULTS"),
+        "force-quit returns before the partial summary; a summary here          means the run drained normally and never took the branch: {stdout}"
     );
 }
 
@@ -1444,5 +1511,154 @@ async fn report_labels_elapsed_as_service_time() {
     assert!(
         stdout.contains("2000"),
         "control: P50 must be the elapsed median (2000): {stdout}"
+    );
+}
+
+// SCENE:   operator passes a bad -H whose whole text is a synthetic secret
+// SEAM:    real binary -> CliError::InvalidHeader -> stderr + exit code
+// ASSERTS: exit exactly 2, stderr names the header problem, and the raw
+//          secret token never reaches stderr (flag name + reason only)
+// MUTANT:  format the raw -H argument into InvalidHeader (today); the
+//          synthetic secret is printed to stderr and this test goes red
+//          (ticket 02)
+#[test]
+fn a_bad_header_argument_never_prints_its_raw_value_to_stderr() {
+    const SECRET: &str = "SYNTHETICSECRET9f3b7cHEADER";
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args(["--url", "http://127.0.0.1:9/x", "-H", SECRET, "--quiet"])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a header without a colon is a usage error: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("header"),
+        "the diagnostic must name the header flag problem: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&SECRET.to_lowercase()),
+        "the raw -H value must never reach stderr: {stderr}"
+    );
+}
+
+// SCENE:   operator passes a --cookie pair whose value is a synthetic
+//          secret, alongside a bare pair with no '='
+// SEAM:    real binary -> CliError::InvalidCookie -> stderr + exit code
+// ASSERTS: exit exactly 2, stderr names the cookie problem, and the
+//          synthetic secret value never reaches stderr
+// MUTANT:  format the raw --cookie argument into InvalidCookie (today);
+//          the synthetic secret is printed to stderr and this test goes
+//          red (ticket 02)
+#[test]
+fn a_bad_cookie_argument_never_prints_its_raw_value_to_stderr() {
+    const SECRET: &str = "SYNTHETICSECRET9f3b7cCOOKIE";
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "--cookie",
+            &format!("session={SECRET};barepair"),
+            "--quiet",
+        ])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a malformed cookie is a usage error: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("cookie"),
+        "the diagnostic must name the cookie flag problem: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&SECRET.to_lowercase()),
+        "the raw --cookie value must never reach stderr: {stderr}"
+    );
+}
+
+// SCENE:   operator passes -H with a header name that is not a valid
+//          HTTP token (a space in the name)
+// SEAM:    real binary -> static header validation -> exit code + stderr
+// ASSERTS: exit exactly 2 before any run, stderr names the header
+//          problem; a valid header run exits 0 (existing wire tests)
+// MUTANT:  let InvalidHeaderName fall through to the default anyhow
+//          exit 1 (today); the exact-code assertion goes red (ticket 02)
+#[test]
+fn a_bad_header_name_exits_2_before_any_run() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "-H",
+            "Bad Name: value",
+            "--duration",
+            "1",
+            "--quiet",
+        ])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "an invalid static header name is a usage error (exit 2), not a \
+         run failure (exit 1): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("header"),
+        "the diagnostic must name the header problem: {stderr}"
+    );
+}
+
+// SCENE:   operator passes -H whose value carries a control byte
+// SEAM:    real binary -> static header-value validation -> exit + stderr
+// ASSERTS: exit exactly 2 before any run, stderr names the header
+//          problem
+// MUTANT:  let InvalidHeaderValue fall through to the default anyhow
+//          exit 1 (today) or drop the malformed header silently; the
+//          exact-code assertion goes red (ticket 02)
+#[test]
+fn a_header_value_with_control_bytes_exits_2_before_any_run() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "-H",
+            "X-Test: bad\u{1}value",
+            "--duration",
+            "1",
+            "--quiet",
+        ])
+        .output()
+        .expect("spawn the CLI");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a header value with control bytes is a usage error (exit 2), \
+         not a run failure (exit 1): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("header"),
+        "the diagnostic must name the header problem: {stderr}"
     );
 }

@@ -506,3 +506,193 @@ fn parse_then_execute_and_execute_str_render_identically() {
         "parse-then-execute and execute_str must render identically"
     );
 }
+
+// SCENE:   template text holds the alias spelling inside a string literal
+// SEAM:    TemplateEngine::execute_str -> rendered output
+// ASSERTS: `{{ "{{ userID }}" }}` and a `{% set %}` string literal holding
+//          `{{ userID }}` both render the literal text `{{ userID }}`
+//          untouched, while the bare alias in the same engine still
+//          renders the user id (control: preprocessing is alive)
+// MUTANT:  run the alias rewrite without quote awareness; the `{% set %}`
+//          literal is rewritten to `{{ user_id }}` inside the string and
+//          renders that literal instead — this test goes red (ticket 02)
+#[test]
+fn string_literals_holding_the_alias_spelling_are_not_rewritten() {
+    let engine = TemplateEngine::new();
+    let ctx = TemplateContext::new("user-42".to_string());
+
+    let bare = engine
+        .execute_str("u={{ userID }}", &ctx)
+        .expect("bare alias renders");
+    assert_eq!(bare, "u=user-42", "control: the bare alias must rewrite");
+
+    let printed_literal = engine
+        .execute_str("{{ \"{{ userID }}\" }}", &ctx)
+        .expect("string literal directive renders");
+    assert_eq!(
+        printed_literal, "{{ userID }}",
+        "a string literal holding the alias spelling must stay verbatim"
+    );
+
+    let set_literal = engine
+        .execute_str("{% set x = \"{{ userID }}\" %}{{ x }}", &ctx)
+        .expect("set string literal renders");
+    assert_eq!(
+        set_literal, "{{ userID }}",
+        "alias text inside a quoted string in a block tag must not be \
+         rewritten to the user_id directive"
+    );
+}
+
+// SCENE:   embedder registers a parsed template under the generated name
+//          the compiler assigns its first compiled template
+// SEAM:    TemplateEngine::execute_str (registers `__compiled_0`) ->
+//          TemplateEngine::parse("__compiled_0", ..) -> execute_str
+// ASSERTS: parse refuses the colliding `__compiled_0` name, the compiled
+//          template still renders its own source afterwards, and a normal
+//          parsed name still registers and renders (control)
+// MUTANT:  let parse register `__compiled_0` in the shared environment
+//          unchecked; the parsed source overwrites the compiled entry
+//          and the re-render below returns parsed text — or the parse
+//          itself succeeds — and this test goes red (ticket 02)
+#[test]
+fn a_parsed_template_named_like_a_compiled_template_is_rejected() {
+    let engine = TemplateEngine::new();
+    let ctx = TemplateContext::new("user-9".to_string());
+
+    // First compiled template takes the generated name `__compiled_0`.
+    let first = engine
+        .execute_str("compiled {{ user_id }}", &ctx)
+        .expect("first template compiles");
+    assert_eq!(first, "compiled user-9");
+
+    let collision = engine.parse("__compiled_0", "parsed {{ user_id }}");
+    assert!(
+        collision.is_err(),
+        "parse must refuse the generated `__compiled_` name space: {collision:?}"
+    );
+
+    let after = engine
+        .execute_str("compiled {{ user_id }}", &ctx)
+        .expect("compiled template still renders after the refused parse");
+    assert_eq!(
+        after, "compiled user-9",
+        "the refused parse must not have overwritten the compiled entry"
+    );
+
+    let parsed = engine
+        .parse("greeting", "parsed {{ user_id }}")
+        .expect("a normal parsed name must still register");
+    let rendered = engine.execute(&parsed, &ctx).expect("parsed renders");
+    assert_eq!(rendered, "parsed user-9");
+}
+
+// SCENE:   a single-line file (no newline until EOF) far exceeds the
+//          cache budget left after a 60 MiB entry, and the writer holds
+//          the file open after sending more than the remaining budget
+// SEAM:    FileCache::get_lines on a real FIFO -> Err before EOF
+// ASSERTS: get_lines returns a byte-limit error while the writer still
+//          holds the FIFO open — the budget is charged per chunk
+//          streamed, not only when a line completes at newline/EOF.
+//          Positive control in the same test: a small single line loads.
+// MUTANT:  charge the budget only in finish_line (newline/EOF); the
+//          loader buffers the whole over-budget line and blocks for EOF
+//          behind the held-open writer, the 3 s reply deadline expires,
+//          and this test goes red (ticket 02)
+#[cfg(unix)]
+#[test]
+fn a_single_line_over_the_remaining_budget_is_refused_before_eof() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cache = Arc::new(FileCache::new());
+
+    // Positive control: an ordinary single line loads in a fresh cache.
+    let small = dir.path().join("small.txt");
+    std::fs::write(&small, "one-line-value").expect("write control fixture");
+    let lines = cache
+        .get_lines(path_str(&small))
+        .expect("control: a small single line must load");
+    assert_eq!(lines.as_slice(), ["one-line-value".to_string()]);
+
+    // Leave ~4 MiB of the one 64 MiB aggregate budget.
+    let prefill = sparse_file(dir.path(), "prefill.bin", 60 * MIB);
+    cache
+        .get_raw(path_str(&prefill))
+        .expect("60 MiB prefill is inside the aggregate cap");
+
+    let fifo = dir.path().join("single-line.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo must create the real FIFO fixture");
+
+    // Real writer: stream 8 MiB with no newline (one line, over the ~4 MiB
+    // remaining budget), then hold the FIFO open well past the deadline.
+    let writer_path = fifo.clone();
+    std::thread::spawn(move || {
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&writer_path)
+            .expect("open FIFO for writing");
+        let chunk = [b'a'; 8192];
+        for _ in 0..1024 {
+            if writer.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush();
+        std::thread::sleep(std::time::Duration::from_secs(6));
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let reader_cache = Arc::clone(&cache);
+    let reader_path = fifo.to_str().expect("utf8 fixture path").to_string();
+    std::thread::spawn(move || {
+        let result = reader_cache
+            .get_lines(&reader_path)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(result);
+    });
+
+    let outcome = rx.recv_timeout(std::time::Duration::from_secs(3));
+    let err = outcome
+        .expect(
+            "the loader must refuse before EOF; still blocked behind the \
+             held-open writer means the budget is charged only at \
+             newline/EOF, not per chunk streamed",
+        )
+        .expect_err("one line over the remaining aggregate budget must be refused");
+    assert!(
+        err.contains("byte limit"),
+        "the refusal must name the aggregate byte bound: {err}"
+    );
+}
+
+// SCENE:   a file that is one single 64 MiB line meets an empty cache
+// SEAM:    FileCache::get_lines on a real tempfile
+// ASSERTS: the load is refused with the aggregate byte-limit reason: the
+//          honest charge of the line (payload + per-line overhead)
+//          exceeds the one 64 MiB aggregate cap. Outcome pin for the
+//          single-line case; the per-chunk streaming charge is pinned
+//          separately by the FIFO test above (ticket 02/03).
+// MUTANT:  drop the streaming/insert byte accounting; the 64 MiB line is
+//          retained and this refusal goes red
+#[test]
+fn a_single_64mib_line_is_refused_by_the_aggregate_budget() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // Sparse zeros: one 64 MiB line with no newline anywhere.
+    let path = sparse_file(dir.path(), "huge-single-line.bin", 64 * MIB);
+
+    let cache = FileCache::new();
+    let err = cache
+        .get_lines(path_str(&path))
+        .expect_err("one 64 MiB line plus its honest per-line charge must be refused");
+    assert!(
+        err.to_string().contains("byte limit"),
+        "the refusal must name the aggregate byte bound: {err}"
+    );
+}

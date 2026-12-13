@@ -599,3 +599,51 @@ async fn a_shed_run_snapshot_is_measurement_invalid_on_every_path() {
     let frame = last_published_frame(&mut harness);
     assert_paths_agree(&snap, &frame);
 }
+
+// SCENE:   operator runs open loop at 1 rps with a 1 s steady phase and a
+//          2 s ramp-down (total 3 s) against a fast target, nobody cancels
+// SEAM:    LoadEngine::run -> run_rps loop -> natural expiry at
+//          start+total_duration -> await_drain -> snapshot
+// ASSERTS: run() returns on its own in <= 4 s (1 s of slack over the 3 s
+//          total), executed at least one request (upstream not silent),
+//          and inflight == 0 at return
+// MUTANT:  sleep_until(period) without clamping the wait to
+//          start+total_duration; near the ramp-down tail the period grows
+//          to tens of seconds, the loop parks past the end of the run,
+//          and the 4 s bound (ticket 03, scaled-down
+//          `--rate 1 --duration 5 --ramp-down 10` shape) goes red
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ramped_low_rps_run_expires_naturally_within_four_seconds() {
+    let server = latency_server().await;
+    let mut cfg = cfg_for(&server.url("/fast"));
+    cfg.target_rps = 1;
+    cfg.steady_dur_secs = 1;
+    cfg.ramp_down_secs = 2;
+    cfg.max_concurrency = 8;
+    let harness = Harness::new(cfg).expect("config should construct an engine");
+
+    let started = Instant::now();
+    let completed = tokio::time::timeout(Duration::from_secs(6), harness.run()).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        completed.is_ok(),
+        "a ramped 1+2 s run must expire on its own; it was still parked \
+         {elapsed:?} after start (the ramp-down tail period is not \
+         clamped to the run end)"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(4),
+        "natural expiry must land within 4 s for a 3 s total-duration run, \
+         took {elapsed:?}"
+    );
+    let snapshot = harness.snapshot();
+    assert!(
+        snapshot.requests >= 1,
+        "the run must have dispatched before expiring: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.inflight, 0,
+        "run() must drain admitted work before returning"
+    );
+}

@@ -1113,3 +1113,171 @@ async fn sigint_during_tui_run_exits_130_and_exports_partial_reports() {
          before SIGINT (small in-flight allowance for the drain window): {summary}"
     );
 }
+
+/// Render `app` into an 80x24 TestBackend and return the buffer text.
+fn rendered_text_at_80x24(app: &mut App) -> String {
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| app.render(frame, frame.area()))
+        .expect("frame draws at 80x24");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+// SCENE:   a start failure longer than the terminal is wide (over 100
+//          chars) is reported while the operator is on an 80x24 screen
+// SEAM:    App::render -> render_status_overlay -> TestBackend buffer
+// ASSERTS: a short status message is visible at 80x24 (control: the seam
+//          can see the overlay at all), and the >=100-char message's
+//          opening marker is visible too — the overlay must clamp to
+//          the screen instead of refusing to draw past its own width
+// MUTANT:  guard visibility on the unclamped block width
+//          (`area.width < msg.len()+6 -> return`); at 80x24 with a
+//          100+ char error the overlay never draws and the marker
+//          assertion goes red (ticket 02)
+#[test]
+fn a_long_status_overlay_is_visible_at_80x24() {
+    let mut control = App::new(cfg_for("http://127.0.0.1:9/x"));
+    control.status_msg = Some("cannot start: ZZSHORTMARKER".to_string());
+    let control_text = rendered_text_at_80x24(&mut control);
+    assert!(
+        control_text.contains("ZZSHORTMARKER"),
+        "control: a short status message must render at 80x24: {control_text:?}"
+    );
+
+    let long_msg = format!("cannot start: ZZOVERLAYSTART {}", "x".repeat(120));
+    assert!(
+        long_msg.len() >= 100,
+        "fixture error must be at least 100 chars, got {}: {long_msg}",
+        long_msg.len()
+    );
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    app.status_msg = Some(long_msg);
+    let text = rendered_text_at_80x24(&mut app);
+    assert!(
+        text.contains("ZZOVERLAYSTART"),
+        "a >=100-char error overlay must be visible at 80x24, not skipped \
+         for exceeding the width: {text:?}"
+    );
+}
+
+// SCENE:   operator runs the TUI against a stalled target at a rate the
+//          generator cannot sustain (the run sheds and is measurement-
+//          invalid), then sends SIGINT mid-run
+// SEAM:    real binary under PTY -> shed run -> kill -INT <binary pid> ->
+//          drain -> TuiRunOutcome{signalled} + invalid measurement ->
+//          cli shell precedence -> exit 130 + partial exports
+// ASSERTS: exit exactly 130 (signal outranks the invalid-measurement
+//          exit 1), the export triple exists, and the exported summary
+//          proves the run really shed (dropped_scheduled > 0) and ran
+//          (total_requests > 0) before the signal
+// MUTANT:  check measurement_invalid before signalled in
+//          `commands::tui_mode::run_tui`; a shed, signalled run exits 1
+//          and this test goes red (ticket 02 shell precedence).
+//          NOTE: the deeper `run_tui` tail precedence (signalled over a
+//          recorded run_failure) has no reachable black-box trigger —
+//          run_failure is set only by a panicked run task, and no
+//          production input was found that panics the engine task —
+//          so that branch is a documented blocker, not white-box faked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigint_during_a_shed_tui_run_exits_130_not_1_and_exports() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stall_hits = Arc::clone(&hits);
+    let server = serve(
+        Router::new().route(
+            "/stalled",
+            get(move |State(seen): State<Arc<AtomicUsize>>| async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "ok"
+            })
+            .with_state(stall_hits),
+        ),
+    )
+    .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let prefix = dir.path().join("shed-sigint");
+    let pidfile = dir.path().join("binary.pid");
+
+    let inner = format!(
+        "stty rows 40 cols 120; echo $$ > {}; exec {}",
+        shell_quote(pidfile.to_str().unwrap()),
+        shell_line(&tui_args("2000", "60", "5", &prefix))
+    );
+    let mut session = PtySession::spawn(&inner);
+    start_run_from_form(&mut session, &server.url("/stalled")).await;
+
+    // 128 form-default permits against 300 ms stalls at 2000 rps shed
+    // within the first burst; >128 handler entries prove saturation.
+    assert!(
+        wait_for_hits(&hits, 140, Duration::from_secs(15)).await,
+        "control: the stalled target must be saturated before SIGINT \
+         (hits={}); screen tail: {}",
+        hits.load(Ordering::SeqCst),
+        tail(&session.text(), 1200)
+    );
+
+    let pid_deadline = Instant::now() + Duration::from_secs(10);
+    let pid_text = loop {
+        if let Ok(text) = std::fs::read_to_string(&pidfile) {
+            break text;
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "the wrapper shell must record the binary pid before exec"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let pid: u32 = pid_text.trim().parse().expect("pidfile holds a pid");
+
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .output()
+        .expect("run kill");
+    assert!(
+        killed.status.success(),
+        "SIGINT must reach the binary pid {pid}: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+
+    let status = session.wait_exit(Duration::from_secs(20)).await;
+    session.finish_reading().await;
+    let screen = session.text();
+
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "signalled must outrank the shed run's measurement-invalid exit 1; \
+         screen tail: {}",
+        tail(&screen, 1500)
+    );
+    assert!(
+        screen.contains("SUMMARY"),
+        "the drained signal exit must print the partial summary; \
+         screen tail: {}",
+        tail(&screen, 1500)
+    );
+
+    let summary = assert_export_triple(dir.path(), "shed-sigint", &screen);
+    let dropped = summary["dropped_scheduled"]
+        .as_u64()
+        .expect("dropped_scheduled must be an integer");
+    assert!(
+        dropped > 0,
+        "control: the run must really have shed before the signal, \
+         otherwise the precedence assertion above is vacuous: {summary}"
+    );
+    let total = summary["total_requests"]
+        .as_u64()
+        .expect("total_requests must be an integer");
+    assert!(
+        total > 0,
+        "the partial export must describe the pre-signal run: {summary}"
+    );
+}
