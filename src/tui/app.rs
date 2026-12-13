@@ -5,9 +5,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tokio_util::sync::CancellationToken;
 
+use std::time::{Duration, Instant};
+
 use super::EventLoop;
 use super::TerminalGuard;
 use super::Theme;
+use super::commands::{CommandId, HintContext, by_leader_key, hints_for};
+use super::dialogs::{DialogOutcome, DialogStack, DialogState};
+use super::theme::ThemeName;
 use crate::core::config::{Config, Mode};
 use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
@@ -39,6 +44,10 @@ pub struct App {
     pub run_failure: Option<String>,
     pub width: u16,
     pub height: u16,
+    /// Open dialogs (TU-16); only the top dialog receives input.
+    pub dialogs: DialogStack,
+    /// Leader (`Ctrl+B`) deadline (TU-15); `None` when not armed.
+    pub leader_until: Option<Instant>,
 }
 
 impl App {
@@ -68,22 +77,152 @@ impl App {
             run_failure: None,
             width: 80,
             height: 24,
+            dialogs: DialogStack::new(),
+            leader_until: None,
+        }
+    }
+
+    /// True while a text field owns printable input (TU-15): the runner
+    /// form always focuses a field, and an open dialog owns its filter.
+    pub fn text_field_focused(&self) -> bool {
+        self.dialogs.is_open() || self.view == AppView::Runner
+    }
+
+    fn expire_leader(&mut self) {
+        if self
+            .leader_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.leader_until = None;
+        }
+    }
+
+    /// Execute a registry command. Returns true when the app should quit.
+    pub fn execute_command(&mut self, id: CommandId) -> bool {
+        match id {
+            CommandId::Quit => true,
+            CommandId::StartRun => {
+                self.try_start_run();
+                false
+            }
+            CommandId::StopRun => {
+                if self.run_active {
+                    self.stop_run();
+                }
+                false
+            }
+            CommandId::SwitchToConfig => {
+                self.view = AppView::Runner;
+                false
+            }
+            CommandId::SwitchToDashboard => {
+                self.view = AppView::Dashboard;
+                false
+            }
+            CommandId::ToggleView => {
+                self.view = if self.view == AppView::Runner {
+                    AppView::Dashboard
+                } else {
+                    AppView::Runner
+                };
+                false
+            }
+            CommandId::NextField => {
+                self.runner_view.focus_next();
+                false
+            }
+            CommandId::PrevField => {
+                self.runner_view.focus_prev();
+                false
+            }
+            CommandId::ToggleMode => {
+                self.runner_view.toggle_load_mode();
+                false
+            }
+            CommandId::OpenHelp => {
+                self.dialogs.push(DialogState::help());
+                false
+            }
+        }
+    }
+
+    fn apply_dialog_outcome(&mut self, outcome: DialogOutcome) -> bool {
+        match outcome {
+            DialogOutcome::None => false,
+            DialogOutcome::Close => {
+                self.dialogs.pop();
+                false
+            }
+            DialogOutcome::RunCommand(id) => {
+                self.dialogs.pop();
+                self.execute_command(id)
+            }
+            DialogOutcome::PickTheme(name) => {
+                self.dialogs.pop();
+                self.set_theme(name, false);
+                false
+            }
+        }
+    }
+
+    /// Switch the active theme, optionally persisting the picker choice.
+    pub fn set_theme(&mut self, name: ThemeName, persist: bool) {
+        self.theme = Theme::from_name(name);
+        if persist {
+            let _ = super::theme::persist_theme(name);
         }
     }
 
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        // Global keys (work on any view)
-        match (key.modifiers, key.code) {
-            (_, KeyCode::Char('c')) | (_, KeyCode::Char('q'))
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                return true;
+        self.expire_leader();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // TU-2: Ctrl+C / Ctrl+Q quit through every layer (leader, dialog).
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+            return true;
+        }
+
+        // TU-15 leader chord: the next key after Ctrl+B is a command.
+        if self.leader_until.is_some() {
+            self.leader_until = None;
+            return match key.code {
+                KeyCode::Esc => false,
+                KeyCode::Char(ch) => match by_leader_key(ch.to_ascii_lowercase()) {
+                    Some(def) => self.execute_command(def.id),
+                    None => false,
+                },
+                _ => false,
+            };
+        }
+
+        // TU-16: an open dialog traps keys; Esc closes it (not quit).
+        if self.dialogs.is_open() {
+            let outcome = match self.dialogs.top().map(|top| top.handle_key(key)) {
+                Some(outcome) => outcome,
+                None => DialogOutcome::None,
+            };
+            return self.apply_dialog_outcome(outcome);
+        }
+
+        // TU-15 leader arm: never while a text field has focus.
+        if ctrl && key.code == KeyCode::Char('b') {
+            if !self.text_field_focused() {
+                self.leader_until = Some(Instant::now() + Duration::from_secs(2));
             }
-            (_, KeyCode::Char('s'))
-                if key.modifiers.contains(KeyModifiers::CONTROL) && self.run_active =>
-            {
+            return false;
+        }
+
+        // TU-17 help opener outside text fields.
+        if key.code == KeyCode::Char('?') && !ctrl && !self.text_field_focused() {
+            self.dialogs.push(DialogState::help());
+            return false;
+        }
+
+        // Global keys preserved from TU-6 (work on any view).
+        match (key.modifiers, key.code) {
+            (_, KeyCode::Char('s')) if ctrl && self.run_active => {
                 self.stop_run();
                 return false;
             }
@@ -96,12 +235,7 @@ impl App {
                 return false;
             }
             (KeyModifiers::SHIFT, KeyCode::Left) | (KeyModifiers::SHIFT, KeyCode::Right) => {
-                self.view = if self.view == AppView::Runner {
-                    AppView::Dashboard
-                } else {
-                    AppView::Runner
-                };
-                return false;
+                return self.execute_command(CommandId::ToggleView);
             }
             _ => {}
         }
@@ -110,9 +244,8 @@ impl App {
         // config comes from the runner form, so a bad value there is
         // reported in the status line rather than taking the process
         // down mid-render.
-        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.try_start_run();
-            return false;
+        if key.code == KeyCode::Char('r') && ctrl {
+            return self.execute_command(CommandId::StartRun);
         }
 
         match self.view {
@@ -147,6 +280,16 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        // TU-16/18: an open dialog receives mouse first (click rows,
+        // wheel scroll, click-outside closes).
+        if self.dialogs.is_open() {
+            let outcome = match self.dialogs.top().map(|top| top.handle_mouse(mouse)) {
+                Some(outcome) => outcome,
+                None => DialogOutcome::None,
+            };
+            let _ = self.apply_dialog_outcome(outcome);
+            return;
+        }
         if self.view == AppView::Runner {
             // Offset for header
             let mut m = mouse;
@@ -248,11 +391,13 @@ impl App {
             }
         }
 
-        render_help_bar(frame, chunks[2], &self.theme, active_tab);
+        render_status_bar(frame, chunks[2], self);
 
         if let Some(ref msg) = self.status_msg {
             render_status_overlay(frame, area, msg, &self.theme);
         }
+
+        self.dialogs.render(frame, area, &self.theme);
     }
 }
 
@@ -299,40 +444,69 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
     frame.render_widget(para, area);
 }
 
-fn render_help_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &str) {
-    let bindings: Vec<(&str, &str)> = if active_tab == "Config" {
-        vec![
-            ("Esc/Ctrl+C/Ctrl+Q", "Quit"),
-            ("Tab", "Next"),
-            ("Space", "Mode"),
-            ("Shift+Arrow", "Tab"),
-            ("Ctrl+R", "Run"),
-        ]
+/// TU-20 status bar: registry-generated contextual hints, current
+/// theme name, and run/measurement-valid state. Validity is a text
+/// label, never colour alone.
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let theme = &app.theme;
+    let context = if app.dialogs.is_open() {
+        HintContext::Dialog
     } else {
-        vec![
-            ("Esc/Ctrl+C/Ctrl+Q", "Quit"),
-            ("Ctrl+S", "Stop"),
-            ("Ctrl+R", "Run"),
-            ("Shift+Arrow", "Tab"),
-        ]
+        match app.view {
+            AppView::Runner => HintContext::Config,
+            AppView::Dashboard => HintContext::Dashboard,
+        }
     };
 
-    let spans: Vec<Span> = bindings
-        .iter()
-        .flat_map(|(key, desc)| {
-            vec![
-                Span::styled(
-                    format!(" {} ", key),
-                    Style::default()
-                        .fg(theme.bg)
-                        .bg(theme.secondary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" {} ", desc), Style::default().fg(theme.text)),
-                Span::raw("   "),
-            ]
-        })
-        .collect();
+    let mut spans: Vec<Span> = Vec::new();
+    if app.leader_until.is_some() {
+        spans.push(Span::styled(
+            " Leader: next key is a chord ",
+            Style::default()
+                .fg(theme.on_accent)
+                .bg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            " r run · s stop · q quit · h help · Esc cancel ",
+            Style::default().fg(theme.text),
+        ));
+    } else {
+        for (key, desc) in hints_for(context, app.run_active) {
+            spans.push(Span::styled(
+                format!(" {key} "),
+                Style::default()
+                    .fg(theme.on_accent)
+                    .bg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!(" {desc} "),
+                Style::default().fg(theme.text),
+            ));
+            spans.push(Span::raw("   "));
+        }
+    }
+
+    spans.push(Span::styled(
+        format!(" theme:{} ", theme.name.as_str()),
+        theme.subtle_style(),
+    ));
+    spans.push(Span::styled(
+        format!(" {} ", app.dash_view.status),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
+    if app.dash_view.stats.dropped_scheduled > 0 {
+        spans.push(Span::styled(
+            " MEASUREMENT INVALID ",
+            Style::default()
+                .fg(theme.on_accent)
+                .bg(theme.error)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(" MEASUREMENT VALID ", theme.subtle_style()));
+    }
 
     let block = Block::default()
         .borders(Borders::TOP)
@@ -611,6 +785,79 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn leader_chord_fires_in_dashboard_and_esc_cancels() {
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        assert!(!app.handle_key(ctrl('b')), "Ctrl+B arms, not quit");
+        assert!(app.leader_until.is_some());
+        assert!(!app.handle_key(key(KeyCode::Char('v'))), "chord toggles");
+        assert_eq!(app.view, AppView::Runner);
+        assert!(app.leader_until.is_none());
+
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        app.handle_key(ctrl('b'));
+        assert!(!app.handle_key(key(KeyCode::Esc)), "Esc cancels leader");
+        assert_eq!(app.view, AppView::Dashboard);
+        assert!(app.leader_until.is_none());
+
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        app.handle_key(ctrl('b'));
+        assert!(app.handle_key(key(KeyCode::Char('q'))), "leader q quits");
+    }
+
+    #[test]
+    fn leader_never_fires_in_runner_field_and_digits_still_type() {
+        let mut app = App::new(Config::default());
+        let url_before = app.runner_view.inputs[0].1.value().to_string();
+        assert!(!app.handle_key(ctrl('b')));
+        assert!(app.leader_until.is_none(), "no leader in a text field");
+        assert!(!app.handle_key(key(KeyCode::Char('1'))));
+        assert_eq!(
+            app.runner_view.inputs[0].1.value(),
+            format!("{url_before}1")
+        );
+    }
+
+    #[test]
+    fn question_opens_help_only_outside_fields_and_esc_layers() {
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        assert!(!app.handle_key(key(KeyCode::Char('?'))));
+        assert!(app.dialogs.is_open());
+        // Esc closes the dialog, not the app (TU-15/16 layering).
+        assert!(!app.handle_key(key(KeyCode::Esc)));
+        assert!(!app.dialogs.is_open());
+        // Esc at the root still quits (TU-6).
+        assert!(app.handle_key(key(KeyCode::Esc)));
+
+        // In the runner form, '?' is field text.
+        let mut app = App::new(Config::default());
+        assert!(!app.handle_key(key(KeyCode::Char('?'))));
+        assert!(!app.dialogs.is_open());
+        assert!(app.runner_view.inputs[0].1.value().contains('?'));
+    }
+
+    #[test]
+    fn ctrl_c_quits_through_open_dialog() {
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.dialogs.is_open());
+        assert!(app.handle_key(ctrl('c')), "TU-2 quit beats dialog trap");
+    }
 
     // MUTANT: swap the Signalled/DrawError precedence in `tui_tail`; the
     // rows with both flags set go red.

@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod banner;
+pub mod commands;
+pub mod dialogs;
 pub mod event;
 pub mod fuzzy;
 pub mod guard;

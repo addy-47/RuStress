@@ -1,0 +1,442 @@
+//! Dialog stack (TU-16): focus-trapped overlays over the current view.
+//! Rendering uses the ratatui `Clear` + centered-rect pattern. Dialogs
+//! never block the loop (TU-4); all state changes are O(rows).
+
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+use super::commands::{COMMANDS, CommandId};
+use super::fuzzy::fuzzy_score;
+use super::theme::{Theme, ThemeName};
+
+/// One selectable row in a list dialog.
+#[derive(Debug, Clone)]
+pub struct DialogEntry {
+    pub label: String,
+    pub hint: String,
+    pub command: Option<CommandId>,
+    pub theme: Option<ThemeName>,
+}
+
+impl DialogEntry {
+    fn new(label: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            hint: hint.into(),
+            command: None,
+            theme: None,
+        }
+    }
+
+    fn for_command(id: CommandId) -> Self {
+        let def = COMMANDS.iter().find(|def| def.id == id);
+        match def {
+            Some(def) => Self {
+                label: format!("{} — {}", def.group, def.title),
+                hint: def.keybind.to_string(),
+                command: Some(id),
+                theme: None,
+            },
+            None => Self::new("Unknown", ""),
+        }
+    }
+}
+
+/// What a dialog key/mouse action asks `App` to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogOutcome {
+    None,
+    Close,
+    RunCommand(CommandId),
+    PickTheme(ThemeName),
+}
+
+/// A single open dialog: filter text plus selectable entries.
+#[derive(Debug)]
+pub struct DialogState {
+    pub title: String,
+    entries: Vec<DialogEntry>,
+    query: String,
+    selected: usize,
+    scroll: usize,
+    /// Last rendered rects for mouse hit-testing (set during render).
+    pub area: Rect,
+    pub row_rects: Vec<Rect>,
+}
+
+impl DialogState {
+    pub fn new(title: impl Into<String>, entries: Vec<DialogEntry>) -> Self {
+        Self {
+            title: title.into(),
+            entries,
+            query: String::new(),
+            selected: 0,
+            scroll: 0,
+            area: Rect::default(),
+            row_rects: Vec::new(),
+        }
+    }
+
+    /// Help dialog generated from the full registry (TU-17).
+    pub fn help() -> Self {
+        let entries = COMMANDS
+            .iter()
+            .map(|def| DialogEntry {
+                label: format!("{} — {}", def.group, def.title),
+                hint: def.keybind.to_string(),
+                command: Some(def.id),
+                theme: None,
+            })
+            .collect();
+        Self::new("Help — all bindings", entries)
+    }
+
+    pub fn from_entries(title: impl Into<String>, entries: Vec<DialogEntry>) -> Self {
+        Self::new(title, entries)
+    }
+
+    pub fn entry_for_command(id: CommandId) -> DialogEntry {
+        DialogEntry::for_command(id)
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let query = self.query.trim();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || fuzzy_score(query, &format!("{} {}", entry.label, entry.hint)).is_some()
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn selected_entry(&self) -> Option<&DialogEntry> {
+        let filtered = self.filtered_indices();
+        filtered
+            .get(self.selected)
+            .map(|index| &self.entries[*index])
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.filtered_indices().len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    fn activate_selected(&self) -> DialogOutcome {
+        match self.selected_entry() {
+            Some(entry) if entry.command.is_some() => {
+                DialogOutcome::RunCommand(entry.command.unwrap_or(CommandId::Quit))
+            }
+            Some(entry) if entry.theme.is_some() => {
+                DialogOutcome::PickTheme(entry.theme.unwrap_or(ThemeName::Rustress))
+            }
+            _ => DialogOutcome::None,
+        }
+    }
+
+    /// Handle a key inside the dialog. Esc/back closes; Up/Down move;
+    /// printable characters edit the filter; Enter activates the row.
+    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> DialogOutcome {
+        match key.code {
+            KeyCode::Esc => DialogOutcome::Close,
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                DialogOutcome::None
+            }
+            KeyCode::Down => {
+                let len = self.filtered_indices().len();
+                if len > 0 {
+                    self.selected = (self.selected + 1).min(len - 1);
+                }
+                DialogOutcome::None
+            }
+            KeyCode::Enter => self.activate_selected(),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+                self.scroll = 0;
+                DialogOutcome::None
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                self.query.push(ch);
+                self.selected = 0;
+                self.scroll = 0;
+                DialogOutcome::None
+            }
+            _ => DialogOutcome::None,
+        }
+    }
+
+    /// Mouse: wheel moves the selection; click a row selects and
+    /// activates it; click outside the dialog closes it (TU-16/18).
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> DialogOutcome {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                let len = self.filtered_indices().len();
+                if len > 0 {
+                    self.selected = (self.selected + 1).min(len - 1);
+                }
+                DialogOutcome::None
+            }
+            MouseEventKind::ScrollUp => {
+                self.selected = self.selected.saturating_sub(1);
+                DialogOutcome::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !contains(self.area, mouse.column, mouse.row) {
+                    return DialogOutcome::Close;
+                }
+                for (row, rect) in self.row_rects.iter().enumerate() {
+                    if contains(*rect, mouse.column, mouse.row) {
+                        self.selected = self.scroll + row;
+                        self.clamp_selection();
+                        return self.activate_selected();
+                    }
+                }
+                DialogOutcome::None
+            }
+            _ => DialogOutcome::None,
+        }
+    }
+
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        self.clamp_selection();
+        let popup = centered_rect(area, 70, 60);
+        self.area = popup;
+        frame.render_widget(Clear, popup);
+
+        let chunks = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(popup);
+        let list_area = chunks[1];
+
+        let visible = list_area.height.saturating_sub(0) as usize;
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        }
+        if visible > 0 && self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+
+        let filtered = self.filtered_indices();
+        let mut lines: Vec<Line> = Vec::new();
+        self.row_rects.clear();
+        for (row, index) in filtered
+            .iter()
+            .skip(self.scroll)
+            .take(visible.max(1))
+            .enumerate()
+        {
+            let entry = &self.entries[*index];
+            let is_selected = self.scroll + row == self.selected;
+            let marker = if is_selected { "▶ " } else { "  " };
+            let style = if is_selected {
+                Style::default()
+                    .fg(theme.on_accent)
+                    .bg(theme.primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{marker}{}", entry.label), style),
+                Span::styled(format!("  [{}]", entry.hint), theme.subtle_style()),
+            ]));
+            self.row_rects.push(Rect {
+                x: list_area.x,
+                y: list_area.y + row as u16,
+                width: list_area.width,
+                height: 1,
+            });
+        }
+        if filtered.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (no matches)",
+                theme.subtle_style(),
+            )));
+        }
+
+        let block = Block::default()
+            .title(format!(" {} ", self.title))
+            .borders(Borders::ALL)
+            .border_style(theme.focused_border_style())
+            .style(Style::default().bg(theme.surface).fg(theme.text));
+        frame.render_widget(
+            Paragraph::new(format!("Filter: {}▏", self.query))
+                .style(theme.normal_field_style())
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(theme.border_style())
+                        .title(" filter "),
+                ),
+            chunks[0],
+        );
+        frame.render_widget(Paragraph::new(lines).block(block), list_area);
+        frame.render_widget(
+            Paragraph::new(
+                "Up/Down select · Enter run · Esc close · click row run · click outside close",
+            )
+            .style(theme.subtle_style()),
+            chunks[2],
+        );
+    }
+}
+
+/// Stack of open dialogs; only the top dialog receives input (TU-16).
+#[derive(Debug, Default)]
+pub struct DialogStack {
+    stack: Vec<DialogState>,
+}
+
+impl DialogStack {
+    pub fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+
+    pub fn push(&mut self, dialog: DialogState) {
+        self.stack.push(dialog);
+    }
+
+    pub fn pop(&mut self) -> Option<DialogState> {
+        self.stack.pop()
+    }
+
+    pub fn top(&mut self) -> Option<&mut DialogState> {
+        self.stack.last_mut()
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        if let Some(top) = self.stack.last_mut() {
+            top.render(frame, area, theme);
+        }
+    }
+}
+
+fn contains(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+/// Centered rect at the given percent of `area` (Clear + popup pattern).
+pub fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
+    let vertical = Layout::default()
+        .direction(ratatui::layout::Direction::Vertical)
+        .constraints([Constraint::Percentage(percent_y)])
+        .split(area)[0];
+    let horizontal = Layout::default()
+        .direction(ratatui::layout::Direction::Horizontal)
+        .constraints([Constraint::Percentage(percent_x)])
+        .split(vertical)[0];
+    Rect {
+        x: area.x + area.width.saturating_sub(horizontal.width) / 2,
+        y: area.y + area.height.saturating_sub(vertical.height) / 2,
+        width: horizontal.width,
+        height: vertical.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn help_dialog_lists_every_registered_command() {
+        let dialog = DialogState::help();
+        for def in COMMANDS {
+            let entry = dialog
+                .entries
+                .iter()
+                .find(|entry| entry.label.contains(def.title));
+            assert!(entry.is_some(), "help missing {}", def.title);
+        }
+    }
+
+    #[test]
+    fn filter_narrows_entries_and_esc_closes() {
+        let mut dialog = DialogState::help();
+        for ch in "quit".chars() {
+            assert_eq!(
+                dialog.handle_key(key(KeyCode::Char(ch))),
+                DialogOutcome::None
+            );
+        }
+        let selected = dialog.selected_entry().expect("quit row selected");
+        assert!(selected.label.contains("Quit"), "{}", selected.label);
+        assert_eq!(dialog.handle_key(key(KeyCode::Esc)), DialogOutcome::Close);
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::RunCommand(CommandId::Quit)
+        );
+    }
+
+    #[test]
+    fn stack_push_pop_and_top_only() {
+        let mut stack = DialogStack::new();
+        assert!(!stack.is_open());
+        stack.push(DialogState::help());
+        stack.push(DialogState::help());
+        assert_eq!(stack.depth(), 2);
+        assert!(stack.top().is_some());
+        assert!(stack.pop().is_some());
+        assert_eq!(stack.depth(), 1);
+    }
+
+    #[test]
+    fn click_outside_closes_and_wheel_moves_selection() {
+        let mut dialog = DialogState::help();
+        dialog.area = Rect {
+            x: 10,
+            y: 5,
+            width: 40,
+            height: 10,
+        };
+        let outside = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(dialog.handle_mouse(outside), DialogOutcome::Close);
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(dialog.handle_mouse(wheel), DialogOutcome::None);
+        assert_eq!(dialog.selected, 1);
+    }
+}
