@@ -80,10 +80,14 @@ impl FileCache {
     /// a 24-byte malloc-chunk minimum. On 64-bit, a one-character line
     /// charges 88 bytes and a 100-byte line charges 164 bytes — short
     /// lines cannot hide their per-line overhead behind a tiny payload.
-    fn line_charge(line: &str) -> u64 {
+    fn line_charge_len(len: usize) -> u64 {
         (2 * std::mem::size_of::<String>() as u64)
             .saturating_add(16)
-            .saturating_add((line.len() as u64).max(24))
+            .saturating_add((len as u64).max(24))
+    }
+
+    fn line_charge(line: &str) -> u64 {
+        Self::line_charge_len(line.len())
     }
 
     /// Honest retained charge for a lines entry: `line_charge` per line.
@@ -185,6 +189,18 @@ impl FileCache {
                         start += rel + 1;
                     }
                     current.extend_from_slice(&buf[start..]);
+                    // Charge the in-progress line per chunk, not only at
+                    // its terminating newline: one huge line would
+                    // otherwise buffer the whole per-file limit before
+                    // any budget check ran.
+                    let projected = charge.saturating_add(Self::line_charge_len(current.len()));
+                    if projected > remaining {
+                        return Err(TemplateError::CacheByteLimit {
+                            cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                            path: path.to_string(),
+                            bytes: projected,
+                        });
+                    }
                     buf.len()
                 }
             };

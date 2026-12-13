@@ -18,7 +18,7 @@ pub fn current_rps(cfg: &Config, elapsed_secs: f64) -> f64 {
     }
 
     // Steady state
-    let steady_end = (cfg.ramp_up_secs + cfg.steady_dur_secs) as f64;
+    let steady_end = cfg.ramp_up_secs.saturating_add(cfg.steady_dur_secs) as f64;
     if steady_end == 0.0 {
         // No steady phase, go to ramp-down
     } else if elapsed_secs < steady_end {
@@ -26,7 +26,10 @@ pub fn current_rps(cfg: &Config, elapsed_secs: f64) -> f64 {
     }
 
     // Ramp-down phase
-    let total_dur = (cfg.ramp_up_secs + cfg.steady_dur_secs + cfg.ramp_down_secs) as f64;
+    let total_dur = cfg
+        .ramp_up_secs
+        .saturating_add(cfg.steady_dur_secs)
+        .saturating_add(cfg.ramp_down_secs) as f64;
     if elapsed_secs < total_dur {
         if cfg.ramp_down_secs == 0 {
             return 0.0;

@@ -247,6 +247,31 @@ impl Config {
             ));
         }
 
+        // Static header syntax is an input error (exit 2 at the CLI), so it
+        // is rejected here at construction rather than failing request
+        // builds mid-run. Messages name the rule and the header name only:
+        // values are credentials and never echoed.
+        for (name, value) in &self.headers {
+            if !is_valid_http_token(name) {
+                errors.push(format!(
+                    "header name must be a valid HTTP token (got '{name}')"
+                ));
+                continue;
+            }
+            if !is_valid_header_value(value) {
+                errors.push(format!(
+                    "header value for '{name}' contains invalid control characters"
+                ));
+                continue;
+            }
+            if name.eq_ignore_ascii_case("cookie")
+                && !value.contains("{{")
+                && !is_valid_cookie_value(value)
+            {
+                errors.push("cookie header value must be name=value pairs".into());
+            }
+        }
+
         if self.think_time_ms > MAX_THINK_TIME_MS {
             errors.push(format!(
                 "think_time_ms must be at most {MAX_THINK_TIME_MS} (got {})",
@@ -379,6 +404,40 @@ fn is_valid_http_token(token: &str) -> bool {
                         | b'~'
                 )
         })
+}
+
+/// Whether a static header value carries no control characters.
+///
+/// Mirrors what `http::HeaderValue` accepts: tab and visible ASCII plus
+/// obs-text bytes are valid; other controls and DEL are not. Templated
+/// values pass this static check on their literal text (directives are
+/// visible ASCII); a render that produces controls is rejected when the
+/// request is built.
+fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
+/// Whether a static `Cookie` header value is `name=value` pairs separated
+/// by `;`, with a non-empty name and value per pair. Mirrors the CLI
+/// `--cookie` parser; `split_once('=')` keeps `==` padding in values.
+fn is_valid_cookie_value(value: &str) -> bool {
+    let mut pairs = 0;
+    for segment in value.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Some((name, pair_value)) = segment.split_once('=') else {
+            return false;
+        };
+        if name.trim().is_empty() || pair_value.trim().is_empty() {
+            return false;
+        }
+        pairs += 1;
+    }
+    pairs > 0
 }
 
 fn default_method() -> String {

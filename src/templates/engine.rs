@@ -331,7 +331,18 @@ impl TemplateEngine {
     }
 
     /// Parse and store a template by name.
+    ///
+    /// Names starting with `__compiled_` are rejected: that prefix is the
+    /// generated-name namespace `compile_once` registers under, so a
+    /// caller-chosen name there would collide with (and silently replace)
+    /// a compiled template in the shared environment.
     pub fn parse(&self, name: &str, text: &str) -> Result<ParsedTemplate, TemplateError> {
+        if name.starts_with("__compiled_") {
+            return Err(TemplateError::ParseNamed {
+                name: name.to_string(),
+                message: "names starting with '__compiled_' are reserved".to_string(),
+            });
+        }
         // Preprocess once (same pass as `compile`), then validate literals.
         let processed = Self::preprocess(text).into_owned();
         Self::validate_literals(&processed)?;
@@ -559,14 +570,21 @@ impl TemplateEngine {
                             None => break,
                         }
                     } else {
-                        search_from = start + 2;
+                        // Skip the whole tag quote-aware: a `{{` inside a
+                        // `{% ... %}` string literal is text, not a directive.
+                        match Self::find_directive_close(bytes, start + 2, *b"%}") {
+                            Some(end) => search_from = end + 2,
+                            None => break,
+                        }
                     }
                 }
                 Some(b'{') => {
-                    let Some(end_rel) = input[start + 2..].find("}}") else {
+                    // Quote-aware close: a `}}` inside a string literal does
+                    // not end the directive, and an alias-shaped string
+                    // inside one is never rewritten.
+                    let Some(end) = Self::find_directive_close(bytes, start + 2, *b"}}") else {
                         break;
                     };
-                    let end = start + 2 + end_rel;
                     // Optional whitespace-control dashes and inner
                     // whitespace around the alias are not part of the
                     // alias; a matched rewrite preserves the dashes.
@@ -607,6 +625,36 @@ impl TemplateEngine {
             }
             None => Cow::Borrowed(input),
         }
+    }
+
+    /// Find a directive closing delimiter at or after `from`, skipping
+    /// single- and double-quoted string literals (with backslash escapes).
+    /// Returns the delimiter's start index. Quotes are ASCII, so scanning
+    /// bytes cannot split a multi-byte UTF-8 character.
+    fn find_directive_close(bytes: &[u8], from: usize, delim: [u8; 2]) -> Option<usize> {
+        let mut quote: Option<u8> = None;
+        let mut i = from;
+        while i < bytes.len() {
+            if let Some(q) = quote {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == delim[0] && i + 1 < bytes.len() && bytes[i + 1] == delim[1] {
+                return Some(i);
+            }
+            if bytes[i] == b'\'' || bytes[i] == b'"' {
+                quote = Some(bytes[i]);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Find `needle` in `bytes` at or after `from`; returns its start index.

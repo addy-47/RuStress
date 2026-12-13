@@ -344,12 +344,15 @@ fn render_help_bar(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab:
 }
 
 fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &Theme) {
-    let block_width = msg.len() as u16 + 6;
     let block_height = 3;
-    if area.width < block_width || area.height < block_height {
+    if area.width == 0 || area.height < block_height {
         return;
     }
-    let popup_width = block_width.min(60);
+    // Clamp the width to the screen before any visibility decision: a
+    // long validation error must still show (truncated) at 80x24 instead
+    // of being suppressed for exceeding the terminal width.
+    let desired = msg.chars().count().saturating_add(6);
+    let popup_width = desired.min(60).min(area.width as usize) as u16;
     let popup_area = Rect {
         x: area.x + (area.width - popup_width) / 2,
         y: area.y + (area.height - block_height) / 2,
@@ -548,12 +551,17 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
     app.check_completion();
 
     // Teardown happens in TerminalGuard::drop when this function returns, on
-    // every arm below. A signalled exit is reported in the outcome (B7) so
-    // the CLI shell can export its partial results before mapping it to
-    // exit 130, mirroring headless; a draw failure outranks it because that
-    // run already failed on its own terms. A failed run task likewise
-    // returns an error (the entry point's default exit 1) instead of the
-    // success outcome, so a panic is never reported as a completed test.
+    // every arm below. Exit precedence mirrors headless: signalled (130)
+    // outranks a failed run (1), which outranks clean completion (0). A
+    // signalled exit is reported in the outcome (B7) so the CLI shell can
+    // export its partial results before mapping it to exit 130, even when
+    // the run also failed or a draw failed: the operator's signal is the
+    // reason the session ended. Without a signal, a draw failure or a
+    // failed run task returns an error (exit 1) instead of the success
+    // outcome, so a panic is never reported as a completed test.
+    if signalled {
+        return Ok(TuiRunOutcome { stats, signalled });
+    }
     match draw_error {
         Some(e) => Err(e.into()),
         None => match app.run_failure.take() {

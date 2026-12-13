@@ -8,9 +8,12 @@ use rustress::core::constants::VERSION;
 pub enum CliError {
     #[error("{0}")]
     Config(String),
-    #[error("invalid -H header '{0}': expected 'Key: Value' (missing ':')")]
+    // Carries the rejection reason only, never the raw `-H` argument:
+    // header values are credentials and must not reach stderr.
+    #[error("invalid -H header: {0}")]
     InvalidHeader(String),
-    #[error("{0}")]
+    // Carries the rejection reason only, never the raw `--cookie` argument.
+    #[error("invalid --cookie: {0}")]
     InvalidCookie(String),
 }
 
@@ -279,10 +282,12 @@ impl Cli {
         // silently dropped header.
         for h in &self.header {
             let Some((key, value)) = h.split_once(':') else {
-                return Err(CliError::InvalidHeader(h.clone()));
+                return Err(CliError::InvalidHeader(
+                    "expected 'Key: Value' (missing ':')".to_string(),
+                ));
             };
             if key.trim().is_empty() {
-                return Err(CliError::InvalidHeader(h.clone()));
+                return Err(CliError::InvalidHeader("empty header name".to_string()));
             }
             cfg.headers
                 .insert(key.trim().to_string(), value.trim().to_string());
@@ -318,31 +323,27 @@ fn parse_cookie_header(raw: &str) -> Result<Vec<String>, CliError> {
             continue;
         }
         let Some((name, value)) = segment.split_once('=') else {
-            return Err(CliError::InvalidCookie(format!(
-                "invalid --cookie '{raw}': expected name=value"
-            )));
+            return Err(CliError::InvalidCookie("expected name=value".to_string()));
         };
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() || value.is_empty() {
-            return Err(CliError::InvalidCookie(format!(
-                "invalid --cookie '{raw}': a pair needs a name and a value"
-            )));
+            return Err(CliError::InvalidCookie(
+                "a pair needs a name and a value".to_string(),
+            ));
         }
         if name.contains('\r')
             || name.contains('\n')
             || value.contains('\r')
             || value.contains('\n')
         {
-            return Err(CliError::InvalidCookie(format!(
-                "invalid --cookie '{raw}': control characters are not allowed"
-            )));
+            return Err(CliError::InvalidCookie(
+                "control characters are not allowed".to_string(),
+            ));
         }
         pairs.push(format!("{name}={value}"));
     }
     if pairs.is_empty() {
-        return Err(CliError::InvalidCookie(format!(
-            "invalid --cookie '{raw}': no name=value pairs"
-        )));
+        return Err(CliError::InvalidCookie("no name=value pairs".to_string()));
     }
     Ok(pairs)
 }

@@ -199,7 +199,7 @@ impl LoadEngine {
             // read it, and the id was already stable across iterations.
             let ctx = TemplateContext::new(user_id);
             loop {
-                if cancel.is_cancelled() || start.elapsed() > total_duration {
+                if cancel.is_cancelled() || start.elapsed() >= total_duration {
                     break;
                 }
 

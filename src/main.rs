@@ -106,9 +106,18 @@ async fn main() -> Result<()> {
         }
         Err(e)
             if e.chain().any(|cause| {
-                cause
-                    .downcast_ref::<RunnerError>()
-                    .is_some_and(|err| matches!(err, RunnerError::Config(_)))
+                cause.downcast_ref::<RunnerError>().is_some_and(|err| {
+                    // Static input syntax (config validation, plus header
+                    // and method syntax rejected when the request plan is
+                    // built) is an invalid-flags failure: exit 2, never 1.
+                    matches!(
+                        err,
+                        RunnerError::Config(_)
+                            | RunnerError::InvalidMethod(_)
+                            | RunnerError::InvalidHeaderName { .. }
+                            | RunnerError::InvalidHeaderValue { .. }
+                    )
+                })
             }) =>
         {
             // Print the config cause itself so the diagnostic keeps its
@@ -116,9 +125,15 @@ async fn main() -> Result<()> {
             // never reaches this arm: it reports validation in its status
             // line instead of returning the error.
             match e.chain().find_map(|cause| {
-                cause
-                    .downcast_ref::<RunnerError>()
-                    .filter(|err| matches!(err, RunnerError::Config(_)))
+                cause.downcast_ref::<RunnerError>().filter(|err| {
+                    matches!(
+                        err,
+                        RunnerError::Config(_)
+                            | RunnerError::InvalidMethod(_)
+                            | RunnerError::InvalidHeaderName { .. }
+                            | RunnerError::InvalidHeaderValue { .. }
+                    )
+                })
             }) {
                 Some(cause) => eprintln!("{cause}"),
                 None => eprintln!("{e}"),
