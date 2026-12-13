@@ -18,7 +18,7 @@ pub fn render_metric_card(
         .title(Span::styled(
             title,
             Style::default()
-                .fg(theme.secondary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -30,32 +30,9 @@ pub fn render_metric_card(
     frame.render_widget(paragraph, area);
 }
 
-/// Render a status badge (RUNNING/DRAINING/FINISHED).
-pub fn status_badge_text(status: &str) -> (String, Style) {
-    match status {
-        "RUNNING" => (
-            " ● RUNNING ".to_string(),
-            Style::default()
-                .fg(ratatui::style::Color::Rgb(85, 239, 196))
-                .add_modifier(Modifier::BOLD),
-        ),
-        "DRAINING" => (
-            " ◐ DRAINING ".to_string(),
-            Style::default()
-                .fg(ratatui::style::Color::Rgb(253, 203, 110))
-                .add_modifier(Modifier::BOLD),
-        ),
-        "FINISHED" => (
-            " ■ FINISHED ".to_string(),
-            Style::default()
-                .fg(ratatui::style::Color::Rgb(150, 150, 170))
-                .add_modifier(Modifier::BOLD),
-        ),
-        _ => (
-            format!(" {status} "),
-            Style::default().fg(ratatui::style::Color::Rgb(150, 150, 170)),
-        ),
-    }
+/// Render a status badge (RUNNING/DRAINING/FINISHED) in `theme` colours.
+pub fn status_badge_text(status: &str, theme: &Theme) -> (String, Style) {
+    theme.status_badge(status)
 }
 
 /// Split a rectangle into rows with given constraints.

@@ -51,16 +51,7 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
-const HELP_BANNER: &str = concat!(
-    "\x1b[38;2;196;248;245m██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗\x1b[0m\n",
-    "\x1b[38;2;173;226;224m██╔══██╗██║   ██║██╔════╝╚══██╔══╝██╔══██╗██╔════╝██╔════╝\x1b[0m\n",
-    "\x1b[38;2;150;204;203m██████╔╝██║   ██║███████╗   ██║   ██████╔╝█████╗  ███████╗\x1b[0m\n",
-    "\x1b[38;2;127;182;182m██╔══██╗██║   ██║╚════██║   ██║   ██╔══██╗██╔══╝  ╚════██║\x1b[0m\n",
-    "\x1b[38;2;104;160;161m██║  ██║╚██████╔╝███████║   ██║   ██║  ██║███████╗███████║\x1b[0m\n",
-    "\x1b[38;2;79;137;139m╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚══════╝\x1b[0m\n",
-    "\x1b[38;2;196;248;245m            v",
-    env!("CARGO_PKG_VERSION"),
-    " | High-Performance Load Testing Engine\x1b[0m\n",
+const HELP_QUICKSTART: &str = concat!(
     "\n",
     "🚀 Quick Start:\n",
     "  rustress --url http://localhost:8080 --rate 100 --duration 30    # RPS mode\n",
@@ -74,11 +65,26 @@ const HELP_BANNER: &str = concat!(
     "  rustress report -i results.csv        # Show summary from CSV\n",
 );
 
+/// The `--help` banner: the themed banner from `tui::banner` (the single
+/// source) plus the plain quick-start text. Cached because clap renders
+/// help once per process; the theme is read from the environment on first
+/// use, so `NO_COLOR` yields a plain banner and `RUSTRESS_THEME` recolours
+/// it. Non-TTY stripping still happens in `main::parse_cli`.
+fn help_banner() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        format!(
+            "{}{HELP_QUICKSTART}",
+            rustress::tui::banner_from_theme(&rustress::tui::Theme::default())
+        )
+    })
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "rustress")]
 #[command(version = VERSION)]
 #[command(about = None)]
-#[command(before_help = HELP_BANNER)]
+#[command(before_help = help_banner())]
 pub struct Cli {
     /// Target URL
     #[arg(short, long)]

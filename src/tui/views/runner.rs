@@ -567,7 +567,7 @@ impl RunnerView {
 
             let label_style = if is_error {
                 Style::default()
-                    .fg(ratatui::style::Color::Red)
+                    .fg(theme.error)
                     .add_modifier(Modifier::BOLD)
             } else if is_focused {
                 Style::default()
@@ -578,18 +578,15 @@ impl RunnerView {
             };
 
             let val_style = if is_focused {
-                Style::default().fg(theme.bg).bg(if is_error {
-                    ratatui::style::Color::Red
-                } else {
-                    theme.primary
-                })
+                // Bold keeps the focused field visible in the monochrome
+                // theme, where fg/bg both reset to the terminal default.
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(if is_error { theme.error } else { theme.primary })
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(if is_error {
-                        ratatui::style::Color::Red
-                    } else {
-                        theme.text
-                    })
+                    .fg(if is_error { theme.error } else { theme.text })
                     .bg(theme.bg)
             };
 
@@ -641,13 +638,7 @@ impl RunnerView {
 
             // ── Info Header ──
             let (label, badge_style) = if self.errors.contains_key(&field) {
-                (
-                    " ERROR ",
-                    theme
-                        .error_style()
-                        .bg(ratatui::style::Color::Red)
-                        .fg(theme.bg),
-                )
+                (" ERROR ", theme.error_style().bg(theme.error).fg(theme.bg))
             } else {
                 (
                     " INFO ",

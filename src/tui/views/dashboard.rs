@@ -200,14 +200,14 @@ impl DashboardView {
         );
 
         // ── Status bar ──
-        let (badge_text, badge_style) = status_badge_text(&self.status);
+        let (badge_text, badge_style) = status_badge_text(&self.status, theme);
         let status_line = Line::from(vec![
             Span::styled(badge_text, badge_style),
             Span::raw("  "),
             Span::styled(
                 phase,
                 Style::default()
-                    .fg(theme.secondary)
+                    .fg(theme.subtle)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  │  "),
@@ -351,7 +351,7 @@ fn render_success_card(
         .title(Span::styled(
             title,
             Style::default()
-                .fg(theme.secondary)
+                .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -431,7 +431,7 @@ fn render_rps_sparkline(
     let spark = Sparkline::default()
         .data(&history.rps)
         .max(max_rps)
-        .style(Style::default().fg(theme.secondary))
+        .style(Style::default().fg(theme.sparkline))
         .bar_set(ratatui::symbols::bar::NINE_LEVELS);
 
     frame.render_widget(block.clone(), area);
@@ -500,7 +500,7 @@ fn render_status_codes(frame: &mut Frame<'_>, area: Rect, s: &StatsSnapshot, the
                 format!("{:>5} ({:>5.1}%) ", count, pct),
                 Style::default().fg(theme.text),
             ),
-            Span::styled(bar, Style::default().fg(theme.secondary)),
+            Span::styled(bar, Style::default().fg(theme.primary)),
         ]));
     }
 

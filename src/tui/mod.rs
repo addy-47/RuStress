@@ -8,7 +8,7 @@ pub mod theme;
 pub mod views;
 
 pub use app::{App, run_tui};
-pub use banner::{banner, short_banner};
+pub use banner::{banner, banner_from_theme, short_banner, short_banner_from_theme};
 pub use event::EventLoop;
 pub use guard::TerminalGuard;
-pub use theme::Theme;
+pub use theme::{Theme, ThemeKind};
