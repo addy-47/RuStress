@@ -1,6 +1,10 @@
 //! Command registry (TU-14): every advertisable key action is defined
-//! once here. Help text, status-bar hints, and the palette are generated
-//! from this table; no view hand-writes key hints.
+//! once here. Execution dispatch, help text, status-bar hints, leader
+//! line, and the palette are all generated from this table; no view
+//! hand-writes key hints. A hint is shown only where the command is
+//! effective in the current context (TU-5).
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Stable command identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,13 +24,32 @@ pub enum CommandId {
     OpenThemePicker,
 }
 
-/// Where a hint may be shown.
+/// Which top-level view a hint/dispatch applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintContext {
     Config,
     Dashboard,
-    Dialog,
-    Leader,
+}
+
+/// Which dialog is open, for context-aware hints and dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Help,
+    Palette,
+    ThemePicker,
+}
+
+/// Effective-context facts shared by hint generation and dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyCtx {
+    pub view: HintContext,
+    pub dialog: Option<DialogKind>,
+    pub run_active: bool,
+    /// Space toggles the load mode only outside Headers/Body fields.
+    pub space_toggles: bool,
+    pub no_color: bool,
+    /// A text field owns printable input (runner form or dialog).
+    pub text_field_focused: bool,
 }
 
 /// One registered command.
@@ -34,75 +57,81 @@ pub enum HintContext {
 pub struct CommandDef {
     pub id: CommandId,
     pub title: &'static str,
+    /// Short label for the generated leader line.
+    pub short: &'static str,
     pub group: &'static str,
     /// Display bind, e.g. `"Ctrl+R"`.
     pub keybind: &'static str,
     /// Chord key after the `Ctrl+B` leader, if any.
     pub leader_key: Option<char>,
-    /// Contexts where the hint is truthful.
+    /// Views where the hint is truthful (never dialogs: a dialog traps
+    /// keys, so view commands are not advertised there).
     pub contexts: &'static [HintContext],
 }
 
 const RUNNER: &[HintContext] = &[HintContext::Config];
-const EVERYWHERE: &[HintContext] = &[
-    HintContext::Config,
-    HintContext::Dashboard,
-    HintContext::Dialog,
-];
+const BOTH_VIEWS: &[HintContext] = &[HintContext::Config, HintContext::Dashboard];
 
 /// The registry. Palette/theme commands join in Phase 3.
 pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::Quit,
         title: "Quit",
+        short: "quit",
         group: "Session",
         keybind: "Esc/Ctrl+C/Ctrl+Q",
         leader_key: Some('q'),
-        contexts: EVERYWHERE,
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::StartRun,
         title: "Start or restart run",
+        short: "run",
         group: "Run",
         keybind: "Ctrl+R",
         leader_key: Some('r'),
-        contexts: EVERYWHERE,
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::StopRun,
         title: "Stop run",
+        short: "stop",
         group: "Run",
         keybind: "Ctrl+S",
         leader_key: Some('s'),
-        contexts: &[HintContext::Config, HintContext::Dashboard],
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::SwitchToConfig,
         title: "Show config form",
+        short: "config",
         group: "View",
         keybind: "Shift+Left/Right",
         leader_key: Some('c'),
-        contexts: EVERYWHERE,
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::SwitchToDashboard,
         title: "Show dashboard",
+        short: "dashboard",
         group: "View",
         keybind: "Shift+Left/Right",
         leader_key: Some('d'),
-        contexts: EVERYWHERE,
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::ToggleView,
         title: "Toggle view",
+        short: "view",
         group: "View",
         keybind: "Shift+Left/Right",
         leader_key: Some('v'),
-        contexts: EVERYWHERE,
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::NextField,
         title: "Next field",
+        short: "next",
         group: "Form",
         keybind: "Tab",
         leader_key: Some('n'),
@@ -111,6 +140,7 @@ pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::PrevField,
         title: "Previous field",
+        short: "prev",
         group: "Form",
         keybind: "Shift+Tab",
         leader_key: Some('b'),
@@ -119,6 +149,7 @@ pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::ToggleMode,
         title: "Toggle load mode",
+        short: "mode",
         group: "Form",
         keybind: "Space",
         leader_key: Some('m'),
@@ -127,6 +158,7 @@ pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::OpenHelp,
         title: "Help (all bindings)",
+        short: "help",
         group: "Session",
         keybind: "?",
         leader_key: Some('h'),
@@ -135,22 +167,25 @@ pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::OpenPalette,
         title: "Command palette",
+        short: "palette",
         group: "Session",
         keybind: "Ctrl+P",
         leader_key: Some('p'),
-        contexts: &[HintContext::Config, HintContext::Dashboard],
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::CycleTheme,
         title: "Cycle theme",
+        short: "theme",
         group: "Appearance",
         keybind: "Ctrl+T",
         leader_key: None,
-        contexts: &[HintContext::Config, HintContext::Dashboard],
+        contexts: BOTH_VIEWS,
     },
     CommandDef {
         id: CommandId::OpenThemePicker,
         title: "Theme picker",
+        short: "picker",
         group: "Appearance",
         keybind: "Ctrl+B t",
         leader_key: Some('t'),
@@ -162,17 +197,40 @@ pub fn by_leader_key(key: char) -> Option<&'static CommandDef> {
     COMMANDS.iter().find(|def| def.leader_key == Some(key))
 }
 
-/// Registry-generated `(keybind, title)` hints for a context, in
-/// registration order. `Ctrl+S` is only advertised while a run is
-/// active, matching the handler (TU-5: advertise only working keys).
-pub fn hints_for(context: HintContext, run_active: bool) -> Vec<(&'static str, &'static str)> {
+/// Registry-generated hints for the current effective context.
+/// Dialogs advertise only dialog-effective keys (plus Ctrl+C, which
+/// truly quits through the trap per TU-2). View-switch hints name the
+/// *other* view. Stop/contextual binds appear only when effective.
+pub fn hints_for(ctx: &KeyCtx) -> Vec<(&'static str, &'static str)> {
+    if let Some(kind) = ctx.dialog {
+        let mut hints: Vec<(&str, &str)> =
+            vec![("Esc", "Close"), ("Ctrl+C", "Quit"), ("Up/Down", "Select")];
+        match kind {
+            DialogKind::Help => {}
+            DialogKind::Palette => hints.push(("Enter", "Run command")),
+            DialogKind::ThemePicker => hints.push(("Enter", "Apply theme")),
+        }
+        return hints;
+    }
+
     let mut seen: Vec<&'static str> = Vec::new();
     let mut hints = Vec::new();
-    for def in COMMANDS.iter().filter(|def| {
-        def.contexts.contains(&context)
-            && (def.id != CommandId::StopRun || run_active || context == HintContext::Dialog)
-    }) {
-        if seen.contains(&def.keybind) {
+    for def in COMMANDS.iter() {
+        if !def.contexts.contains(&ctx.view) {
+            continue;
+        }
+        let effective = match def.id {
+            CommandId::StopRun => ctx.run_active,
+            CommandId::ToggleMode => ctx.space_toggles,
+            CommandId::CycleTheme | CommandId::OpenThemePicker => !ctx.no_color,
+            CommandId::SwitchToConfig => ctx.view == HintContext::Dashboard,
+            CommandId::SwitchToDashboard => ctx.view == HintContext::Config,
+            // ToggleView shares the Shift+Arrow bind with the two
+            // Switch commands above; the per-view label replaces it.
+            CommandId::ToggleView => false,
+            _ => true,
+        };
+        if !effective || seen.contains(&def.keybind) {
             continue;
         }
         seen.push(def.keybind);
@@ -181,9 +239,118 @@ pub fn hints_for(context: HintContext, run_active: bool) -> Vec<(&'static str, &
     hints
 }
 
+/// Leader-line text generated from the registry: `<chord> <short>` for
+/// every leader-bindable command, in registration order.
+pub fn leader_hint_line() -> String {
+    let parts: Vec<String> = COMMANDS
+        .iter()
+        .filter_map(|def| def.leader_key.map(|ch| format!("{ch} {}", def.short)))
+        .collect();
+    format!(" {} · Esc cancel ", parts.join(" · "))
+}
+
+/// What a keypress dispatches to (single source for execution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Command(CommandId),
+    /// Arm the `Ctrl+B` leader (state lives in `App`).
+    ArmLeader,
+    /// Recognised bind, ineffective here: consume without effect so it
+    /// never types into a field.
+    Consume,
+}
+
+/// Map a key event to a command using the registry binds and the
+/// current effective context. The dialog trap and leader-chord layers
+/// run before this in `App`; Ctrl+C/Ctrl+Q are checked by the caller
+/// ahead of every layer (TU-2), and also resolve here to `Quit`.
+pub fn dispatch_key(key: KeyEvent, ctx: &KeyCtx) -> Option<Dispatch> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let in_dialog = ctx.dialog.is_some();
+
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+        return Some(Dispatch::Command(CommandId::Quit));
+    }
+    if ctrl && key.code == KeyCode::Char('p') {
+        return if in_dialog {
+            Some(Dispatch::Consume)
+        } else {
+            Some(Dispatch::Command(CommandId::OpenPalette))
+        };
+    }
+    if ctrl && key.code == KeyCode::Char('t') {
+        return if in_dialog || ctx.no_color {
+            Some(Dispatch::Consume)
+        } else {
+            Some(Dispatch::Command(CommandId::CycleTheme))
+        };
+    }
+    if ctrl && key.code == KeyCode::Char('r') {
+        return if in_dialog {
+            Some(Dispatch::Consume)
+        } else {
+            Some(Dispatch::Command(CommandId::StartRun))
+        };
+    }
+    if ctrl && key.code == KeyCode::Char('s') {
+        return if !in_dialog && ctx.run_active {
+            Some(Dispatch::Command(CommandId::StopRun))
+        } else {
+            Some(Dispatch::Consume)
+        };
+    }
+    if ctrl && key.code == KeyCode::Char('b') {
+        return if !in_dialog && !ctx.text_field_focused {
+            Some(Dispatch::ArmLeader)
+        } else {
+            Some(Dispatch::Consume)
+        };
+    }
+    if !in_dialog
+        && key.modifiers == KeyModifiers::SHIFT
+        && matches!(key.code, KeyCode::Left | KeyCode::Right)
+    {
+        return Some(Dispatch::Command(CommandId::ToggleView));
+    }
+    if !in_dialog
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        && ctx.view == HintContext::Dashboard
+    {
+        return Some(Dispatch::Command(CommandId::SwitchToConfig));
+    }
+    if !in_dialog && key.code == KeyCode::Esc {
+        return Some(Dispatch::Command(CommandId::Quit));
+    }
+    if !in_dialog
+        && !ctrl
+        && key.code == KeyCode::Char('?')
+        && ctx.view == HintContext::Dashboard
+        && !ctx.text_field_focused
+    {
+        return Some(Dispatch::Command(CommandId::OpenHelp));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn ctx(view: HintContext) -> KeyCtx {
+        KeyCtx {
+            view,
+            dialog: None,
+            run_active: false,
+            space_toggles: true,
+            no_color: false,
+            text_field_focused: view == HintContext::Config,
+        }
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
 
     #[test]
     fn registry_covers_tu6_keys() {
@@ -214,10 +381,99 @@ mod tests {
     }
 
     #[test]
-    fn stop_hint_only_when_run_active_outside_dialogs() {
-        let idle = hints_for(HintContext::Dashboard, false);
-        assert!(!idle.iter().any(|(_, title)| *title == "Stop run"));
-        let active = hints_for(HintContext::Dashboard, true);
-        assert!(active.iter().any(|(_, title)| *title == "Stop run"));
+    fn dialog_hints_advertise_only_effective_keys() {
+        let mut dialog_ctx = ctx(HintContext::Dashboard);
+        dialog_ctx.dialog = Some(DialogKind::Palette);
+        let hints = hints_for(&dialog_ctx);
+        let titles: Vec<&str> = hints.iter().map(|(_, title)| *title).collect();
+        assert!(titles.contains(&"Quit"), "Ctrl+C truly quits: {titles:?}");
+        assert!(titles.contains(&"Close"));
+        assert!(
+            !titles.contains(&"Start or restart run"),
+            "trapped: {titles:?}"
+        );
+        assert!(!titles.contains(&"Stop run"), "trapped: {titles:?}");
+        assert!(!titles.contains(&"Show config form"), "trapped: {titles:?}");
+
+        dialog_ctx.dialog = Some(DialogKind::Help);
+        let hints = hints_for(&dialog_ctx);
+        assert!(
+            !hints.iter().any(|(key, _)| *key == "Enter"),
+            "help is browse-only, no Enter hint: {hints:?}"
+        );
+    }
+
+    #[test]
+    fn view_switch_hint_labels_the_other_view() {
+        let in_config = hints_for(&ctx(HintContext::Config));
+        assert!(in_config.iter().any(|(_, t)| *t == "Show dashboard"));
+        assert!(!in_config.iter().any(|(_, t)| *t == "Show config form"));
+        let in_dash = hints_for(&ctx(HintContext::Dashboard));
+        assert!(in_dash.iter().any(|(_, t)| *t == "Show config form"));
+        assert!(!in_dash.iter().any(|(_, t)| *t == "Toggle view"));
+    }
+
+    #[test]
+    fn stop_and_space_hints_only_when_effective() {
+        let mut idle = ctx(HintContext::Dashboard);
+        assert!(!hints_for(&idle).iter().any(|(_, t)| *t == "Stop run"));
+        idle.run_active = true;
+        assert!(hints_for(&idle).iter().any(|(_, t)| *t == "Stop run"));
+
+        let mut config = ctx(HintContext::Config);
+        config.space_toggles = false;
+        assert!(
+            !hints_for(&config)
+                .iter()
+                .any(|(_, t)| *t == "Toggle load mode")
+        );
+    }
+
+    #[test]
+    fn dispatch_routes_global_keys_through_registry() {
+        let dash = ctx(HintContext::Dashboard);
+        assert_eq!(
+            dispatch_key(ctrl('c'), &dash),
+            Some(Dispatch::Command(CommandId::Quit))
+        );
+        assert_eq!(
+            dispatch_key(ctrl('r'), &dash),
+            Some(Dispatch::Command(CommandId::StartRun))
+        );
+        assert_eq!(
+            dispatch_key(ctrl('p'), &dash),
+            Some(Dispatch::Command(CommandId::OpenPalette))
+        );
+        assert_eq!(
+            dispatch_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &dash),
+            Some(Dispatch::Command(CommandId::Quit))
+        );
+        // Inactive stop is consumed, never typed into a field.
+        assert_eq!(dispatch_key(ctrl('s'), &dash), Some(Dispatch::Consume));
+        // Dialog trap: palette/cycle binds are consumed, not fired.
+        let mut dialog_ctx = dash;
+        dialog_ctx.dialog = Some(DialogKind::Help);
+        assert_eq!(
+            dispatch_key(ctrl('p'), &dialog_ctx),
+            Some(Dispatch::Consume)
+        );
+        assert_eq!(
+            dispatch_key(ctrl('t'), &dialog_ctx),
+            Some(Dispatch::Consume)
+        );
+        // Leader arms only outside text fields.
+        assert_eq!(
+            dispatch_key(ctrl('b'), &ctx(HintContext::Config)),
+            Some(Dispatch::Consume)
+        );
+        assert_eq!(dispatch_key(ctrl('b'), &dash), Some(Dispatch::ArmLeader));
+    }
+
+    #[test]
+    fn leader_line_is_generated_from_registry() {
+        let line = leader_hint_line();
+        assert!(line.contains("q quit"), "{line}");
+        assert!(line.contains("r run"), "{line}");
+        assert!(line.contains("Esc cancel"), "{line}");
     }
 }

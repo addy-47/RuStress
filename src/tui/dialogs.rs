@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use super::commands::{COMMANDS, CommandId};
+use super::commands::{COMMANDS, CommandId, DialogKind};
 use super::fuzzy::fuzzy_score;
 use super::theme::{Theme, ThemeName};
 
@@ -70,6 +70,8 @@ pub struct DialogState {
     pub is_palette: bool,
     /// True for the theme picker dialog (live preview applies).
     pub is_theme_picker: bool,
+    /// True for the help dialog (browse-only: never executes).
+    pub is_help: bool,
 }
 
 impl DialogState {
@@ -84,6 +86,17 @@ impl DialogState {
             row_rects: Vec::new(),
             is_palette: false,
             is_theme_picker: false,
+            is_help: false,
+        }
+    }
+
+    pub fn kind(&self) -> DialogKind {
+        if self.is_theme_picker {
+            DialogKind::ThemePicker
+        } else if self.is_palette {
+            DialogKind::Palette
+        } else {
+            DialogKind::Help
         }
     }
 
@@ -100,8 +113,11 @@ impl DialogState {
     }
 
     /// Help dialog generated from the full registry (TU-17).
+    /// Browse-only: Enter/click select a row but execute nothing.
     pub fn help() -> Self {
-        Self::new("Help — all bindings", Self::registry_entries())
+        let mut dialog = Self::new("Help — all bindings", Self::registry_entries());
+        dialog.is_help = true;
+        dialog
     }
 
     /// Fuzzy command palette over the registry (TU-17).
@@ -185,6 +201,11 @@ impl DialogState {
     }
 
     fn activate_selected(&self) -> DialogOutcome {
+        // Help is browse-only; the theme picker applies via Enter in
+        // `handle_key`, never via a mouse click (preview-select only).
+        if self.is_help {
+            return DialogOutcome::None;
+        }
         match self.selected_entry() {
             Some(entry) if entry.command.is_some() => {
                 DialogOutcome::RunCommand(entry.command.unwrap_or(CommandId::Quit))
@@ -256,6 +277,13 @@ impl DialogState {
                     if contains(*rect, mouse.column, mouse.row) {
                         self.selected = self.scroll + row;
                         self.clamp_selection();
+                        // Help rows only select. Picker rows only
+                        // preview-select (App syncs the preview on a
+                        // None outcome); Enter persists. Palette rows
+                        // execute, matching keyboard Enter.
+                        if self.is_help || self.is_theme_picker {
+                            return DialogOutcome::None;
+                        }
                         return self.activate_selected();
                     }
                 }
@@ -342,11 +370,18 @@ impl DialogState {
             chunks[0],
         );
         frame.render_widget(Paragraph::new(lines).block(block), list_area);
+        // Footer generated per dialog kind: only advertise effective keys.
+        let footer = match self.kind() {
+            DialogKind::Help => "Up/Down select · Esc close · Ctrl+C quit · click outside close",
+            DialogKind::Palette => {
+                "Up/Down select · Enter run · Esc close · click row run · click outside close"
+            }
+            DialogKind::ThemePicker => {
+                "Up/Down select · Enter apply theme · Esc revert · click row preview"
+            }
+        };
         frame.render_widget(
-            Paragraph::new(
-                "Up/Down select · Enter run · Esc close · click row run · click outside close",
-            )
-            .style(theme.subtle_style()),
+            Paragraph::new(footer).style(theme.subtle_style()),
             chunks[2],
         );
     }
@@ -377,6 +412,10 @@ impl DialogStack {
 
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
+    }
+
+    pub fn top_ref(&self) -> Option<&DialogState> {
+        self.stack.last()
     }
 
     pub fn top_is_palette(&self) -> bool {
@@ -456,9 +495,66 @@ mod tests {
         let selected = dialog.selected_entry().expect("quit row selected");
         assert!(selected.label.contains("Quit"), "{}", selected.label);
         assert_eq!(dialog.handle_key(key(KeyCode::Esc)), DialogOutcome::Close);
+    }
+
+    #[test]
+    fn help_enter_executes_nothing() {
+        let mut dialog = DialogState::help();
+        for ch in "quit".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::None,
+            "help is browse-only"
+        );
+    }
+
+    #[test]
+    fn palette_enter_executes_selected_command() {
+        let mut dialog = DialogState::palette();
+        for ch in "quit".chars() {
+            dialog.handle_key(key(KeyCode::Char(ch)));
+        }
         assert_eq!(
             dialog.handle_key(key(KeyCode::Enter)),
             DialogOutcome::RunCommand(CommandId::Quit)
+        );
+    }
+
+    #[test]
+    fn picker_row_click_selects_without_persisting() {
+        let mut dialog = DialogState::theme_picker(ThemeName::Rustress);
+        dialog.area = Rect {
+            x: 10,
+            y: 5,
+            width: 40,
+            height: 10,
+        };
+        dialog.row_rects = vec![Rect {
+            x: 11,
+            y: 8,
+            width: 38,
+            height: 1,
+        }];
+        dialog.scroll = 1;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            dialog.handle_mouse(click),
+            DialogOutcome::None,
+            "picker click is preview-select only, not PickTheme"
+        );
+        assert_eq!(dialog.selected, 1, "click moved selection to row 0+scroll");
+        assert_eq!(dialog.preview_theme(), Some(ThemeName::RustressLight));
+        // Enter is the persist path.
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::PickTheme(ThemeName::RustressLight)
         );
     }
 

@@ -536,6 +536,41 @@ fn render_status_codes(
         )));
     }
 
-    let visible_lines: Vec<Line> = lines.into_iter().skip(scroll_offset).collect();
+    // Clamp the wheel offset to the content so the panel can never
+    // scroll blank (TU-18): at most the last pageful stays visible.
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let max_offset = lines.len().saturating_sub(inner_height.max(1));
+    let effective = scroll_offset.min(max_offset);
+    let visible_lines: Vec<Line> = lines.into_iter().skip(effective).collect();
     frame.render_widget(Paragraph::new(visible_lines).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_offset_clamps_to_content_never_blank() {
+        let mut view = DashboardView::new(0, 60, 0, 100, "rps".to_string());
+        view.stats.requests = 5;
+        view.stats.status_codes.insert(200, 5);
+        view.scroll_offset = 999;
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("test draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("200"), "panel must not scroll blank: {text}");
+    }
 }

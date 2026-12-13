@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use super::EventLoop;
 use super::TerminalGuard;
 use super::Theme;
-use super::commands::{CommandId, HintContext, by_leader_key, hints_for};
+use super::commands::{
+    CommandId, Dispatch, HintContext, KeyCtx, by_leader_key, dispatch_key, hints_for,
+    leader_hint_line,
+};
 use super::dialogs::{DialogOutcome, DialogStack, DialogState};
 use super::theme::ThemeName;
 use crate::core::config::{Config, Mode};
@@ -52,6 +55,8 @@ pub struct App {
     pub theme_before_picker: Option<ThemeName>,
     /// Header tab hit rects from the last render (TU-18).
     pub tab_rects: Vec<(AppView, Rect)>,
+    /// `NO_COLOR` snapshot from process start (forces mono, TU-19).
+    pub no_color: bool,
 }
 
 impl App {
@@ -85,6 +90,7 @@ impl App {
             leader_until: None,
             theme_before_picker: None,
             tab_rects: Vec::new(),
+            no_color: std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()),
         }
     }
 
@@ -134,15 +140,22 @@ impl App {
                 false
             }
             CommandId::NextField => {
-                self.runner_view.focus_next();
+                if self.view == AppView::Runner {
+                    self.runner_view.focus_next();
+                }
                 false
             }
             CommandId::PrevField => {
-                self.runner_view.focus_prev();
+                if self.view == AppView::Runner {
+                    self.runner_view.focus_prev();
+                }
                 false
             }
             CommandId::ToggleMode => {
-                self.runner_view.toggle_load_mode();
+                // Space toggles only outside Headers/Body (TU-5 honesty).
+                if self.view == AppView::Runner && self.runner_view.space_toggles() {
+                    self.runner_view.toggle_load_mode();
+                }
                 false
             }
             CommandId::OpenHelp => {
@@ -156,6 +169,10 @@ impl App {
                 false
             }
             CommandId::CycleTheme => {
+                if self.no_color_active() {
+                    self.status_msg = Some("Theme: mono (NO_COLOR)".to_string());
+                    return false;
+                }
                 let builtins = ThemeName::builtins();
                 let next = builtins
                     .iter()
@@ -163,10 +180,14 @@ impl App {
                     .map(|index| builtins[(index + 1) % builtins.len()])
                     .unwrap_or(ThemeName::Rustress);
                 self.set_theme(next, true);
-                self.status_msg = Some(format!("Theme: {}", next.as_str()));
+                self.status_msg = Some(format!("Theme: {}", self.theme.name.as_str()));
                 false
             }
             CommandId::OpenThemePicker => {
+                if self.no_color_active() {
+                    self.status_msg = Some("Theme: mono (NO_COLOR)".to_string());
+                    return false;
+                }
                 self.open_theme_picker();
                 false
             }
@@ -208,17 +229,48 @@ impl App {
                 self.dialogs.pop();
                 self.theme_before_picker = None;
                 self.set_theme(name, true);
-                self.status_msg = Some(format!("Theme: {}", name.as_str()));
+                self.status_msg = Some(format!("Theme: {}", self.theme.name.as_str()));
                 false
             }
         }
     }
 
+    /// True when `NO_COLOR` is set non-empty (forces mono, TU-19).
+    pub fn no_color_active(&self) -> bool {
+        self.no_color
+    }
+
+    /// Current effective-context facts for registry dispatch/hints.
+    pub fn key_ctx(&self) -> KeyCtx {
+        KeyCtx {
+            view: match self.view {
+                AppView::Runner => HintContext::Config,
+                AppView::Dashboard => HintContext::Dashboard,
+            },
+            dialog: self.dialogs.top_ref().map(|top| top.kind()),
+            run_active: self.run_active,
+            space_toggles: self.runner_view.space_toggles(),
+            no_color: self.no_color_active(),
+            text_field_focused: self.text_field_focused(),
+        }
+    }
+
     /// Switch the active theme, optionally persisting the picker choice.
+    /// Runtime changes resolve through TU-19 precedence: `NO_COLOR`
+    /// forces mono and nothing is persisted. Persist failures are
+    /// logged, never swallowed.
     pub fn set_theme(&mut self, name: ThemeName, persist: bool) {
-        self.theme = Theme::from_name(name);
-        if persist {
-            let _ = super::theme::persist_theme(name);
+        let effective = if self.no_color_active() {
+            ThemeName::Mono
+        } else {
+            name
+        };
+        self.theme = Theme::from_name(effective);
+        if persist
+            && effective == name
+            && let Err(error) = super::theme::persist_theme(effective)
+        {
+            tracing::error!("failed to persist theme choice: {error}");
         }
     }
 
@@ -230,7 +282,7 @@ impl App {
 
         // TU-2: Ctrl+C / Ctrl+Q quit through every layer (leader, dialog).
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
-            return true;
+            return self.execute_command(CommandId::Quit);
         }
 
         // TU-15 leader chord: the next key after Ctrl+B is a command.
@@ -246,16 +298,9 @@ impl App {
             };
         }
 
-        // TU-15/17: Ctrl+P opens the palette even inside text fields
-        // (a control chord, never field text). Ctrl+T cycles theme.
-        if ctrl && key.code == KeyCode::Char('p') {
-            return self.execute_command(CommandId::OpenPalette);
-        }
-        if ctrl && key.code == KeyCode::Char('t') && !self.dialogs.top_is_theme_picker() {
-            return self.execute_command(CommandId::CycleTheme);
-        }
-
-        // TU-16: an open dialog traps keys; Esc closes it (not quit).
+        // TU-16: an open dialog traps keys first (Ctrl+P/Ctrl+T/Tabs
+        // and friends cannot fire or nest over a dialog); Esc closes
+        // it (not quit). Ctrl+C/Ctrl+Q above beat the trap (TU-2).
         if self.dialogs.is_open() {
             let outcome = match self.dialogs.top().map(|top| top.handle_key(key)) {
                 Some(outcome) => outcome,
@@ -267,46 +312,20 @@ impl App {
             return self.apply_dialog_outcome(outcome);
         }
 
-        // TU-15 leader arm: never while a text field has focus.
-        if ctrl && key.code == KeyCode::Char('b') {
-            if !self.text_field_focused() {
+        // Registry dispatch is the single source for global keys
+        // (Ctrl+P/T/R/S, Ctrl+B leader arm, Shift+Arrows, Tab in
+        // Dashboard, root Esc, '?' help opener). TU-6 behaviour is
+        // preserved through the registry; field-local keys (Tab in
+        // the form, digits, Space) fall through to the view below.
+        let ctx = self.key_ctx();
+        match dispatch_key(key, &ctx) {
+            Some(Dispatch::Command(id)) => return self.execute_command(id),
+            Some(Dispatch::ArmLeader) => {
                 self.leader_until = Some(Instant::now() + Duration::from_secs(2));
-            }
-            return false;
-        }
-
-        // TU-17 help opener outside text fields.
-        if key.code == KeyCode::Char('?') && !ctrl && !self.text_field_focused() {
-            self.dialogs.push(DialogState::help());
-            return false;
-        }
-
-        // Global keys preserved from TU-6 (work on any view).
-        match (key.modifiers, key.code) {
-            (_, KeyCode::Char('s')) if ctrl && self.run_active => {
-                self.stop_run();
                 return false;
             }
-            (_, KeyCode::Tab) if self.view == AppView::Dashboard => {
-                self.view = AppView::Runner;
-                return false;
-            }
-            (_, KeyCode::BackTab) if self.view == AppView::Dashboard => {
-                self.view = AppView::Runner;
-                return false;
-            }
-            (KeyModifiers::SHIFT, KeyCode::Left) | (KeyModifiers::SHIFT, KeyCode::Right) => {
-                return self.execute_command(CommandId::ToggleView);
-            }
-            _ => {}
-        }
-
-        // Ctrl+R starts (or restarts) a real run from either view. The
-        // config comes from the runner form, so a bad value there is
-        // reported in the status line rather than taking the process
-        // down mid-render.
-        if key.code == KeyCode::Char('r') && ctrl {
-            return self.execute_command(CommandId::StartRun);
+            Some(Dispatch::Consume) => return false,
+            None => {}
         }
 
         match self.view {
@@ -556,14 +575,7 @@ fn render_header(
 /// label, never colour alone.
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let theme = &app.theme;
-    let context = if app.dialogs.is_open() {
-        HintContext::Dialog
-    } else {
-        match app.view {
-            AppView::Runner => HintContext::Config,
-            AppView::Dashboard => HintContext::Dashboard,
-        }
-    };
+    let ctx = app.key_ctx();
 
     let mut spans: Vec<Span> = Vec::new();
     if app.leader_until.is_some() {
@@ -575,11 +587,11 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
-            " r run · s stop · q quit · p palette · t theme · h help · Esc cancel ",
+            leader_hint_line(),
             Style::default().fg(theme.text),
         ));
     } else {
-        for (key, desc) in hints_for(context, app.run_active) {
+        for (key, desc) in hints_for(&ctx) {
             spans.push(Span::styled(
                 format!(" {key} "),
                 Style::default()
@@ -895,6 +907,7 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::commands::DialogKind;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -972,8 +985,32 @@ mod tests {
         assert!(app.dialogs.top_is_palette());
     }
 
+    /// Points the config dir at a fresh tempdir via the test-only
+    /// thread-local seam, so no test ever touches the real user config.
+    fn temp_config_dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustress-review-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp config dir");
+        crate::tui::theme::set_test_config_dir(Some(dir.clone()));
+        dir
+    }
+
+    fn clear_temp_config_dir(dir: &std::path::Path) {
+        crate::tui::theme::set_test_config_dir(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn theme_picker_previews_then_esc_reverts_and_enter_persists() {
+        let dir = temp_config_dir();
+        // A manual config tier in the same file must survive picker writes.
+        std::fs::write(dir.join("tui.toml"), "theme.name = \"mono\"\n").expect("seed config");
         let mut app = App::new(Config::default());
         app.set_theme(ThemeName::Rustress, false);
         app.open_theme_picker();
@@ -988,11 +1025,59 @@ mod tests {
         assert_eq!(app.theme.name, ThemeName::RustressLight);
         assert_eq!(
             crate::tui::theme::load_persisted_theme().as_deref(),
-            Some("rustress-light")
+            Some("rustress-light"),
+            "picker persists under its own key"
         );
-        if let Some(path) = crate::tui::theme::tui_config_path() {
-            let _ = std::fs::remove_file(path);
-        }
+        assert_eq!(
+            crate::tui::theme::load_config_theme().as_deref(),
+            Some("mono"),
+            "manual config tier preserved"
+        );
+        clear_temp_config_dir(&dir);
+    }
+
+    #[test]
+    fn no_color_forces_mono_and_cycle_is_noop() {
+        let dir = temp_config_dir();
+        let mut app = App::new(Config::default());
+        app.no_color = true;
+        app.set_theme(ThemeName::Rustress, true);
+        assert_eq!(app.theme.name, ThemeName::Mono, "NO_COLOR forces mono");
+        assert_eq!(
+            crate::tui::theme::load_persisted_theme(),
+            None,
+            "nothing persisted under NO_COLOR"
+        );
+        app.execute_command(CommandId::CycleTheme);
+        assert_eq!(app.theme.name, ThemeName::Mono, "cycle is a no-op");
+        assert!(!app.handle_key(ctrl('t')));
+        assert_eq!(app.theme.name, ThemeName::Mono);
+        clear_temp_config_dir(&dir);
+    }
+
+    #[test]
+    fn help_enter_executes_nothing_and_ctrl_p_is_trapped() {
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(
+            app.dialogs.top().map(|top| top.kind()),
+            Some(DialogKind::Help)
+        );
+        let view_before = app.view;
+        assert!(!app.handle_key(key(KeyCode::Enter)));
+        assert!(
+            app.dialogs.is_open(),
+            "help Enter stays open, executes nothing"
+        );
+        assert_eq!(app.view, view_before);
+        // Ctrl+P must not fire or nest over an open dialog.
+        assert!(!app.handle_key(ctrl('p')));
+        assert_eq!(
+            app.dialogs.top().map(|top| top.kind()),
+            Some(DialogKind::Help)
+        );
+        assert_eq!(app.dialogs.depth(), 1);
     }
 
     fn mouse_at(
@@ -1080,6 +1165,38 @@ mod tests {
             text.contains("MEASUREMENT INVALID"),
             "shed state is a text label, not colour alone"
         );
+    }
+
+    #[test]
+    fn status_bar_with_dialog_open_hides_trapped_keys() {
+        let mut app = App::new(Config::default());
+        app.set_theme(ThemeName::Rustress, false);
+        app.view = AppView::Dashboard;
+        app.dialogs.push(DialogState::help());
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.render(frame, area);
+            })
+            .expect("test draw");
+        // Status bar occupies the last 3 rows (21..24 at 80x24).
+        let buffer = terminal.backend().buffer().clone();
+        let mut bar = String::new();
+        for row in 21..24u16 {
+            for col in 0..80u16 {
+                bar.push_str(buffer[(col, row)].symbol());
+            }
+        }
+        assert!(bar.contains("Ctrl+C"), "true quit hint stays: {bar}");
+        assert!(bar.contains("Close"), "dialog hint line: {bar}");
+        for trapped in ["Ctrl+R", "Ctrl+S", "Ctrl+P", "Ctrl+T", "Tab", "Space"] {
+            assert!(
+                !bar.contains(trapped),
+                "trapped key {trapped} must not be advertised: {bar}"
+            );
+        }
     }
 
     #[test]

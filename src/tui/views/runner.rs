@@ -205,12 +205,12 @@ pub struct RunnerView {
     pub body_text: TextArea<'static>,
 }
 
+/// Split preserving a trailing empty line (`"a\n"` → `["a", ""]`),
+/// so trailing newlines survive the mirror round-trip.
 fn text_lines(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
 }
 
 impl RunnerView {
@@ -367,8 +367,26 @@ impl RunnerView {
         self.focused_field = 0;
     }
 
+    /// The field that currently owns input.
+    pub fn focused_field_kind(&self) -> FormField {
+        let visible = visible_fields(&self.load_mode);
+        let index = self.focused_field.min(visible.len().saturating_sub(1));
+        visible[index]
+    }
+
+    /// Space toggles the load mode only outside text-heavy fields
+    /// (Headers/Body need literal spaces). Gates the registry hint
+    /// and the `ToggleMode` command so neither advertises a no-op.
+    pub fn space_toggles(&self) -> bool {
+        !matches!(
+            self.focused_field_kind(),
+            FormField::Headers | FormField::Body
+        )
+    }
+
     /// Handle a key event for the currently focused input field.
-    /// Returns true if should quit.
+    /// Root Esc-quit is dispatched by `App` through the registry, so
+    /// this always returns false (kept for the call-site contract).
     pub fn handle_input(&mut self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::KeyCode;
 
@@ -414,7 +432,8 @@ impl RunnerView {
                 }
                 return false;
             }
-            (_, KeyCode::Esc) => return true,
+            // Root Esc dispatches to Quit in App (registry); Esc here
+            // is a no-op for the field input below.
             // Space toggles load mode (Smart Global Toggle)
             (_, KeyCode::Char(' ')) => {
                 let field = visible[self.focused_field];
@@ -549,6 +568,8 @@ impl RunnerView {
         use super::helpers::horizontal_chunks;
 
         if self.width < 70 || self.height < 16 {
+            // Stale hit rects must not survive a render that drew no fields.
+            self.field_rects.clear();
             let block = Block::default()
                 .title(" Configuration ")
                 .borders(Borders::ALL)
@@ -589,7 +610,14 @@ impl RunnerView {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
-                Span::styled("Press [Space] to toggle mode", theme.subtle_style()),
+                Span::styled(
+                    if self.space_toggles() {
+                        "Press [Space] to toggle mode"
+                    } else {
+                        "Space types a space in this field"
+                    },
+                    theme.subtle_style(),
+                ),
             ])),
             main_chunks[0],
         );
@@ -602,21 +630,17 @@ impl RunnerView {
         let mut left_lines = vec![];
         let mut right_lines = vec![];
         self.field_rects.clear();
+        // Left-column rows consumed so far. Url/Method take a spacer
+        // row; Headers abuts the Body box; Body is a 4-row bordered
+        // textarea (2 visible text rows); LoadMode is the last row.
+        let mut left_y: u16 = 0;
 
         for (i, field) in visible.iter().enumerate() {
             let global_idx = *field as usize;
             let is_focused = i == self.focused_field;
             let label = field.label();
             let input = &self.inputs[global_idx].1;
-            // Body is multiline: show line breaks as ⏎ markers on the
-            // single form row.
-            let value_owned;
-            let value: &str = if *field == FormField::Body {
-                value_owned = self.body_text.lines().join(" ⏎ ");
-                &value_owned
-            } else {
-                input.value()
-            };
+            let value = input.value();
 
             let indicator = if is_focused { "▶ " } else { "  " };
             let is_error = self.errors.contains_key(field);
@@ -655,22 +679,49 @@ impl RunnerView {
                 ),
             ]);
 
-            // TU-18 hit rect: bordered panel (1) + padding (1) inset,
-            // each field row is followed by a spacer row.
+            // TU-18 hit rect: bordered panel (1) + padding (1) inset.
+            // Left column heights are custom (Body box); the right
+            // column keeps the uniform line+spacer rhythm.
             let col_area = if i < 5 { cols[0] } else { cols[1] };
+            let field_height = if i < 5 {
+                match *field {
+                    FormField::Body => 4,
+                    FormField::Headers | FormField::LoadMode => 1,
+                    _ => 2,
+                }
+            } else {
+                2
+            };
+            let rect_y = if i < 5 {
+                let y = col_area.y + 2 + left_y;
+                left_y += field_height;
+                y
+            } else {
+                col_area.y + 2 + 2 * (i % 5) as u16
+            };
             self.field_rects.push((
                 *field,
                 Rect {
                     x: col_area.x + 2,
-                    y: col_area.y + 2 + 2 * (i % 5) as u16,
+                    y: rect_y,
                     width: col_area.width.saturating_sub(4),
-                    height: 2,
+                    height: field_height,
                 },
             ));
 
             if i < 5 {
-                left_lines.push(line);
-                left_lines.push(Line::from("")); // Spacer
+                if *field == FormField::Body {
+                    // Blank rows reserved for the textarea widget,
+                    // rendered over the panel below.
+                    for _ in 0..field_height {
+                        left_lines.push(Line::from(""));
+                    }
+                } else {
+                    left_lines.push(line);
+                    if field_height == 2 {
+                        left_lines.push(Line::from("")); // Spacer
+                    }
+                }
             } else {
                 right_lines.push(line);
                 right_lines.push(Line::from("")); // Spacer
@@ -697,6 +748,43 @@ impl RunnerView {
             ),
             cols[1],
         );
+
+        // Body textarea widget over its reserved rows. The widget
+        // styles the cursor cell; when Body is focused we also place
+        // the frame cursor at the (clamped) insertion point so the
+        // terminal cursor is visible at the edit position.
+        let body_rect = self
+            .field_rects
+            .iter()
+            .find(|(field, _)| *field == FormField::Body)
+            .map(|(_, rect)| *rect);
+        if let Some(rect) = body_rect {
+            let focused = self.focused_field_kind() == FormField::Body;
+            let is_error = self.errors.contains_key(&FormField::Body);
+            let title = if focused { " ▶ Body " } else { " Body " };
+            let border_style = if is_error {
+                theme.error_style()
+            } else if focused {
+                theme.focused_border_style()
+            } else {
+                theme.border_style()
+            };
+            self.body_text.set_block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(border_style)
+                    .style(Style::default().bg(theme.bg).fg(theme.text)),
+            );
+            frame.render_widget(&self.body_text, rect);
+            if focused {
+                let (cursor_row, cursor_col) = self.body_text.cursor();
+                let visible_rows = rect.height.saturating_sub(2);
+                let row = (cursor_row as u16).min(visible_rows.saturating_sub(1));
+                let col = (cursor_col as u16).min(rect.width.saturating_sub(3));
+                frame.set_cursor_position((rect.x + 1 + col, rect.y + 1 + row));
+            }
+        }
 
         // ── Info Area (Expanding on your feedback) ──
         if self.focused_field < visible.len() {
@@ -823,6 +911,81 @@ mod tests {
         let cfg = view.get_config().expect("valid form");
         assert_eq!(cfg.body.as_deref(), Some("{\"\n}"));
         assert!(view.inputs[3].1.value().contains('\n'));
+    }
+
+    #[test]
+    fn body_textarea_renders_later_lines_with_visible_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut view = RunnerView::new(Config::default());
+        view.inputs[0].1 = Input::new("http://127.0.0.1:9/x".to_string());
+        view.focused_field = 3; // Body in RPS visible order
+        let send = |view: &mut RunnerView, code: KeyCode| {
+            view.handle_input(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        for ch in "firstline".chars() {
+            send(&mut view, KeyCode::Char(ch));
+        }
+        send(&mut view, KeyCode::Enter);
+        for ch in "secondline".chars() {
+            send(&mut view, KeyCode::Char(ch));
+        }
+
+        view.resize(80, 24);
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("test draw");
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("firstline"), "body line 1 rendered");
+        assert!(text.contains("secondline"), "body line 2 rendered");
+
+        // Cursor cell: body box at panel inner (x=2) rows above Body
+        // (5) + border (1) => text origin (3, 9). Cursor is at end of
+        // line 2 ("secondline", 10 chars) => cell (13, 10).
+        let cell = &buffer[(13, 10)];
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED)
+                || cell.modifier.contains(Modifier::UNDERLINED),
+            "cursor must be visible at the insertion point, got {:?}",
+            cell.modifier
+        );
+
+        // Trailing newline survives the textarea/mirror round-trip.
+        send(&mut view, KeyCode::Enter);
+        assert_eq!(view.inputs[3].1.value(), "firstline\nsecondline\n");
+        assert_eq!(view.body_text.lines().len(), 3);
+        assert_eq!(view.body_text.lines()[2], "");
+    }
+
+    #[test]
+    fn small_terminal_render_clears_field_rects() {
+        let mut view = RunnerView::new(Config::default());
+        view.field_rects.push((
+            FormField::Url,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 1,
+            },
+        ));
+        view.resize(60, 10);
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(60, 10);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("test draw");
+        assert!(view.field_rects.is_empty(), "stale rects cleared");
     }
 
     #[test]

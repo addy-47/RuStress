@@ -251,12 +251,14 @@ impl Theme {
     }
 
     /// Resolve from the process environment and `tui.toml` on disk.
+    /// Picker and config are distinct keys (TU-19): the picker tier
+    /// reads `persisted_theme`, the config tier reads `theme.name`.
     pub fn detect_name() -> ThemeName {
         Self::resolve_name(
             std::env::var("NO_COLOR").ok().as_deref(),
             load_persisted_theme().as_deref(),
             std::env::var("RUSTRESS_THEME").ok().as_deref(),
-            None,
+            load_config_theme().as_deref(),
             std::env::var("COLORFGBG").ok().as_deref(),
         )
     }
@@ -421,19 +423,43 @@ pub fn tui_config_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<Pat
         .map(|home| PathBuf::from(home).join(".config/rustress/tui.toml"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only config-dir override (per-thread, so parallel tests
+    /// never touch the real user config or race on env mutation).
+    static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: override the config directory for this thread.
+#[cfg(test)]
+pub fn set_test_config_dir(path: Option<PathBuf>) {
+    TEST_CONFIG_DIR.with(|cell| *cell.borrow_mut() = path);
+}
+
 /// The live `tui.toml` path from the process environment.
+/// `RUSTRESS_TUI_CONFIG_DIR` overrides the config directory (the file
+/// is `<dir>/tui.toml`).
 pub fn tui_config_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_CONFIG_DIR.with(|cell| cell.borrow().clone()) {
+        return Some(dir.join("tui.toml"));
+    }
+    if let Ok(dir) = std::env::var("RUSTRESS_TUI_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("tui.toml"));
+    }
     tui_config_path_from(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     )
 }
 
-/// Extract `theme.name` from `tui.toml` text; `None` if absent or unknown.
-pub fn parse_theme_toml(text: &str) -> Option<String> {
+fn parse_key(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("theme.name") {
+        if let Some(rest) = line.strip_prefix(key) {
             let value = rest.trim().strip_prefix('=')?.trim();
             let name = ThemeName::parse(value)?;
             return Some(name.as_str().to_string());
@@ -442,26 +468,53 @@ pub fn parse_theme_toml(text: &str) -> Option<String> {
     None
 }
 
-/// Render the persisted `tui.toml` body for a picker choice.
+/// Extract the config tier `theme.name` from `tui.toml` text.
+pub fn parse_theme_toml(text: &str) -> Option<String> {
+    parse_key(text, "theme.name")
+}
+
+/// Extract the picker tier `persisted_theme` from `tui.toml` text.
+pub fn parse_persisted_theme_toml(text: &str) -> Option<String> {
+    parse_key(text, "persisted_theme")
+}
+
+/// Render the `persisted_theme` line for a picker choice.
 pub fn format_theme_toml(name: ThemeName) -> String {
-    format!("theme.name = \"{}\"\n", name.as_str())
+    format!("persisted_theme = \"{}\"\n", name.as_str())
+}
+
+fn load_key(key: &str) -> Option<String> {
+    let path = tui_config_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_key(&text, key)
+}
+
+/// Read the manual config tier (`theme.name`), if a readable file names one.
+pub fn load_config_theme() -> Option<String> {
+    load_key("theme.name")
 }
 
 /// Read the picker-persisted theme name, if a readable file names one.
 pub fn load_persisted_theme() -> Option<String> {
-    let path = tui_config_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_theme_toml(&text)
+    load_key("persisted_theme")
 }
 
-/// Persist a picker choice to `tui.toml`, creating parent directories.
+/// Persist a picker choice under the `persisted_theme` key, preserving
+/// any other keys (including a manual `theme.name`) already in the file.
 pub fn persist_theme(name: ThemeName) -> std::io::Result<()> {
     let path = tui_config_path()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config home"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, format_theme_toml(name))
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !line.trim().starts_with("persisted_theme"))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("persisted_theme = \"{}\"", name.as_str()));
+    std::fs::write(path, format!("{}\n", lines.join("\n")))
 }
 
 #[cfg(test)]
@@ -651,10 +704,46 @@ mod tests {
     }
 
     #[test]
+    fn picker_and_config_keys_are_distinct_tiers() {
+        use super::{parse_persisted_theme_toml, parse_theme_toml};
+        // A file carrying both keys: each tier reads only its own key.
+        let text = "theme.name = \"mono\"\npersisted_theme = \"terminal\"\n";
+        assert_eq!(parse_theme_toml(text).as_deref(), Some("mono"));
+        assert_eq!(
+            parse_persisted_theme_toml(text).as_deref(),
+            Some("terminal")
+        );
+        // Env beats config tier: theme.name=mono with env=terminal → terminal.
+        assert_eq!(
+            Theme::resolve_name(None, None, Some("terminal"), Some("mono"), None),
+            ThemeName::Terminal
+        );
+        // Picker beats env; config alone applies when higher tiers absent.
+        assert_eq!(
+            Theme::resolve_name(None, Some("rustress"), Some("terminal"), Some("mono"), None),
+            ThemeName::Rustress
+        );
+        assert_eq!(
+            Theme::resolve_name(None, None, None, Some("mono"), None),
+            ThemeName::Mono
+        );
+    }
+
+    #[test]
     fn theme_toml_round_trips_and_paths_follow_xdg() {
-        use super::{format_theme_toml, parse_theme_toml, tui_config_path_from};
+        use super::{
+            format_theme_toml, parse_persisted_theme_toml, parse_theme_toml, tui_config_path_from,
+        };
         let text = format_theme_toml(ThemeName::RustressLight);
-        assert_eq!(parse_theme_toml(&text).as_deref(), Some("rustress-light"));
+        assert_eq!(
+            parse_persisted_theme_toml(&text).as_deref(),
+            Some("rustress-light")
+        );
+        assert_eq!(
+            parse_theme_toml(&text),
+            None,
+            "picker key is not config tier"
+        );
         assert_eq!(parse_theme_toml("other = 1\n"), None);
         assert_eq!(parse_theme_toml("theme.name = \"banana\"\n"), None);
         assert_eq!(
