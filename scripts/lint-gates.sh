@@ -51,8 +51,9 @@ done
 # `.min(end_time)` in the same call, to be a variable whose nearest
 # preceding assignment statement contains `.min(end_time)`, or to be
 # compared against `end_time` by a guard within 8 lines above the call
-# whose block exits the loop/function (contains break/continue/return;
-# a guard that only logs does not bound the sleep).
+# whose block exits the loop/function (contains break/continue/return
+# in code only — string contents are dropped before scanning; a guard
+# that only logs does not bound the sleep).
 sched_hits=$(awk '
   function strip_line(s,   out,i,c,nc,instr,esc) {
     out = ""; instr = 0; esc = 0
@@ -80,11 +81,12 @@ sched_hits=$(awk '
   function guard_exits(j, upto,   k,t,c,depth,seen,blk,instr3,esc3,closed) {
     blk = ""; depth = 0; seen = 0; instr3 = 0; esc3 = 0
     for (k = j; k < upto && k <= n; k++) {
-      blk = blk a[k] " "; closed = 0
+      closed = 0
       for (t = 1; t <= length(a[k]); t++) {
         c = substr(a[k], t, 1)
         if (instr3) { if (esc3) esc3 = 0; else if (c == "\\") esc3 = 1; else if (c == "\"") instr3 = 0; continue }
         if (c == "\"") { instr3 = 1; continue }
+        blk = blk c
         if (c == "{") { depth++; seen = 1 }
         else if (c == "}") { depth--; if (seen && depth == 0) { closed = 1; break } }
       }
@@ -153,7 +155,9 @@ hits=$(grep -nE '"[^"]*Latency' src/cli/commands/headless.rs || true)
 #     InvalidHeader/InvalidCookie take exactly one string literal as the
 #     FULL argument expression, optionally followed by `.to_string()`
 #     (any other suffix/prefix — .replace(), format!, concatenation,
-#     a variable — fails), and CliError::Config
+#     a variable — fails); EVERY occurrence in a statement is checked,
+#     so a second call on the same line cannot hide behind the first.
+#     CliError::Config
 #     takes only format!("failed to ... config file '{path}': {e}") —
 #     its format string must not mention -H/--cookie and every {...}
 #     interpolation must be {path} or {e}. Any variable (h, value, raw,
@@ -182,12 +186,32 @@ hits=$(awk '
     for (j2 = st; j2 <= lim; j2++) { s2 = s2 a[j2] " "; if (a[j2] ~ /;/) break }
     return s2
   }
-  function full_literal(s,   p,q,op,i,c,esc) {
-    p = index(s, "InvalidHeader("); q = index(s, "InvalidCookie(")
-    if (p == 0 || (q != 0 && q < p)) p = q
-    if (p == 0) return 0
+  function find_occ(s, start,   i,c,esc) {
+    i = start
+    while (i <= length(s)) {
+      c = substr(s, i, 1)
+      if (c == "\"") {
+        i++; esc = 0
+        while (i <= length(s)) {
+          c = substr(s, i, 1)
+          if (esc) esc = 0
+          else if (c == "\\") esc = 1
+          else if (c == "\"") break
+          i++
+        }
+        i++
+        continue
+      }
+      if (substr(s, i, 14) == "InvalidHeader(" || substr(s, i, 14) == "InvalidCookie(") return i
+      i++
+    }
+    return 0
+  }
+  function full_literal_at(s, p,   op,i,c,esc) {
+    LIT_END = p
     op = index(substr(s, p), "("); i = p + op
     while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+    if (substr(s, i, 7) == "String)") { LIT_END = i + 7; return 2 }
     if (substr(s, i, 1) != "\"") return 0
     i++; esc = 0
     while (i <= length(s)) {
@@ -205,20 +229,30 @@ hits=$(awk '
       while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
     }
     c = substr(s, i, 1)
-    if (c == ")") return 1
+    if (c == ")") { LIT_END = i + 1; return 1 }
     if (c == ",") {
       i++
       while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
-      return (substr(s, i, 1) == ")")
+      if (substr(s, i, 1) == ")") { LIT_END = i + 1; return 1 }
+      return 0
     }
     return 0
+  }
+  function full_literal(s,   pos,p,r) {
+    pos = 1
+    while ((p = find_occ(s, pos)) != 0) {
+      r = full_literal_at(s, p)
+      if (r == 0) return 0
+      pos = LIT_END
+      if (pos <= p) pos = p + 1
+    }
+    return 1
   }
   { a[NR] = strip_line($0); n = NR }
   END {
     for (i = 1; i <= n; i++) {
       if (a[i] ~ /InvalidHeader\(|InvalidCookie\(/) {
         s = gather(i)
-        if (s ~ /Invalid(Header|Cookie)\(String\)/) continue
         if (!full_literal(s)) print i ": " a[i]
       }
       if (a[i] ~ /CliError::Config\(/) {
