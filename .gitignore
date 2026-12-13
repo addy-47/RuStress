@@ -8,6 +8,7 @@
 # Agent scratch
 /temp
 *.log
+.scratch/
 
 # Editor / System
 .DS_Store
