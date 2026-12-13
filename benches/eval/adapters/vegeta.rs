@@ -1,8 +1,15 @@
-//! vegeta adapter (verified against the installed vegeta `--help` and a
-//! live run): `vegeta attack -rate=R/1s -duration=Ds -targets=<file>
-//! -output=<results.gob>`, then `vegeta report -type=json <gob>`.
+//! vegeta adapter: `vegeta attack -rate=R/1s -duration=Ds
+//! -targets=<file> -output=<results.gob>`, then
+//! `vegeta report -type=json <gob>`.
 //! Latencies in the JSON report are nanoseconds; converted to ms here.
 //! Users mode maps to `-workers`/`-max-workers` with an unbounded rate.
+//!
+//! UNVERIFIED on the current host (ticket 04): vegeta is not installed
+//! here, so this adapter has no live proof in this environment. The
+//! historical report's vegeta byte counts read 0 because this adapter
+//! passed `-max-body=0`, discarding response bodies before counting;
+//! that flag is removed. Re-verify against a live vegeta before citing
+//! vegeta numbers.
 
 use super::{LoadToolAdapter, RunCtx, TrialResult, tool_version};
 use crate::metrics;
@@ -45,7 +52,9 @@ impl LoadToolAdapter for VegetaAdapter {
             format!("-duration={}s", ctx.duration_secs),
             format!("-targets={}", targets.display()),
             format!("-output={}", gob.display()),
-            "-max-body=0".to_string(),
+            // No -max-body: the pre-fix `-max-body=0` discarded every
+            // response body, so bytes_in read 0 and the grader blamed
+            // the tool. Default (unlimited) keeps byte accounting real.
         ];
         match (ctx.rate, ctx.users) {
             (Some(rate), _) => args.push(format!("-rate={rate}/1s")),
@@ -61,6 +70,16 @@ impl LoadToolAdapter for VegetaAdapter {
         }
         if let Some(body) = &ctx.body_file {
             args.push(format!("-body={}", body.display()));
+        }
+        if ctx.think_time_ms.is_some() {
+            result
+                .notes
+                .push("vegeta adapter does not set think time between iterations".to_string());
+        }
+        if !ctx.headers.is_empty() {
+            result
+                .notes
+                .push("vegeta adapter does not set per-request templated headers".to_string());
         }
 
         let run = metrics::run_monitored(

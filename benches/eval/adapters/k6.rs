@@ -72,6 +72,16 @@ impl LoadToolAdapter for K6Adapter {
                     .to_string(),
             );
         }
+        if ctx.think_time_ms.is_some() {
+            result.notes.push(
+                "k6 adapter does not generate think time (sleep) between iterations".to_string(),
+            );
+        }
+        if !ctx.headers.is_empty() {
+            result
+                .notes
+                .push("k6 adapter does not set per-request templated headers".to_string());
+        }
         args.push(script.display().to_string());
 
         let run = metrics::run_monitored(

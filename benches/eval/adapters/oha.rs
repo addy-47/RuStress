@@ -43,6 +43,15 @@ impl LoadToolAdapter for OhaAdapter {
             args.push("-c".to_string());
             args.push(users.to_string());
         }
+        for h in &ctx.headers {
+            args.push("-H".to_string());
+            args.push(h.clone());
+        }
+        if ctx.think_time_ms.is_some() {
+            result
+                .notes
+                .push("oha adapter does not set think time between iterations".to_string());
+        }
         if let Some(t) = ctx.request_timeout_secs {
             args.push("-t".to_string());
             args.push(format!("{t}s"));

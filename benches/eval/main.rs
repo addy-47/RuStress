@@ -1,7 +1,8 @@
 //! Layer-2 eval harness entry point (`cargo bench --bench eval`).
 //!
-//! Usage: eval --tier smoke|full|compare [--baseline PATH]
-//!             [--current PATH] [--competitors oha,vegeta,wrk2,k6]
+//! Usage: eval --tier smoke|full|compare [--split dev|heldout|all]
+//!             [--baseline PATH] [--current PATH]
+//!             [--competitors oha,vegeta,wrk2,k6]
 //!             [--trials N] [--out-dir PATH]
 //!
 //! Defaults: baseline `/tmp/opencode/r012/bin/rustress` when it exists
@@ -23,7 +24,7 @@ use adapters::{
     vegeta::VegetaAdapter, wrk2::Wrk2Adapter,
 };
 use report::{ReportMeta, TrialRecord};
-use scenarios::{Scenario, Tier};
+use scenarios::{Scenario, Split, Tier};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -48,6 +49,7 @@ struct Side {
 
 struct Cli {
     tier: Tier,
+    split: Option<Split>,
     baseline: Option<PathBuf>,
     baseline_explicit: bool,
     current: PathBuf,
@@ -59,6 +61,7 @@ struct Cli {
 fn parse_cli() -> anyhow::Result<Cli> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut tier = Tier::Smoke;
+    let mut split: Option<Split> = None;
     let mut baseline = PathBuf::from(DEFAULT_BASELINE);
     let mut baseline_explicit = false;
     let mut current = PathBuf::from(DEFAULT_CURRENT);
@@ -78,6 +81,17 @@ fn parse_cli() -> anyhow::Result<Cli> {
                 let v = next(&mut i)?;
                 tier = Tier::parse(&v)
                     .ok_or_else(|| anyhow::anyhow!("unknown tier '{v}' (smoke|full|compare)"))?;
+            }
+            "--split" => {
+                let v = next(&mut i)?;
+                if v == "all" {
+                    split = None;
+                } else {
+                    split =
+                        Some(Split::parse(&v).ok_or_else(|| {
+                            anyhow::anyhow!("unknown split '{v}' (dev|heldout|all)")
+                        })?);
+                }
             }
             "--baseline" => {
                 baseline = PathBuf::from(next(&mut i)?);
@@ -113,6 +127,7 @@ fn parse_cli() -> anyhow::Result<Cli> {
     }
     Ok(Cli {
         tier,
+        split,
         baseline: Some(baseline),
         baseline_explicit,
         current,
@@ -259,6 +274,8 @@ fn make_ctx(
         url,
         rate: scenario.rate,
         users: scenario.users,
+        think_time_ms: scenario.think_time_ms,
+        headers: scenario.headers.iter().map(|s| s.to_string()).collect(),
         duration_secs: scenario.duration_secs,
         body_file,
         max_concurrency: scenario.max_concurrency,
@@ -277,7 +294,19 @@ fn body_file_for(scenario: &Scenario, out_dir: &Path) -> anyhow::Result<Option<P
         Some(n) => {
             let path = out_dir.join(format!("body_{}b.bin", scenario.id));
             if !path.exists() {
-                std::fs::write(&path, vec![b'x'; n])?;
+                if scenario.template_body {
+                    // One {{ uuid() }} token + padding: the runner's
+                    // per-request templating path renders a fresh UUID
+                    // per request (S17). Competitors receive the same
+                    // file statically; S17 is rustress-only (Full tier).
+                    let token = "{{ uuid() }}";
+                    let mut content = Vec::with_capacity(n);
+                    content.extend_from_slice(token.as_bytes());
+                    content.resize(n, b'x');
+                    std::fs::write(&path, content)?;
+                } else {
+                    std::fs::write(&path, vec![b'x'; n])?;
+                }
             }
             Ok(Some(path))
         }
@@ -363,10 +392,10 @@ async fn main() -> anyhow::Result<()> {
     // PTY and TLS scenarios are rustress-only / unverified respectively.
     let scenarios: Vec<&'static Scenario> = scenarios::SCENARIOS
         .iter()
-        .filter(|s| s.in_tier(cli.tier))
+        .filter(|s| s.in_tier(cli.tier) && s.split.matches(cli.split))
         .collect();
     if scenarios.iter().any(|s| s.pty) {
-        notes.push("S06 PTY probe is headless rustress under script(1) with SIGINT to the binary pid; TUI-form PTY runs are covered by tests/tui_test.rs".to_string());
+        notes.push("S06 PTY probe runs the real TUI (no --quiet) under script(1) with SIGINT to the binary pid; grader requires alternate-screen entry, exit 130, and termios restore".to_string());
     }
 
     // Resolve binaries/versions once per side.
@@ -510,6 +539,10 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     let meta = ReportMeta {
         tier: cli.tier.name().to_string(),
+        split: match cli.split {
+            Some(s) => s.name().to_string(),
+            None => "all".to_string(),
+        },
         trials: cli.trials,
         host: format!("- Kernel detail: {kernel}; CPUs (available_parallelism): {cpu_count}\n"),
         kernel,
@@ -527,6 +560,14 @@ async fn main() -> anyhow::Result<()> {
     report::write_report(&records, &scenarios, &meta, &report_path)?;
     println!("wrote {} ({} trials)", report_path.display(), records.len());
     println!("raw JSONL: {}", jsonl_path.display());
+    // Ship gate enforcement (eval card): smoke/full runs exit nonzero
+    // when a current-side contract fails. The report above is already
+    // written; compare runs stay exploratory and always exit 0 here.
+    let (_lines, blocked) = report::ship_gate_verdict(&records, &scenarios);
+    if blocked && cli.tier != Tier::Compare {
+        eprintln!("ship gate BLOCKED for current side (see report.md Ship gate section)");
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -565,6 +606,8 @@ fn skipped_record(
         url: String::new(),
         rate: scenario.rate,
         users: scenario.users,
+        think_time_ms: scenario.think_time_ms,
+        headers: scenario.headers.iter().map(|s| s.to_string()).collect(),
         duration_secs: scenario.duration_secs,
         body_file: None,
         max_concurrency: scenario.max_concurrency,

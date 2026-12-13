@@ -33,6 +33,7 @@ use tokio::sync::Mutex;
 
 pub const RING_CAP: usize = 20_000;
 pub const PEER_CAP: usize = 100_000;
+pub const HEADER_VALUE_CAP: usize = 100_000;
 pub const BIG_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SIZED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -47,6 +48,17 @@ struct Inner {
     duration_evictions: u64,
     peers: HashSet<SocketAddr>,
     peer_overflow: bool,
+    /// Distinct `x-eval-user` header values (templated-header proof).
+    header_values: HashSet<String>,
+    header_overflow: bool,
+    header_requests: u64,
+}
+
+fn eval_user_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-eval-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 pub struct OracleState {
@@ -64,9 +76,17 @@ impl OracleState {
         }
     }
 
-    async fn begin(&self, peer: Option<SocketAddr>) {
+    async fn begin(&self, peer: Option<SocketAddr>, eval_user: Option<String>) {
         let mut inner = self.inner.lock().await;
         inner.requests += 1;
+        if let Some(value) = eval_user {
+            inner.header_requests += 1;
+            if inner.header_values.len() >= HEADER_VALUE_CAP {
+                inner.header_overflow = true;
+            } else {
+                inner.header_values.insert(value);
+            }
+        }
         let at = self.started.elapsed().as_secs_f64() * 1000.0;
         if inner.arrivals_ms.len() >= RING_CAP {
             inner.arrivals_ms.pop_front();
@@ -136,6 +156,9 @@ impl OracleState {
             duration_evictions: inner.duration_evictions,
             arrival_evictions: inner.arrival_evictions,
             observed_arrival_rate: observed_rate,
+            templated_header_requests: inner.header_requests,
+            templated_header_distinct: inner.header_values.len() as u64,
+            templated_header_overflow: inner.header_overflow,
         }
     }
 }
@@ -166,6 +189,10 @@ pub struct OracleSnapshot {
     pub duration_evictions: u64,
     pub arrival_evictions: u64,
     pub observed_arrival_rate: Option<f64>,
+    /// Requests carrying an `x-eval-user` header, and distinct values.
+    pub templated_header_requests: u64,
+    pub templated_header_distinct: u64,
+    pub templated_header_overflow: bool,
 }
 
 #[derive(Deserialize)]
@@ -188,11 +215,12 @@ async fn respond(
 async fn sleep_respond(
     state: &Arc<OracleState>,
     peer: Option<SocketAddr>,
+    eval_user: Option<String>,
     delay: Duration,
     body: Vec<u8>,
 ) -> Response {
     let started = Instant::now();
-    state.begin(peer).await;
+    state.begin(peer, eval_user).await;
     tokio::time::sleep(delay).await;
     respond(state, peer, started, StatusCode::OK, body).await
 }
@@ -204,20 +232,37 @@ fn body64() -> Vec<u8> {
 async fn route_noop(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    sleep_respond(&state, Some(peer), Duration::ZERO, body64()).await
+    sleep_respond(
+        &state,
+        Some(peer),
+        eval_user_header(&headers),
+        Duration::ZERO,
+        body64(),
+    )
+    .await
 }
 
 async fn route_flat50(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    sleep_respond(&state, Some(peer), Duration::from_millis(50), body64()).await
+    sleep_respond(
+        &state,
+        Some(peer),
+        eval_user_header(&headers),
+        Duration::from_millis(50),
+        body64(),
+    )
+    .await
 }
 
 async fn route_bimodal(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let draw = state.next_rand() % 100;
     let delay = if draw < 95 {
@@ -227,26 +272,42 @@ async fn route_bimodal(
     } else {
         500
     };
-    sleep_respond(&state, Some(peer), Duration::from_millis(delay), body64()).await
+    sleep_respond(
+        &state,
+        Some(peer),
+        eval_user_header(&headers),
+        Duration::from_millis(delay),
+        body64(),
+    )
+    .await
 }
 
 async fn route_stall(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     // 500 ms pause in the last quarter of every 2 s window, else 5 ms.
     let phase = state.started.elapsed().as_millis() % 2000;
     let delay = if phase >= 1500 { 500 } else { 5 };
-    sleep_respond(&state, Some(peer), Duration::from_millis(delay), body64()).await
+    sleep_respond(
+        &state,
+        Some(peer),
+        eval_user_header(&headers),
+        Duration::from_millis(delay),
+        body64(),
+    )
+    .await
 }
 
 async fn route_sized(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Query(query): Query<SizedQuery>,
 ) -> Response {
     let started = Instant::now();
-    state.begin(Some(peer)).await;
+    state.begin(Some(peer), eval_user_header(&headers)).await;
     let bytes = query.bytes.unwrap_or(64).min(MAX_SIZED_BYTES);
     respond(
         &state,
@@ -261,9 +322,10 @@ async fn route_sized(
 async fn route_chunked(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let started = Instant::now();
-    state.begin(Some(peer)).await;
+    state.begin(Some(peer), eval_user_header(&headers)).await;
     state.finish(200, 0, started).await;
     let stream = futures_util::stream::unfold(0usize, |sent| async move {
         if sent >= 8 {
@@ -281,9 +343,10 @@ async fn route_chunked(
 async fn route_infinite(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let started = Instant::now();
-    state.begin(Some(peer)).await;
+    state.begin(Some(peer), eval_user_header(&headers)).await;
     state.finish(200, 0, started).await;
     let stream = futures_util::stream::unfold((), |_| async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -298,9 +361,10 @@ async fn route_infinite(
 async fn route_error_mix(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let started = Instant::now();
-    state.begin(Some(peer)).await;
+    state.begin(Some(peer), eval_user_header(&headers)).await;
     let draw = state.next_rand() % 100;
     let status = if draw < 60 {
         StatusCode::OK
@@ -315,9 +379,10 @@ async fn route_error_mix(
 async fn route_big(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let started = Instant::now();
-    state.begin(Some(peer)).await;
+    state.begin(Some(peer), eval_user_header(&headers)).await;
     respond(
         &state,
         Some(peer),

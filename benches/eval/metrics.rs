@@ -10,9 +10,10 @@
 //! Open FDs are counted from `/proc/<pid>/fd` each sample.
 
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -240,30 +241,47 @@ fn parse_kb(v: &str) -> Option<u64> {
     v.split_whitespace().next().and_then(|t| t.parse().ok())
 }
 
-/// PTY signal probe: run `program args` under script(1) so the child owns
-/// a real pseudo-terminal, SIGINT the child pid (recorded by the wrapper
-/// shell before `wait`, which keeps the pid stable), then check the exit
-/// marker and that `stty -a` on the same PTY shows canonical+echo restored
-/// (tokens `icanon`/`echo`, not `-icanon`/`-echo`).
+/// PTY signal probe: drive the REAL TUI form under script(1).
+///
+/// Product seam (src/main.rs): the TUI runs only with no `--url`
+/// (bare binary, form prefilled by rate/duration/out flags); any
+/// `--url` routes headless, where raw mode is never taken and a
+/// restore probe would be vacuous. So this probe spawns the binary
+/// with prefill flags only, waits for the first frame, types the URL
+/// into the PTY, sends Ctrl+R to start the run, waits for RUNNING,
+/// then SIGINTs the child pid (recorded by the wrapper shell before
+/// `wait`, which keeps the pid stable). The caller checks the exit
+/// marker and that `stty -a` on the same PTY shows canonical+echo
+/// restored (tokens `icanon`/`echo`, not `-icanon`/`-echo`).
 pub fn pty_signal_run(
     program: &str,
-    args: &[String],
+    prefill_args: &[String],
+    url: &str,
     pidfile: &Path,
     signal_after: Duration,
     timeout: Duration,
 ) -> MonitoredRun {
     let mut run = MonitoredRun::default();
+    // Foreground via a nested `sh -c` that records its own pid then
+    // execs the binary: the pidfile holds the BINARY pid (for SIGINT),
+    // stdin stays the PTY (a backgrounded job would get /dev/null
+    // stdin from a non-interactive shell and fail the TTY check), and
+    // the outer shell still runs the exit marker + stty probe after.
+    let inner_script = format!(
+        "echo $$ > {}; exec \"$@\"",
+        shell_quote(&pidfile.display().to_string())
+    );
     let inner = format!(
-        "stty rows 40 cols 120; {cmd} & bp=$!; echo $bp > {pid}; wait $bp; ec=$?; \
+        "stty rows 40 cols 120; sh -c {script} sh {cmd}; ec=$?; \
          echo RUSTRESS_EXIT=$ec; stty -a",
-        cmd = shell_line(program, args),
-        pid = shell_quote(&pidfile.display().to_string()),
+        script = shell_quote(&inner_script),
+        cmd = shell_line(program, prefill_args),
     );
     let mut child = match Command::new("script")
         .args(["-qec", &inner, "/dev/null"])
         .env("TERM", "xterm-256color")
         .env_remove("NO_COLOR")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -274,13 +292,55 @@ pub fn pty_signal_run(
             return run;
         }
     };
-    let mut out_pump = child.stdout.take().map(spawn_pump);
+    let mut stdin = child.stdin.take();
+    // Live screen buffer: the probe waits on observable terminal
+    // content ("RUSTRESS" first frame, then "RUNNING"), never on sleeps.
+    let screen: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let screen = Arc::clone(&screen);
+        child.stdout.take().map(move |mut pipe| {
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut buf) = screen.lock() {
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            })
+        })
+    };
     let mut err_pump = child.stderr.take().map(spawn_pump);
     let start = Instant::now();
+    let mut typed = false;
+    let mut running_seen = false;
     let mut sent = false;
     let mut exit_status = None;
+    let form_cap = Duration::from_secs(10).min(timeout / 3);
     loop {
+        let screen_text = {
+            let buf = screen.lock().map(|b| b.clone()).unwrap_or_default();
+            strip_csi(&String::from_utf8_lossy(&buf))
+        };
+        if !typed && (screen_flat_contains(&screen_text, "RUSTRESS") || start.elapsed() >= form_cap)
+        {
+            if let Some(w) = stdin.as_mut() {
+                let _ = w.write_all(url.as_bytes());
+                let _ = w.write_all(&[0x12]); // Ctrl+R starts the run
+                let _ = w.flush();
+            }
+            typed = true;
+        }
+        if typed && !running_seen && screen_flat_contains(&screen_text, "RUNNING") {
+            running_seen = true;
+        }
         if !sent
+            && typed
+            && running_seen
             && start.elapsed() >= signal_after
             && let Ok(text) = std::fs::read_to_string(pidfile)
             && let Ok(pid) = text.trim().parse::<u32>()
@@ -310,11 +370,18 @@ pub fn pty_signal_run(
         std::thread::sleep(Duration::from_millis(50));
     }
     run.wall_secs = start.elapsed().as_secs_f64();
-    if let Some(p) = out_pump.take().and_then(|p| p.handle)
-        && let Ok((bytes, truncated)) = p.join()
+    if !typed {
+        run.notes_hint_form_never_rendered();
+    }
+    if let Some(handle) = reader {
+        let _ = handle.join();
+    }
     {
-        run.stdout = String::from_utf8_lossy(&bytes).into_owned();
-        run.output_truncated |= truncated;
+        let buf = screen.lock().map(|b| b.clone()).unwrap_or_default();
+        run.stdout = String::from_utf8_lossy(&buf).into_owned();
+        if buf.len() >= OUTPUT_CAP_BYTES {
+            run.output_truncated = true;
+        }
     }
     if let Some(p) = err_pump.take().and_then(|p| p.handle)
         && let Ok((bytes, truncated)) = p.join()
@@ -331,6 +398,44 @@ pub fn pty_signal_run(
         .and_then(|t| t.trim().parse::<i32>().ok())
         .or_else(|| exit_status.and_then(|s| s.code()));
     run
+}
+
+impl MonitoredRun {
+    fn notes_hint_form_never_rendered(&mut self) {
+        // The TUI form never rendered within the probe window; the
+        // post-run stdout still carries whatever the binary printed,
+        // and the grader's tui_entered conjunct fails the trial.
+        self.stdout
+            .push_str("\n[pty probe: TUI form never rendered]\n");
+    }
+}
+
+/// Remove CSI sequences (`ESC [ params final`) from captured terminal
+/// output. Ratatui diff-renders cells with cursor moves interleaved,
+/// so needle checks read this stripped form (mirrors tests/tui_test.rs).
+fn strip_csi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        if let Some('[') = chars.next() {
+            for next in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&next) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn screen_flat_contains(screen_text: &str, needle: &str) -> bool {
+    let flat: String = screen_text.chars().filter(|c| !c.is_whitespace()).collect();
+    let needle_flat: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+    flat.contains(&needle_flat)
 }
 
 fn shell_quote(s: &str) -> String {

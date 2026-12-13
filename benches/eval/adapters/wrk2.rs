@@ -6,7 +6,7 @@
 //! (0.500000 / 0.950000 / 0.990000), values in milliseconds.
 //! Bytes are parsed from the "<n> requests in <t>s, <size> read" line.
 
-use super::{LoadToolAdapter, RunCtx, TrialResult, tool_version};
+use super::{LoadToolAdapter, RunCtx, TrialResult, duration_token_ms, tool_version};
 use crate::metrics;
 use std::path::Path;
 
@@ -56,6 +56,16 @@ impl LoadToolAdapter for Wrk2Adapter {
             result
                 .notes
                 .push("wrk2 adapter does not send a request body (no CLI body flag)".to_string());
+        }
+        if ctx.think_time_ms.is_some() {
+            result
+                .notes
+                .push("wrk2 adapter does not set think time between iterations".to_string());
+        }
+        if !ctx.headers.is_empty() {
+            result
+                .notes
+                .push("wrk2 adapter does not set per-request templated headers".to_string());
         }
         args.push(ctx.url.clone());
 
@@ -111,9 +121,12 @@ fn parse(r: &mut TrialResult, text: &str) {
             }
         }
         // Detailed spectrum rows: "<value> <percentile> <total> <inv>".
+        // Values carry units ("1.71ms", "52.3us"): parse with the unit
+        // helper. The pre-fix raw f64 parse never matched, so wrk2 p99
+        // always read missing-percentile.
         let fields: Vec<&str> = t.split_whitespace().collect();
         if fields.len() >= 2
-            && let Ok(v) = fields[0].parse::<f64>()
+            && let Some(v) = duration_token_ms(fields[0])
         {
             match fields[1] {
                 "0.500000" if r.p50_ms.is_none() => r.p50_ms = Some(v),

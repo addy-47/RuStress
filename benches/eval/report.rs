@@ -6,7 +6,7 @@
 use crate::{
     adapters::TrialResult,
     grader::{self, Grade},
-    scenarios::Scenario,
+    scenarios::{GradeKind, Scenario, Split},
     target::OracleSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ pub struct TrialRecord {
 #[derive(Debug, Clone, Default)]
 pub struct ReportMeta {
     pub tier: String,
+    pub split: String,
     pub trials: usize,
     pub host: String,
     pub kernel: String,
@@ -115,6 +116,235 @@ fn med(records: &[&TrialRecord], pick: impl Fn(&TrialRecord) -> Option<f64>) -> 
     median(records.iter().filter_map(|r| pick(r)).collect())
 }
 
+/// Unbiased `pass@k` estimator (probability at least one of k trials
+/// passes) from c passes in n trials: `1 - C(n-c, k) / C(n, k)`.
+/// k is clamped to n. Reported alongside pass^k, never blended.
+pub fn pass_at_k(passes: usize, n: usize, k: usize) -> f64 {
+    if n == 0 || k == 0 || passes == 0 {
+        return 0.0;
+    }
+    if passes >= n {
+        return 1.0;
+    }
+    let k = k.min(n);
+    let failures = n - passes;
+    if failures < k {
+        return 1.0;
+    }
+    let mut ratio = 1.0f64;
+    for i in 0..k {
+        ratio *= (failures - i) as f64 / (n - i) as f64;
+    }
+    1.0 - ratio
+}
+
+/// Wilson score 95% interval for a pass proportion (z = 1.959964).
+/// n == 0 yields the full [0, 1] interval: no evidence, no shrinkage.
+pub fn wilson_interval(passes: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.959_964f64;
+    let nf = n as f64;
+    let phat = passes as f64 / nf;
+    let denom = 1.0 + z * z / nf;
+    let center = (phat + z * z / (2.0 * nf)) / denom;
+    let half = z * (phat * (1.0 - phat) / nf + z * z / (4.0 * nf * nf)).sqrt() / denom;
+    (
+        (center - half).clamp(0.0, 1.0),
+        (center + half).clamp(0.0, 1.0),
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct GateLine {
+    pub check: String,
+    /// None = not evaluated in this tier (never counted as a pass).
+    pub pass: Option<bool>,
+    pub detail: String,
+}
+
+fn timed_current<'a>(records: &'a [TrialRecord], scenario_id: &str) -> Vec<&'a TrialRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.result.scenario_id == scenario_id
+                && r.result.side == "current"
+                && !r.result.status.starts_with("skipped")
+        })
+        .collect()
+}
+
+/// Enforced ship thresholds (eval card) computed from recorded trials.
+/// Returns the gate lines and whether the ship is BLOCKED (any FAIL).
+/// Not-evaluated lines (tier does not include the scenario) never block
+/// and never pass: smoke cannot claim full-tier evidence.
+pub fn ship_gate_verdict(
+    records: &[TrialRecord],
+    scenarios: &[&Scenario],
+) -> (Vec<GateLine>, bool) {
+    let mut lines: Vec<GateLine> = Vec::new();
+    let mut blocked = false;
+    let push = |check: &str,
+                pass: Option<bool>,
+                detail: String,
+                lines: &mut Vec<GateLine>,
+                blocked: &mut bool| {
+        if pass == Some(false) {
+            *blocked = true;
+        }
+        lines.push(GateLine {
+            check: check.to_string(),
+            pass,
+            detail,
+        });
+    };
+    for sc in scenarios {
+        let cur = timed_current(records, sc.id);
+        let passes = cur
+            .iter()
+            .filter(|r| grader::overall_pass(&r.grades))
+            .count();
+        let (lo, hi) = wilson_interval(passes, cur.len());
+        let rate = format!(
+            "pass^k {passes}/{} (95% CI [{:.0}%, {:.0}%])",
+            cur.len(),
+            lo * 100.0,
+            hi * 100.0
+        );
+        match &sc.grade {
+            GradeKind::SaturationHonesty
+            | GradeKind::InfiniteAbort
+            | GradeKind::PtySignal
+            | GradeKind::SignalCancel
+            | GradeKind::ReportRoundTrip => {
+                let ok = !cur.is_empty() && passes == cur.len();
+                push(
+                    &format!("safety/report {} {}", sc.id, sc.name),
+                    Some(ok),
+                    format!("{rate}; contract requires every current trial to pass"),
+                    &mut lines,
+                    &mut blocked,
+                );
+            }
+            GradeKind::FlatAccuracy
+            | GradeKind::BimodalAccuracy
+            | GradeKind::BytesExact { .. }
+            | GradeKind::TemplatedUsers => {
+                let ok = !cur.is_empty() && passes == cur.len();
+                push(
+                    &format!("accuracy {} {}", sc.id, sc.name),
+                    Some(ok),
+                    format!(
+                        "{rate}; accuracy requires exact counts/bytes and in-tolerance percentiles"
+                    ),
+                    &mut lines,
+                    &mut blocked,
+                );
+            }
+            GradeKind::FdBound { .. } | GradeKind::MemoryRun { .. } => {
+                let ok = !cur.is_empty() && passes == cur.len();
+                push(
+                    &format!("host-bound {} {}", sc.id, sc.name),
+                    Some(ok),
+                    rate.to_string(),
+                    &mut lines,
+                    &mut blocked,
+                );
+            }
+            GradeKind::NoiseFloor { .. } => {
+                let ok = !cur.is_empty() && passes == cur.len();
+                push(
+                    &format!("noise-floor {} {}", sc.id, sc.name),
+                    Some(ok),
+                    format!("{rate}; a shedding run cannot pass the noise floor"),
+                    &mut lines,
+                    &mut blocked,
+                );
+            }
+            GradeKind::CeilingValid => {
+                // Ceiling is reported as a curve (card): the gate is
+                // the numeric baseline comparison, not zero-shed at a
+                // fixed overload rate. Deltas are named in the delta
+                // section either way.
+                let base: Vec<&TrialRecord> = records
+                    .iter()
+                    .filter(|r| {
+                        r.result.scenario_id == sc.id
+                            && r.result.side == "baseline"
+                            && !r.result.status.starts_with("skipped")
+                    })
+                    .collect();
+                let cur_med = med(&cur, |r| r.result.requests.map(|x| x as f64));
+                let base_med = med(&base, |r| r.result.requests.map(|x| x as f64));
+                match (cur_med, base_med) {
+                    (Some(c), Some(b)) if b > 0.0 => {
+                        let ok = c >= b * 0.99;
+                        push(
+                            &format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
+                            Some(ok),
+                            format!(
+                                "median completed current {c:.0} vs baseline {b:.0} (within-noise floor 99%); zero-shed detail in pillar table"
+                            ),
+                            &mut lines,
+                            &mut blocked,
+                        );
+                    }
+                    _ => push(
+                        &format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
+                        None,
+                        "not evaluated (no baseline+current pair in this tier)".to_string(),
+                        &mut lines,
+                        &mut blocked,
+                    ),
+                }
+            }
+        }
+    }
+    // No fake cancelled errors on natural completion (card threshold).
+    let fake: Vec<String> = records
+        .iter()
+        .filter(|r| r.result.side == "current")
+        .flat_map(|r| r.grades.iter())
+        .filter(|g| g.taxonomy.as_deref() == Some("cancelled-on-natural-end"))
+        .map(|g| g.check.clone())
+        .collect();
+    push(
+        "no-fake-cancelled",
+        Some(fake.is_empty()),
+        if fake.is_empty() {
+            "no current trial carries cancelled-on-natural-end".to_string()
+        } else {
+            format!(
+                "current trials carry cancelled-on-natural-end: {}",
+                fake.join(", ")
+            )
+        },
+        &mut lines,
+        &mut blocked,
+    );
+    // Memory slope pair (only when both legs are in this tier).
+    let has_pair =
+        scenarios.iter().any(|s| s.id == "S19") && scenarios.iter().any(|s| s.id == "S20");
+    if has_pair {
+        let low = timed_current(records, "S19");
+        let high = timed_current(records, "S20");
+        let verdict = grader::memory_pair_verdict(
+            "current",
+            med(&low, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+            med(&high, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+        );
+        push(
+            "rss-slope",
+            Some(verdict.pass),
+            verdict.detail.clone(),
+            &mut lines,
+            &mut blocked,
+        );
+    }
+    (lines, blocked)
+}
+
 pub fn write_report(
     records: &[TrialRecord],
     scenarios: &[&Scenario],
@@ -124,8 +354,9 @@ pub fn write_report(
     let mut out = String::new();
     out.push_str("# Eval Report — RuStress vs baseline and competitors\n\n");
     out.push_str(&format!(
-        "- Tier: `{}` (k={}, {} recorded trials incl. skips)\n",
+        "- Tier: `{}` split `{}` (k={}, {} recorded trials incl. skips)\n",
         meta.tier,
+        meta.split,
         meta.trials,
         records.len()
     ));
@@ -170,8 +401,8 @@ pub fn write_report(
             continue;
         }
         out.push_str(&format!("## Pillar {pillar}\n\n"));
-        out.push_str("| Scenario | Side | n | pass^k | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/req | taxonomies |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in &pillar_groups {
             let timed: Vec<&TrialRecord> = gr
                 .records
@@ -184,14 +415,23 @@ pub fn write_report(
                 .filter(|r| grader::overall_pass(&r.grades))
                 .count();
             let n = timed.len();
-            let passk = if gr
-                .records
-                .iter()
-                .any(|r| r.result.status.starts_with("skipped"))
-            {
+            // n counts timed trials only; a group with zero timed
+            // trials is "skipped", never a denominator trick.
+            let passk = if n == 0 {
                 "skipped".to_string()
             } else {
                 format!("{passes}/{n}")
+            };
+            let pass_at = if n == 0 {
+                "—".to_string()
+            } else {
+                format!("{:.2}", pass_at_k(passes, n, meta.trials.max(1)))
+            };
+            let (lo, hi) = wilson_interval(passes, n);
+            let ci = if n == 0 {
+                "—".to_string()
+            } else {
+                format!("[{:.0}%, {:.0}%]", lo * 100.0, hi * 100.0)
             };
             let tax: Vec<String> = timed
                 .iter()
@@ -203,12 +443,15 @@ pub fn write_report(
                 .collect();
             let p99s: Vec<f64> = timed.iter().filter_map(|r| r.result.p99_ms).collect();
             out.push_str(&format!(
-                "| {} {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.scenario.name,
+                gr.scenario.cuj,
                 gr.side,
-                gr.records.len(),
+                n,
                 passk,
+                pass_at,
+                ci,
                 fmt_opt(med(&timed, |r| r.result.requests.map(|x| x as f64)), 0),
                 fmt_opt(med(&timed, |r| r.result.p50_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.p95_ms), 1),
@@ -251,7 +494,7 @@ pub fn write_report(
             }
         };
         out.push_str(&format!(
-            "- {} {}: requests {} | p99 {} | CPU µs/req {} | peak RSS KiB {}\n",
+            "- {} {}: requests {} | p99 {} | CPU µs/succ {} | peak RSS KiB {}\n",
             sc.id,
             sc.name,
             delta(&|r: &TrialRecord| r.result.requests.map(|x| x as f64)),
@@ -265,16 +508,24 @@ pub fn write_report(
     }
     out.push('\n');
 
-    // Memory slope pair verdicts.
+    // Memory slope pair verdicts (timed trials only; skips excluded).
     let mut slope_lines = Vec::new();
     for side in ["baseline", "current"] {
         let low: Vec<&TrialRecord> = records
             .iter()
-            .filter(|r| r.result.scenario_id == "S19" && r.result.side == side)
+            .filter(|r| {
+                r.result.scenario_id == "S19"
+                    && r.result.side == side
+                    && !r.result.status.starts_with("skipped")
+            })
             .collect();
         let high: Vec<&TrialRecord> = records
             .iter()
-            .filter(|r| r.result.scenario_id == "S20" && r.result.side == side)
+            .filter(|r| {
+                r.result.scenario_id == "S20"
+                    && r.result.side == side
+                    && !r.result.status.starts_with("skipped")
+            })
             .collect();
         if !low.is_empty() && !high.is_empty() {
             let verdict = grader::memory_pair_verdict(
@@ -291,13 +542,29 @@ pub fn write_report(
         }
     }
     if !slope_lines.is_empty() {
-        out.push_str("## Memory slope pair verdicts (S19 10k vs S20 200k, ±10%)\n\n");
+        out.push_str("## Memory slope pair verdicts (S19 10k vs S20 200k at 10k/s, ±10%)\n\n");
         for line in slope_lines {
             out.push_str(&line);
             out.push('\n');
         }
         out.push('\n');
     }
+
+    // Enforced ship gate (eval-card thresholds, current side).
+    let (gate_lines, blocked) = ship_gate_verdict(records, scenarios);
+    out.push_str("## Ship gate (enforced)\n\n");
+    for line in &gate_lines {
+        let verdict = match line.pass {
+            Some(true) => "PASS",
+            Some(false) => "FAIL",
+            None => "NOT-EVALUATED",
+        };
+        out.push_str(&format!("- {verdict}: {} — {}\n", line.check, line.detail));
+    }
+    out.push_str(&format!(
+        "- Ship verdict (current side): {}\n\n",
+        if blocked { "BLOCK" } else { "PASS" }
+    ));
 
     // Competitor section.
     out.push_str("## Competitors\n\n");
@@ -312,18 +579,26 @@ pub fn write_report(
         }
         out.push('\n');
         out.push_str(
-            "| Scenario | Tool | n | pass^k | med p99 ms | med CPU µs/req | taxonomies |\n",
+            "| Scenario | Tool | n | pass^k | pass@k | med p99 ms | med CPU µs/succ | taxonomies |\n",
         );
-        out.push_str("|---|---|---|---|---|---|---|\n");
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
         for gr in groups(records, scenarios)
             .iter()
             .filter(|gr| !["baseline", "current"].contains(&gr.side))
         {
-            let timed: Vec<&TrialRecord> = gr.records.clone();
+            // Skipped trials are excluded from n, passes, and medians
+            // (pre-fix they counted as timed trials with empty grades).
+            let timed: Vec<&TrialRecord> = gr
+                .records
+                .iter()
+                .copied()
+                .filter(|r| !r.result.status.starts_with("skipped"))
+                .collect();
             let passes = timed
                 .iter()
                 .filter(|r| grader::overall_pass(&r.grades))
                 .count();
+            let n = timed.len();
             let tax: Vec<String> = timed
                 .iter()
                 .flat_map(|r| r.grades.iter())
@@ -332,13 +607,23 @@ pub fn write_report(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let passk = if n == 0 {
+                "skipped".to_string()
+            } else {
+                format!("{passes}/{n}")
+            };
+            let pass_at = if n == 0 {
+                "—".to_string()
+            } else {
+                format!("{:.2}", pass_at_k(passes, n, meta.trials.max(1)))
+            };
             out.push_str(&format!(
-                "| {} | {} | {} | {}/{} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.side,
-                timed.len(),
-                passes,
-                timed.len(),
+                n,
+                passk,
+                pass_at,
                 fmt_opt(med(&timed, |r| r.result.p99_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.cpu_micros_per_request()), 1),
                 if tax.is_empty() {
@@ -384,8 +669,21 @@ pub fn write_report(
         }
     }
     unverified.push(
-        "Oracle target runs in-process (unpinned); generator pinning via taskset only.".to_string(),
+        "Oracle CPU isolation NOT provided: the oracle target runs in-process on harness threads (unpinned); only the generator is pinned via taskset when available. Oracle CPU contention is a documented limitation of this harness, not a measured impossibility.".to_string(),
     );
+    let heldout_ids: Vec<&str> = scenarios
+        .iter()
+        .filter(|s| s.split == Split::HeldOut)
+        .map(|s| s.id)
+        .collect();
+    if heldout_ids.is_empty() {
+        unverified.push("Held-out split: no held-out scenarios in this tier.".to_string());
+    } else {
+        unverified.push(format!(
+            "Held-out scenarios in this run: {} (evaluate once; never tune against them).",
+            heldout_ids.join(", ")
+        ));
+    }
     unverified.push(
         "S18 ceiling-https has no TLS oracle in this harness; recorded skipped-unverified when run."
             .to_string(),

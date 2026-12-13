@@ -45,14 +45,14 @@ Missing competitor binary ⇒ scenario recorded `skipped-not-installed` in the r
 
 ## Scenarios (registry, tier-tagged)
 
-Smoke (k=1): flat accuracy, 4 KB capture regression, saturation validity, infinite-stream abort, PTY signal restore, report round-trip.
-Full (k=5): bimodal tail, periodic stall, noise floor `/noop` at 1k/5k/20k, ceiling ladder (64 B / 4 KB / templated / HTTPS) with CPU µs/req, memory leak slope + concurrency curve, FD high-water, low-RPS cancellation.
-Compare (k=3): shared subset (accuracy, noise floor, ceiling, memory/CPU) per installed competitor.
+Smoke (k=1): flat accuracy, 4 KB capture regression, saturation validity, infinite-stream abort, PTY signal restore (real TUI form: type URL, Ctrl+R, SIGINT), report round-trip (exported CSV re-read via `rustress report -i`, plus a legacy-layout fixture).
+Full (k=5): bimodal tail, periodic stall, noise floor `/noop` at 1k/5k/20k, ceiling ladder (64 B / 4 KB / templated / HTTPS) with CPU µs per successful request, memory leak slope (same-rate pair) + concurrency curve, FD high-water, low-RPS cancellation, CUJ-2 closed-loop users scenarios (flat accuracy, think-time, per-request templated header), CUJ-4 `/big` byte-exact rehearsal, and the held-out split (reported once, never tuned against).
+Compare (k=3): shared subset (accuracy, noise floor, ceiling, memory/CPU) per installed competitor. Missing competitor binary ⇒ `skipped-not-installed`, never fabricated numbers.
 
 ## Execution rules
 
 - Sequential only. Alternating side order per trial. Warmup trial discarded per scenario.
-- `taskset` pinning when available (target and generator on disjoint cores); report states pinned or unpinned.
+- `taskset` pinning of the generator when available; the oracle target runs in-process unpinned (documented limitation, stated in every report).
 - Per-trial isolation: fresh port, fresh temp dir, fresh target counters.
 - Timeouts: every trial bounded; a timeout is a recorded failure with taxonomy name, never a hang.
 

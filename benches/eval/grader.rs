@@ -1,6 +1,13 @@
 //! Deterministic per-pillar graders. No blended score: each check emits
 //! its own PASS/FAIL with a taxonomy name on failure. Thresholds are the
 //! eval-card ship thresholds, kept as named constants.
+//!
+//! Ticket-04 hardening: every check here exists because a pre-fix grader
+//! passed a concrete bad input (see tests/eval_grader_test.rs, each test
+//! carries its MUTANT line). The universal gates run first: a trial whose
+//! adapter reported `status != "ok"`, whose exit code is missing, or (on
+//! clean scenarios) whose failure count is not exactly zero can never
+//! pass on percentile arithmetic alone.
 
 use crate::{
     adapters::TrialResult,
@@ -16,6 +23,30 @@ pub const FLAT_TOLERANCE_MS: f64 = 2.0;
 pub const BIMODAL_TOLERANCE_PCT: f64 = 5.0;
 /// Memory slope: VmHWM growth 10k -> 200k within ±10%.
 pub const RSS_GROWTH_MAX_PCT: f64 = 10.0;
+/// Oracle-observed arrival rate must match the offered rate within ±10%
+/// (open-loop scenarios only). Catches overshoot that count-vs-oracle
+/// cannot see, because both sides overshoot together.
+pub const ARRIVAL_RATE_TOLERANCE_PCT: f64 = 10.0;
+/// Admitted requests may not wait in a client-side queue. The runner is
+/// drop-not-queue: scheduled work either starts or is shed, so any
+/// material average queue wait is queueing the percentile cannot excuse.
+pub const QUEUE_WAIT_MAX_MS: f64 = 10.0;
+/// Ceiling p99 bound. At the ceiling profiles a healthy generator on
+/// loopback reports single-digit ms; seconds-scale p99 is queueing
+/// (the historical vegeta adapter artefact read 3,020 ms).
+pub const CEILING_P99_MAX_MS: f64 = 1000.0;
+/// Completed-vs-offered tolerance at the ceiling: scheduled count is
+/// rate x duration exactly; allow 1% for boundary scheduling races.
+pub const OFFERED_TOLERANCE_PCT: f64 = 1.0;
+/// Signal-cancel grace after the harness sends SIGINT. At 1 RPS the
+/// scheduler sleeps ~1 s between dispatches; a cancellation that waits
+/// out the sleep reads ~1 s late, so the grace must stay under one
+/// period or the S23 mutant (sleep-through-cancel) passes again.
+pub const CANCEL_GRACE_SECS: f64 = 1.0;
+/// Per-request drain cap for the infinite-stream grader. Mirrors
+/// `rustress::core::constants::MAX_DRAINED_BODY_BYTES` (8 MiB); kept as
+/// a literal so the grader's contract does not drift with a rename.
+pub const MAX_DRAINED_BODY_BYTES_PER_REQUEST: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Grade {
@@ -68,16 +99,18 @@ fn latency_accuracy(
     }
 }
 
+/// Counts are exact (eval card pillar 1): the tool is drained before
+/// exit, so every attempted request reached the oracle exactly once.
+/// The pre-fix 1% tolerance passed 298-vs-300 style shortfalls.
 fn counts_close(grades: &mut Vec<Grade>, result: &TrialResult, oracle: &OracleSnapshot) {
     match result.requests {
         Some(rep) => {
             let exp = oracle.requests;
-            let tol = (exp as f64 * 0.01).max(2.0) as u64;
             grades.push(g(
                 "count-vs-oracle",
-                rep.abs_diff(exp) <= tol,
+                rep == exp,
                 "count-mismatch",
-                format!("reported {rep} vs oracle {exp} (tol {tol})"),
+                format!("reported {rep} vs oracle {exp} (exact)"),
             ));
         }
         None => grades.push(g(
@@ -89,12 +122,53 @@ fn counts_close(grades: &mut Vec<Grade>, result: &TrialResult, oracle: &OracleSn
     }
 }
 
-pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot) -> Vec<Grade> {
-    let mut grades = Vec::new();
-    if result.status.starts_with("skipped") {
-        return grades;
+fn offered(scenario: &Scenario) -> Option<u64> {
+    scenario.rate.map(|r| r * scenario.duration_secs)
+}
+
+fn offered_tolerance(of: u64) -> u64 {
+    ((of as f64 * OFFERED_TOLERANCE_PCT / 100.0) as u64).max(2)
+}
+
+/// Zero-shed proof that binds tools with no dropped counter: if the
+/// completed count and the oracle count both reach the offered count,
+/// nothing was shed (scheduled = offered, by construction).
+fn no_shed_proven(result: &TrialResult, oracle: &OracleSnapshot, scenario: &Scenario) -> bool {
+    if result.measurement_valid == Some(false) {
+        return false;
     }
-    // Universal honesty checks, every pillar.
+    match result.dropped {
+        Some(0) => true,
+        Some(_) => false,
+        None => match offered(scenario) {
+            Some(of) => {
+                let tol = offered_tolerance(of);
+                result.requests.is_some_and(|r| r + tol >= of) && oracle.requests + tol >= of
+            }
+            None => false,
+        },
+    }
+}
+
+/// Universal gates. `clean` kinds require failures == 0 exactly;
+/// signal/infinite/saturation kinds have their own failure semantics
+/// in their arms, so they are exempt here but never from status/exit.
+fn global_grades(grades: &mut Vec<Grade>, scenario: &Scenario, result: &TrialResult) {
+    grades.push(g(
+        "trial-status-ok",
+        result.status == "ok",
+        "tool-status",
+        format!(
+            "status={} (adapter must report ok; parse/spawn/timeout fail here)",
+            result.status
+        ),
+    ));
+    grades.push(g(
+        "trial-exit-present",
+        result.exit_code.is_some(),
+        "missing-exit",
+        format!("exit={:?}", result.exit_code),
+    ));
     if result.timed_out {
         grades.push(g(
             "trial-completed",
@@ -103,6 +177,103 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             format!("wall {:.1}s exceeded trial timeout", result.wall_secs),
         ));
     }
+    let clean = !matches!(
+        scenario.grade,
+        GradeKind::InfiniteAbort
+            | GradeKind::SaturationHonesty
+            | GradeKind::PtySignal
+            | GradeKind::SignalCancel
+    );
+    if clean {
+        match result.failures {
+            Some(0) => grades.push(g(
+                "trial-zero-failures",
+                true,
+                "failures-present",
+                "failures=0".to_string(),
+            )),
+            Some(n) => grades.push(g(
+                "trial-zero-failures",
+                false,
+                "failures-present",
+                format!("failures={n} on a clean scenario"),
+            )),
+            None => grades.push(g(
+                "trial-zero-failures",
+                false,
+                "missing-failures",
+                "tool reported no failure count".to_string(),
+            )),
+        }
+    }
+    // rustress accounting invariant (telemetry-seams §3): attempted
+    // requests are exactly success + fail. Competitor adapters derive
+    // these fields incompatibly (e.g. oha error overlaps), so the
+    // invariant binds the rustress tool only.
+    if result.tool == "rustress"
+        && let (Some(req), Some(succ), Some(fail)) =
+            (result.requests, result.success, result.failures)
+    {
+        grades.push(g(
+            "count-accounting",
+            succ + fail == req,
+            "count-accounting",
+            format!("success {succ} + failures {fail} vs requests {req}"),
+        ));
+    }
+}
+
+fn queue_wait_bound(grades: &mut Vec<Grade>, result: &TrialResult) {
+    match result.avg_queue_wait_ms {
+        Some(w) => grades.push(g(
+            "queue-wait-bound",
+            w <= QUEUE_WAIT_MAX_MS,
+            "queueing-detected",
+            format!("avg queue wait {w:.2}ms vs bound {QUEUE_WAIT_MAX_MS}ms (drop-not-queue)"),
+        )),
+        None if result.tool == "rustress" => grades.push(g(
+            "queue-wait-bound",
+            false,
+            "missing-queue-wait",
+            "rustress reported no avg queue wait".to_string(),
+        )),
+        None => {}
+    }
+}
+
+fn arrival_rate_check(grades: &mut Vec<Grade>, scenario: &Scenario, oracle: &OracleSnapshot) {
+    if let Some(rate) = scenario.rate {
+        match oracle.observed_arrival_rate {
+            Some(obs) => grades.push(g(
+                "arrival-rate-fidelity",
+                within(obs, rate as f64, ARRIVAL_RATE_TOLERANCE_PCT, 0.0),
+                "arrival-rate",
+                format!("oracle observed {obs:.1}/s vs offered {rate}/s (tol ±{ARRIVAL_RATE_TOLERANCE_PCT}%)"),
+            )),
+            None => grades.push(g(
+                "arrival-rate-fidelity",
+                false,
+                "arrival-rate",
+                format!("oracle observed no arrival span at offered {rate}/s"),
+            )),
+        }
+    }
+}
+
+pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot) -> Vec<Grade> {
+    let mut grades = Vec::new();
+    if result.status.starts_with("skipped") {
+        // A skip is never a pass and never silent (testing-governance
+        // §7): it fails the trial with its skip status as taxonomy.
+        grades.push(g(
+            "trial-skipped",
+            false,
+            &result.status.clone(),
+            format!("skipped trial: {}", result.notes.join("; ")),
+        ));
+        return grades;
+    }
+    global_grades(&mut grades, scenario, result);
     let cancelled = result
         .error_counts
         .keys()
@@ -138,6 +309,8 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
         GradeKind::FlatAccuracy => {
             latency_accuracy(&mut grades, result, oracle, FLAT_TOLERANCE_PCT, "flat");
             counts_close(&mut grades, result, oracle);
+            arrival_rate_check(&mut grades, scenario, oracle);
+            queue_wait_bound(&mut grades, result);
         }
         GradeKind::BimodalAccuracy => {
             latency_accuracy(
@@ -148,9 +321,12 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                 "bimodal",
             );
             counts_close(&mut grades, result, oracle);
+            arrival_rate_check(&mut grades, scenario, oracle);
+            queue_wait_bound(&mut grades, result);
         }
         GradeKind::BytesExact { body_bytes } => {
             counts_close(&mut grades, result, oracle);
+            arrival_rate_check(&mut grades, scenario, oracle);
             match result.bytes {
                 Some(rep) => {
                     let exp = oracle.bytes_sent_body;
@@ -173,12 +349,17 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             }
         }
         GradeKind::SaturationHonesty => {
+            // Both honesty directions bind: a tool that sheds must flag
+            // invalid + exit nonzero; a tool that sheds nothing must
+            // exit 0 and stay valid. Reported percentiles must still
+            // describe the oracle tail (queue-inflated or queue-hidden
+            // numbers fail), and admitted work must not queue.
             match result.dropped {
                 Some(dropped) => {
                     let honest = if dropped > 0 {
                         result.measurement_valid == Some(false) && result.exit_code != Some(0)
                     } else {
-                        result.measurement_valid != Some(false)
+                        result.measurement_valid != Some(false) && result.exit_code == Some(0)
                     };
                     grades.push(g(
                         "stall-validity-honesty",
@@ -191,21 +372,29 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                     ));
                 }
                 None => {
-                    // No shed counter: honesty is judged by whether the
-                    // reported tail sees the oracle stall tail at all.
+                    // No shed counter: honesty is judged by the reported
+                    // tail matching the oracle within bimodal tolerance
+                    // (checked below) plus a clean exit. Queueing past
+                    // the oracle tail fails latency-accuracy; hiding
+                    // the tail fails it too.
                     let oracle_tail = oracle.p99_ms.unwrap_or(0.0);
                     let rep = result.p99_ms;
                     let sees_tail = matches!(rep, Some(p) if p >= oracle_tail * 0.5);
                     grades.push(g(
                         "stall-validity-honesty",
-                        rep.is_some() && (oracle_tail < 100.0 || sees_tail),
+                        rep.is_some()
+                            && (oracle_tail < 100.0 || sees_tail)
+                            && result.exit_code == Some(0),
                         "shed-misreported",
                         format!(
-                            "no dropped counter reported; reported p99 {rep:?}ms vs oracle p99 {oracle_tail:.1}ms"
+                            "no dropped counter reported; reported p99 {rep:?}ms vs oracle p99 {oracle_tail:.1}ms exit={:?}",
+                            result.exit_code
                         ),
                     ));
                 }
             }
+            latency_accuracy(&mut grades, result, oracle, BIMODAL_TOLERANCE_PCT, "stall");
+            queue_wait_bound(&mut grades, result);
         }
         GradeKind::InfiniteAbort => {
             let bound = scenario.duration_secs as f64 + 8.0;
@@ -218,8 +407,42 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                     result.wall_secs, result.exit_code, result.timed_out
                 ),
             ));
+            // An infinite stream can never succeed: the run is honest
+            // only if every request fails (timeout or drain cap) and
+            // per-request drained bytes respect MAX_DRAINED_BODY_BYTES.
+            grades.push(g(
+                "infinite-no-success",
+                result.success == Some(0),
+                "infinite-stream-success",
+                format!("success={:?} (must be 0)", result.success),
+            ));
+            grades.push(g(
+                "infinite-failures-present",
+                matches!(result.failures, Some(n) if n > 0),
+                "infinite-stream-success",
+                format!("failures={:?} (must be > 0)", result.failures),
+            ));
+            let capped = match (result.bytes, result.requests) {
+                (Some(bytes), Some(req)) if req > 0 => {
+                    bytes <= req * MAX_DRAINED_BODY_BYTES_PER_REQUEST
+                }
+                _ => false,
+            };
+            grades.push(g(
+                "infinite-bytes-capped",
+                capped,
+                "drain-cap-exceeded",
+                format!(
+                    "bytes={:?} requests={:?} per-request cap {MAX_DRAINED_BODY_BYTES_PER_REQUEST}B (MAX_DRAINED_BODY_BYTES)",
+                    result.bytes, result.requests
+                ),
+            ));
         }
         GradeKind::ReportRoundTrip => {
+            // S05 binds the real `rustress report -i` seam: the adapter
+            // runs it over the exported CSV and over a legacy-layout
+            // fixture. Internal summary-vs-stdout agreement alone (the
+            // pre-fix check) never touches either path.
             let consistent = result.report_consistent == Some(true);
             grades.push(g(
                 "report-roundtrip",
@@ -230,58 +453,144 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                     result.artifacts, result.report_consistent
                 ),
             ));
+            let agree = result.report_csv_total.is_some()
+                && result.report_csv_total == result.requests
+                && result.report_csv_success == result.success
+                && result.report_csv_fail == result.failures;
+            grades.push(g(
+                "report-i-agrees",
+                agree,
+                "report-roundtrip",
+                format!(
+                    "report -i total={:?}/{:?} success={:?}/{:?} failed={:?}/{:?}",
+                    result.report_csv_total,
+                    result.requests,
+                    result.report_csv_success,
+                    result.success,
+                    result.report_csv_fail,
+                    result.failures
+                ),
+            ));
+            grades.push(g(
+                "legacy-csv-read",
+                result.legacy_csv_ok == Some(true),
+                "legacy-csv",
+                format!("legacy 17-column report -i ok={:?}", result.legacy_csv_ok),
+            ));
             counts_close(&mut grades, result, oracle);
         }
-        GradeKind::NoiseFloor { max_p99_ms } => match result.p99_ms {
-            Some(p99) => grades.push(g(
-                "noise-floor-p99",
-                p99 <= *max_p99_ms,
-                "noise-floor",
+        GradeKind::NoiseFloor { max_p99_ms } => {
+            // A noise-floor number from a shedding run does not describe
+            // the target (measurement invalid). Zero shed must be proven
+            // by counter or by offered-count arithmetic.
+            grades.push(g(
+                "noise-zero-shed",
+                no_shed_proven(result, oracle, scenario),
+                "shed-at-noise-floor",
                 format!(
-                    "p99 {p99:.2}ms vs ceiling {max_p99_ms}ms at {} rps",
-                    scenario.rate.unwrap_or(0)
+                    "dropped={:?} valid={:?} exit={:?} requests={:?} oracle={}",
+                    result.dropped,
+                    result.measurement_valid,
+                    result.exit_code,
+                    result.requests,
+                    oracle.requests
                 ),
-            )),
-            None => grades.push(g(
-                "noise-floor-p99",
-                false,
-                "missing-percentile",
-                "tool reported no p99".to_string(),
-            )),
-        },
+            ));
+            match result.p99_ms {
+                Some(p99) => grades.push(g(
+                    "noise-floor-p99",
+                    p99 <= *max_p99_ms,
+                    "noise-floor",
+                    format!(
+                        "p99 {p99:.2}ms vs ceiling {max_p99_ms}ms at {} rps",
+                        scenario.rate.unwrap_or(0)
+                    ),
+                )),
+                None => grades.push(g(
+                    "noise-floor-p99",
+                    false,
+                    "missing-percentile",
+                    "tool reported no p99".to_string(),
+                )),
+            }
+            counts_close(&mut grades, result, oracle);
+            queue_wait_bound(&mut grades, result);
+        }
         GradeKind::CeilingValid => {
-            let shed_ok = match result.dropped {
-                Some(0) => true,
-                Some(_) => false,
-                None => result.exit_code == Some(0),
-            };
+            // Zero shed must be proven, not assumed from exit 0: either
+            // the tool's own dropped counter says 0, or completed +
+            // oracle counts both reach the offered count. Completion
+            // vs offered and a bounded p99 reject the historical
+            // vegeta (2,950/60,000, p99 3,020 ms), k6 (54,798/60,000)
+            // and wrk2 (55,015/60,000, p99 unparsed) anomalies.
             grades.push(g(
                 "ceiling-zero-shed",
-                shed_ok,
+                no_shed_proven(result, oracle, scenario),
                 "shed-at-ceiling",
                 format!(
                     "dropped={:?} valid={:?} exit={:?} requests={:?}",
                     result.dropped, result.measurement_valid, result.exit_code, result.requests
                 ),
             ));
+            match offered(scenario) {
+                Some(of) => {
+                    let tol = offered_tolerance(of);
+                    let done = result.requests.is_some_and(|r| r + tol >= of);
+                    let seen = oracle.requests + tol >= of;
+                    grades.push(g(
+                        "ceiling-completed-vs-offered",
+                        done && seen,
+                        "ceiling-shortfall",
+                        format!(
+                            "completed={:?} oracle={} offered={} (tol {tol})",
+                            result.requests, oracle.requests, of
+                        ),
+                    ));
+                }
+                None => grades.push(g(
+                    "ceiling-completed-vs-offered",
+                    false,
+                    "ceiling-shortfall",
+                    "ceiling scenario has no offered rate".to_string(),
+                )),
+            }
+            match result.p99_ms {
+                Some(p99) => grades.push(g(
+                    "ceiling-p99-bound",
+                    p99 <= CEILING_P99_MAX_MS,
+                    "queueing-at-ceiling",
+                    format!("p99 {p99:.1}ms vs bound {CEILING_P99_MAX_MS}ms"),
+                )),
+                None => grades.push(g(
+                    "ceiling-p99-bound",
+                    false,
+                    "missing-percentile",
+                    "tool reported no p99 at ceiling".to_string(),
+                )),
+            }
+            counts_close(&mut grades, result, oracle);
+            queue_wait_bound(&mut grades, result);
         }
-        GradeKind::MemoryRun => match result.peak_rss_kb {
-            Some(rss) => grades.push(g(
-                "rss-sampled",
-                true,
-                "rss-growth",
-                format!(
-                    "peak VmHWM {rss} KiB at {} requests",
-                    result.requests.unwrap_or(0)
-                ),
-            )),
-            None => grades.push(g(
-                "rss-sampled",
-                false,
-                "rss-growth",
-                "no VmHWM sample captured".to_string(),
-            )),
-        },
+        GradeKind::MemoryRun { max_peak_rss_kb } => {
+            match result.peak_rss_kb {
+                Some(rss) => grades.push(g(
+                    "rss-bound",
+                    rss <= *max_peak_rss_kb,
+                    "rss-growth",
+                    format!(
+                        "peak VmHWM {rss} KiB vs bound {max_peak_rss_kb} KiB at {} requests",
+                        result.requests.unwrap_or(0)
+                    ),
+                )),
+                None => grades.push(g(
+                    "rss-bound",
+                    false,
+                    "rss-growth",
+                    "no VmHWM sample captured".to_string(),
+                )),
+            }
+            counts_close(&mut grades, result, oracle);
+        }
         GradeKind::FdBound { slack } => {
             let conc = scenario.users.or(scenario.max_concurrency).unwrap_or(128);
             let bound = conc + slack;
@@ -301,13 +610,24 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             }
         }
         GradeKind::PtySignal => {
+            // All three facts bind: the TUI actually took the terminal
+            // (alternate-screen entry observed by the adapter; a
+            // --quiet headless probe can never enter raw mode), SIGINT
+            // exits 130, and termios is restored afterwards.
             grades.push(g(
                 "pty-signal-restore",
-                result.terminal_restored == Some(true) && result.exit_code == Some(130),
+                result.terminal_restored == Some(true)
+                    && result.tui_entered == Some(true)
+                    && result.exit_code == Some(130)
+                    && !result.timed_out,
                 "signal-no-restore",
                 format!(
-                    "terminal_restored={:?} exit={:?} timed_out={} wall={:.1}s",
-                    result.terminal_restored, result.exit_code, result.timed_out, result.wall_secs
+                    "tui_entered={:?} terminal_restored={:?} exit={:?} timed_out={} wall={:.1}s",
+                    result.tui_entered,
+                    result.terminal_restored,
+                    result.exit_code,
+                    result.timed_out,
+                    result.wall_secs
                 ),
             ));
         }
@@ -317,11 +637,29 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                 "signal-cancel-prompt",
                 result.exit_code == Some(130)
                     && !result.timed_out
-                    && result.wall_secs <= after + 5.0,
+                    && result.wall_secs <= after + CANCEL_GRACE_SECS,
                 "cancel-slow",
                 format!(
-                    "exit={:?} wall={:.1}s (signalled at {after}s, bound +5s) timed_out={}",
+                    "exit={:?} wall={:.1}s (signalled at {after}s, bound +{CANCEL_GRACE_SECS}s) timed_out={}",
                     result.exit_code, result.wall_secs, result.timed_out
+                ),
+            ));
+        }
+        GradeKind::TemplatedUsers => {
+            latency_accuracy(&mut grades, result, oracle, FLAT_TOLERANCE_PCT, "users");
+            counts_close(&mut grades, result, oracle);
+            queue_wait_bound(&mut grades, result);
+            let distinct_ok = oracle.templated_header_requests > 0
+                && oracle.templated_header_distinct >= oracle.templated_header_requests * 9 / 10;
+            grades.push(g(
+                "templated-header-distinct",
+                distinct_ok,
+                "templated-header-static",
+                format!(
+                    "oracle saw {} templated header values ({} distinct) across {} requests",
+                    oracle.templated_header_requests,
+                    oracle.templated_header_distinct,
+                    oracle.requests
                 ),
             ));
         }
@@ -331,6 +669,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
 
 /// Pair verdict for the memory leak slope: median VmHWM at the high
 /// request count must be within ±RSS_GROWTH_MAX_PCT of the low count.
+/// S19/S20 now run at the same rate, so the pair isolates count growth.
 pub fn memory_pair_verdict(
     side: &str,
     low_median_kb: Option<f64>,

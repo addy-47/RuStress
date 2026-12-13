@@ -49,6 +49,16 @@ pub struct TrialResult {
     pub terminal_restored: Option<bool>,
     /// Adapter internal consistency (e.g. summary totals == stdout totals).
     pub report_consistent: Option<bool>,
+    /// `rustress report -i <exported.csv>` parsed totals (S05 seam).
+    pub report_csv_total: Option<u64>,
+    pub report_csv_success: Option<u64>,
+    pub report_csv_fail: Option<u64>,
+    /// `rustress report -i` over a legacy 17-column CSV fixture read
+    /// back the known 5/3/2 counts.
+    pub legacy_csv_ok: Option<bool>,
+    /// PTY scenarios: the TUI actually entered the alternate screen
+    /// (raw mode taken). A `--quiet` headless run never sets this.
+    pub tui_entered: Option<bool>,
     pub artifacts: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -84,6 +94,11 @@ impl TrialResult {
             error_counts: BTreeMap::new(),
             terminal_restored: None,
             report_consistent: None,
+            report_csv_total: None,
+            report_csv_success: None,
+            report_csv_fail: None,
+            legacy_csv_ok: None,
+            tui_entered: None,
             artifacts: Vec::new(),
             notes: Vec::new(),
         }
@@ -124,9 +139,12 @@ impl TrialResult {
             .push(format!("cpu ticks assumed USER_HZ={}", metrics::USER_HZ));
     }
 
+    /// CPU microseconds per *successful* request. Failed attempts do
+    /// no useful work for the operator; dividing by attempts flatters
+    /// a failing tool (ticket 04). No successes means no figure.
     pub fn cpu_micros_per_request(&self) -> Option<f64> {
-        match (self.cpu_seconds, self.requests) {
-            (Some(cpu), Some(req)) if req > 0 => Some(cpu * 1_000_000.0 / req as f64),
+        match (self.cpu_seconds, self.success) {
+            (Some(cpu), Some(succ)) if succ > 0 => Some(cpu * 1_000_000.0 / succ as f64),
             _ => None,
         }
     }
@@ -143,6 +161,8 @@ pub struct RunCtx {
     pub url: String,
     pub rate: Option<u64>,
     pub users: Option<u64>,
+    pub think_time_ms: Option<u64>,
+    pub headers: Vec<String>,
     pub duration_secs: u64,
     pub body_file: Option<PathBuf>,
     pub max_concurrency: Option<u64>,
@@ -222,12 +242,12 @@ pub fn duration_token_ms(token: &str) -> Option<f64> {
     let t = token.trim();
     if let Some(v) = t.strip_suffix("ms") {
         v.parse().ok()
-    } else if let Some(v) = t.strip_suffix('s') {
-        v.parse::<f64>().ok().map(|s| s * 1000.0)
     } else if let Some(v) = t.strip_suffix("us") {
         v.parse::<f64>().ok().map(|us| us / 1000.0)
     } else if let Some(v) = t.strip_suffix("µs") {
         v.parse::<f64>().ok().map(|us| us / 1000.0)
+    } else if let Some(v) = t.strip_suffix('s') {
+        v.parse::<f64>().ok().map(|s| s * 1000.0)
     } else {
         t.parse().ok()
     }

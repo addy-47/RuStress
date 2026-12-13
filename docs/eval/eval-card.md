@@ -46,8 +46,8 @@ Failure taxonomy from the Phase 1 audit (F-01–F-44, recorded in `docs/work_log
 - `smoke` (~45 s, k=1): contracts + flat accuracy + 4 KB capture + saturation + infinite stream + PTY signal. Pre-merge gate.
 - `full` (~6–10 min, k=5): all pillars, alternating sides, CPU pinning when available. Release/phase gate.
 - `compare` (~5 min, k=3): shared subset against installed competitors.
-- Report median, min–max, and `pass^k` per pillar. No bare averages. No blended score.
-- Dev scenarios for harness debugging; held-out variants reported once.
+- Report median, min–max, `pass^k`, `pass@k`, and a Wilson 95% CI for the per-trial pass rate per pillar. No bare averages. No blended score.
+- Dev scenarios for harness debugging; held-out variants reported once (`--split heldout`; held-out scenarios never enter the smoke tier).
 
 ## Ship thresholds
 
@@ -55,10 +55,10 @@ Failure taxonomy from the Phase 1 audit (F-01–F-44, recorded in `docs/work_log
 - Accuracy: counts/bytes exact; flat target p50/p99 ±2% or ±2 ms; bimodal ±5%.
 - Natural completion: zero fake `cancelled` errors.
 - Memory: `VmHWM` growth 10k → 200k within ±10%; FDs bounded by concurrency + pool.
-- Ceiling/efficiency: reported as curves; current side must be ≥ baseline RPS and ≤ baseline CPU µs/request within noise, or the delta is named with numbers. Competitor gaps are reported, not hidden.
+- Ceiling/efficiency: reported as curves; current side must be ≥ baseline completed requests (within 1% noise) and CPU µs per *successful* request is the efficiency figure, or the delta is named with numbers. Competitor gaps are reported, not hidden. These thresholds are enforced by the harness ship gate (`benches/eval/report.rs`), which exits nonzero on smoke/full runs when a current-side contract fails.
 
 ## Measurement rules
 
 - Peak RSS = kernel `VmHWM` (exact peak), with periodic `VmRSS` for slope; CPU from `/proc/<pid>/stat` utime+stime; open FDs from `/proc/<pid>/fd`.
-- Generator and target pinned to disjoint CPUs via `taskset` when available; otherwise the report states unpinned.
+- Generator pinned via `taskset` when available; otherwise the report states unpinned. **Documented limitation:** oracle CPU isolation is not provided — the oracle runs in-process on harness threads (unpinned); only the generator is pinned. Reports state this explicitly.
 - Sequential runs only. Warmup discarded. Alternating side order per trial.
