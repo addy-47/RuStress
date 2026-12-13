@@ -1,78 +1,188 @@
+use std::path::PathBuf;
+
 use ratatui::style::{Color, Modifier, Style};
 
-/// Which palette a [`Theme`] selection resolves to.
+/// Named builtin theme (TU-19). Persisted by name in `tui.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeName {
+    /// Logo ember/teal on the terminal background (DESIGN.md default).
+    #[default]
+    Rustress,
+    /// Darkened ember/teal sibling for light terminal backgrounds.
+    RustressLight,
+    /// ANSI 0–15 semantic mapping following the user's own palette.
+    Terminal,
+    /// `NO_COLOR`: every field resets; emphasis is bold/reverse only.
+    Mono,
+}
+
+impl ThemeName {
+    /// Stable persisted/env name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeName::Rustress => "rustress",
+            ThemeName::RustressLight => "rustress-light",
+            ThemeName::Terminal => "terminal",
+            ThemeName::Mono => "mono",
+        }
+    }
+
+    /// Parse a name (case-insensitive; `dark`/`light` are legacy aliases).
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        let normalized = value.replace('_', "-");
+        if normalized.eq_ignore_ascii_case("rustress") || normalized.eq_ignore_ascii_case("dark") {
+            Some(ThemeName::Rustress)
+        } else if normalized.eq_ignore_ascii_case("rustress-light")
+            || normalized.eq_ignore_ascii_case("light")
+        {
+            Some(ThemeName::RustressLight)
+        } else if normalized.eq_ignore_ascii_case("terminal") {
+            Some(ThemeName::Terminal)
+        } else if normalized.eq_ignore_ascii_case("mono") {
+            Some(ThemeName::Mono)
+        } else {
+            None
+        }
+    }
+
+    /// Every builtin, in picker order.
+    pub const fn builtins() -> [Self; 4] {
+        [
+            ThemeName::Rustress,
+            ThemeName::RustressLight,
+            ThemeName::Terminal,
+            ThemeName::Mono,
+        ]
+    }
+}
+
+/// Which palette a [`Theme`] selection resolves to (legacy kind view).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeKind {
     /// `NO_COLOR` is set: every field is [`Color::Reset`].
     Mono,
+    /// The `rustress` default palette.
     Dark,
+    /// The `rustress-light` palette.
     Light,
+    /// The ANSI `terminal` palette.
+    Terminal,
 }
 
-/// Stress-themed color palette. Dark terminals get fiery reds/oranges/cyans.
+impl ThemeKind {
+    pub fn to_name(self) -> ThemeName {
+        match self {
+            ThemeKind::Mono => ThemeName::Mono,
+            ThemeKind::Dark => ThemeName::Rustress,
+            ThemeKind::Light => ThemeName::RustressLight,
+            ThemeKind::Terminal => ThemeName::Terminal,
+        }
+    }
+
+    pub fn from_name(name: ThemeName) -> Self {
+        match name {
+            ThemeName::Mono => ThemeKind::Mono,
+            ThemeName::Rustress => ThemeKind::Dark,
+            ThemeName::RustressLight => ThemeKind::Light,
+            ThemeName::Terminal => ThemeKind::Terminal,
+        }
+    }
+}
+
+/// Stress-themed color palette. Tokens per DESIGN.md; the only place in
+/// the crate that names raw colours (lint gate: zero literals outside).
 pub struct Theme {
-    pub primary: Color,   // Main accent (coral red)
-    pub secondary: Color, // Secondary accent (cyan)
-    pub success: Color,   // Green for success
-    pub warning: Color,   // Orange/amber for warnings
-    pub error: Color,     // Red for errors
+    pub name: ThemeName,
+    pub primary: Color,   // Accent: ember orange (action/focus)
+    pub secondary: Color, // Accent2: teal (live data)
+    pub success: Color,
+    pub warning: Color,
+    pub error: Color,
     pub text: Color,
     pub subtle: Color,
     pub border: Color,
     pub bg: Color,
-    pub surface: Color,   // Panel background
-    pub highlight: Color, // Focused field background
+    pub surface: Color, // Panel background
+    pub highlight: Color,
     pub focused_border: Color,
-    pub progress_bar: Color, // Progress bar fill
-    pub sparkline: Color,    // Sparkline bar color
+    pub progress_bar: Color,
+    pub sparkline: Color,
+    /// Text colour on a `primary`/`secondary` filled background.
+    pub on_accent: Color,
 }
 
 impl Theme {
-    pub fn dark() -> Self {
+    /// DESIGN.md `rustress`: ember `#E25827`, teal `#00CBBD`, transparent.
+    pub fn rustress() -> Self {
         Self {
-            primary: Color::Rgb(196, 248, 245), // Aqua Foreground (#C4F8F5)
-            secondary: Color::Rgb(44, 82, 77),  // Deep Aqua Accent (#2C524D)
-            // Semantic hues stay saturated on dark: the pre-0.1.3 greys and
-            // blue warning made success/error/warning indistinguishable.
-            success: Color::Rgb(85, 239, 196),
-            warning: Color::Rgb(253, 203, 110),
-            error: Color::Rgb(255, 107, 107),
-            text: Color::Rgb(196, 248, 245),   // Aqua Foreground
-            subtle: Color::Rgb(142, 173, 202), // Bright Black/Blue (#8EADCA is approx 142,173,202)
-            border: Color::Rgb(79, 137, 139),  // Bright Blue/Cyan (#4F898B)
-            bg: Color::Reset,                  // Transparent background
-            surface: Color::Reset,             // Transparent surface
-            highlight: Color::Rgb(28, 27, 27), // Black Background (#1C1B1B)
-            focused_border: Color::Rgb(196, 248, 245),
-            progress_bar: Color::Rgb(44, 82, 77),
-            sparkline: Color::Rgb(196, 248, 245),
+            name: ThemeName::Rustress,
+            primary: Color::Rgb(226, 88, 39),
+            secondary: Color::Rgb(0, 203, 189),
+            success: Color::Rgb(0, 203, 189),
+            warning: Color::Rgb(232, 163, 61),
+            error: Color::Rgb(229, 72, 77),
+            text: Color::Reset,
+            subtle: Color::DarkGray,
+            border: Color::Rgb(0, 91, 85),
+            bg: Color::Reset,
+            surface: Color::Reset,
+            highlight: Color::Rgb(0, 91, 85),
+            focused_border: Color::Rgb(226, 88, 39),
+            progress_bar: Color::Rgb(0, 203, 189),
+            sparkline: Color::Rgb(0, 203, 189),
+            on_accent: Color::White,
         }
     }
 
-    pub fn light() -> Self {
+    /// DESIGN.md `rustress-light`: ember `#B23A12`, teal `#00695F`.
+    pub fn rustress_light() -> Self {
         Self {
-            primary: Color::Rgb(214, 48, 49),
-            secondary: Color::Rgb(0, 118, 163),
-            success: Color::Rgb(0, 140, 105),
-            warning: Color::Rgb(198, 92, 0),
-            error: Color::Rgb(214, 48, 49),
+            name: ThemeName::RustressLight,
+            primary: Color::Rgb(178, 58, 18),
+            secondary: Color::Rgb(0, 105, 95),
+            success: Color::Rgb(0, 105, 95),
+            warning: Color::Rgb(180, 105, 0),
+            error: Color::Rgb(190, 45, 40),
             text: Color::Rgb(20, 20, 30),
-            // Border and subtle text must stay visible on the near-white
-            // background; the previous (200,200,220) border was not.
             subtle: Color::Rgb(85, 85, 110),
-            border: Color::Rgb(105, 105, 135),
-            bg: Color::Rgb(250, 250, 255),
-            surface: Color::Rgb(240, 240, 250),
-            highlight: Color::Rgb(230, 220, 245),
-            focused_border: Color::Rgb(214, 48, 49),
-            progress_bar: Color::Rgb(0, 149, 200),
-            sparkline: Color::Rgb(214, 48, 49),
+            border: Color::Rgb(0, 47, 43),
+            bg: Color::Reset,
+            surface: Color::Reset,
+            highlight: Color::Rgb(220, 235, 232),
+            focused_border: Color::Rgb(178, 58, 18),
+            progress_bar: Color::Rgb(0, 105, 95),
+            sparkline: Color::Rgb(0, 105, 95),
+            on_accent: Color::White,
+        }
+    }
+
+    /// ANSI 0–15 semantic mapping that follows the user's palette.
+    pub fn terminal_theme() -> Self {
+        Self {
+            name: ThemeName::Terminal,
+            primary: Color::LightRed,
+            secondary: Color::Cyan,
+            success: Color::LightGreen,
+            warning: Color::LightYellow,
+            error: Color::LightRed,
+            text: Color::Reset,
+            subtle: Color::DarkGray,
+            border: Color::DarkGray,
+            bg: Color::Reset,
+            surface: Color::Reset,
+            highlight: Color::DarkGray,
+            focused_border: Color::LightRed,
+            progress_bar: Color::Cyan,
+            sparkline: Color::Cyan,
+            on_accent: Color::White,
         }
     }
 
     /// Colour-free palette for `NO_COLOR`: every field resets.
     pub fn monochrome() -> Self {
         Self {
+            name: ThemeName::Mono,
             primary: Color::Reset,
             secondary: Color::Reset,
             success: Color::Reset,
@@ -87,69 +197,100 @@ impl Theme {
             focused_border: Color::Reset,
             progress_bar: Color::Reset,
             sparkline: Color::Reset,
+            on_accent: Color::Reset,
+        }
+    }
+
+    /// Legacy alias: the dark builtin is `rustress`.
+    pub fn dark() -> Self {
+        Self::rustress()
+    }
+
+    /// Legacy alias: the light builtin is `rustress-light`.
+    pub fn light() -> Self {
+        Self::rustress_light()
+    }
+
+    pub fn from_name(name: ThemeName) -> Self {
+        match name {
+            ThemeName::Rustress => Self::rustress(),
+            ThemeName::RustressLight => Self::rustress_light(),
+            ThemeName::Terminal => Self::terminal_theme(),
+            ThemeName::Mono => Self::monochrome(),
         }
     }
 
     pub fn from_kind(kind: ThemeKind) -> Self {
-        match kind {
-            ThemeKind::Mono => Self::monochrome(),
-            ThemeKind::Dark => Self::dark(),
-            ThemeKind::Light => Self::light(),
+        Self::from_name(kind.to_name())
+    }
+
+    /// Resolve a theme name by TU-19 precedence (pure seam):
+    /// `NO_COLOR` (non-empty) > picker-persisted > `RUSTRESS_THEME` >
+    /// config `theme.name` > `COLORFGBG` sibling > default `rustress`.
+    /// Unknown values at any tier fall through to the next.
+    pub fn resolve_name(
+        no_color: Option<&str>,
+        persisted: Option<&str>,
+        env_theme: Option<&str>,
+        config_name: Option<&str>,
+        colorfgbg: Option<&str>,
+    ) -> ThemeName {
+        if no_color.is_some_and(|value| !value.is_empty()) {
+            return ThemeName::Mono;
+        }
+        for value in [persisted, env_theme, config_name] {
+            if let Some(name) = value.and_then(ThemeName::parse) {
+                return name;
+            }
+        }
+        match colorfgbg.and_then(parse_colorfgbg_bg) {
+            Some(ThemeKind::Dark) => ThemeName::Rustress,
+            Some(ThemeKind::Light) => ThemeName::RustressLight,
+            _ => ThemeName::Rustress,
         }
     }
 
-    /// Resolve the theme kind from environment values.
+    /// Resolve from the process environment and `tui.toml` on disk.
+    pub fn detect_name() -> ThemeName {
+        Self::resolve_name(
+            std::env::var("NO_COLOR").ok().as_deref(),
+            load_persisted_theme().as_deref(),
+            std::env::var("RUSTRESS_THEME").ok().as_deref(),
+            None,
+            std::env::var("COLORFGBG").ok().as_deref(),
+        )
+    }
+
+    pub fn detect() -> Self {
+        Self::from_name(Self::detect_name())
+    }
+
+    /// Legacy kind resolution (no persisted/config tiers).
     ///
-    /// Precedence, highest first:
-    /// 1. `NO_COLOR` set to a non-empty value → monochrome. An empty
-    ///    `NO_COLOR=""` means unset (no-color.org, cli-spec CL-8).
-    /// 2. `RUSTRESS_THEME=dark|light` → that palette. Any other value is
-    ///    ignored and selection falls through.
-    /// 3. `COLORFGBG`: the last `;`-separated field is the background
-    ///    colour index; 0–6 → dark, 7 → light. Malformed or out-of-range
-    ///    values fall through.
-    /// 4. Default dark.
-    ///
-    /// `COLORTERM` never decides: `truecolor` describes colour depth, not
-    /// background luminance, so it must not force dark.
+    /// Precedence: `NO_COLOR` > `RUSTRESS_THEME` > `COLORFGBG` > dark.
+    /// `COLORTERM` never decides: it describes depth, not luminance.
     pub fn select_kind(
         no_color: Option<&str>,
         rustress_theme: Option<&str>,
         colorfgbg: Option<&str>,
         _colorterm: Option<&str>,
     ) -> ThemeKind {
-        if no_color.is_some_and(|value| !value.is_empty()) {
-            return ThemeKind::Mono;
-        }
-        if let Some(kind) = rustress_theme.and_then(parse_theme_override) {
-            return kind;
-        }
-        if let Some(kind) = colorfgbg.and_then(parse_colorfgbg_bg) {
-            return kind;
-        }
-        ThemeKind::Dark
+        let name = Self::resolve_name(no_color, None, rustress_theme, None, colorfgbg);
+        ThemeKind::from_name(name)
     }
 
     /// Resolve the theme kind from the process environment.
     pub fn detect_kind() -> ThemeKind {
-        Self::select_kind(
-            std::env::var("NO_COLOR").ok().as_deref(),
-            std::env::var("RUSTRESS_THEME").ok().as_deref(),
-            std::env::var("COLORFGBG").ok().as_deref(),
-            std::env::var("COLORTERM").ok().as_deref(),
-        )
+        ThemeKind::from_name(Self::detect_name())
     }
 
-    /// True when the detected palette is the dark one (monochrome is not dark).
+    /// True when the detected palette is the dark one (monochrome/terminal
+    /// are not dark-kind; `terminal` follows the user's palette).
     pub fn detect_dark_mode() -> bool {
         Self::detect_kind() == ThemeKind::Dark
     }
 
     /// The `(r, g, b)` triplet of an RGB colour, else `None` (e.g. `Reset`).
-    ///
-    /// This is the one place outside the palette literals that unpacks an
-    /// RGB colour, so banner code can interpolate theme colours without
-    /// naming raw RGB values itself.
     pub fn rgb_triplet(color: Color) -> Option<(u8, u8, u8)> {
         match color {
             Color::Rgb(r, g, b) => Some((r, g, b)),
@@ -195,8 +336,6 @@ impl Theme {
     }
 
     pub fn value_style(&self) -> Style {
-        // Foreground text uses primary: secondary is a dark accent that is
-        // unreadable as text on the dark surface.
         Style::default()
             .fg(self.primary)
             .add_modifier(Modifier::BOLD)
@@ -222,7 +361,7 @@ impl Theme {
 
     pub fn tab_active_style(&self) -> Style {
         Style::default()
-            .fg(self.bg)
+            .fg(self.on_accent)
             .bg(self.primary)
             .add_modifier(Modifier::BOLD)
     }
@@ -233,7 +372,7 @@ impl Theme {
 
     pub fn focused_field_style(&self) -> Style {
         Style::default()
-            .fg(self.bg)
+            .fg(self.on_accent)
             .bg(self.primary)
             .add_modifier(Modifier::BOLD)
     }
@@ -243,7 +382,9 @@ impl Theme {
     }
 
     pub fn focused_border_style(&self) -> Style {
-        Style::default().fg(self.focused_border)
+        Style::default()
+            .fg(self.focused_border)
+            .add_modifier(Modifier::BOLD)
     }
 
     pub fn border_style(&self) -> Style {
@@ -257,23 +398,11 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_kind(Self::detect_kind())
+        Self::detect()
     }
 }
 
-/// Parse a `RUSTRESS_THEME` override: `dark` or `light`, case-insensitive.
-fn parse_theme_override(value: &str) -> Option<ThemeKind> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("dark") {
-        Some(ThemeKind::Dark)
-    } else if value.eq_ignore_ascii_case("light") {
-        Some(ThemeKind::Light)
-    } else {
-        None
-    }
-}
-
-/// Parse the background index from `COLORFGBG` (`fg;bg`): 0–6 dark, 7 light.
+/// `COLORFGBG` (`fg;bg`): last field 0–6 dark, 7 light; else fall through.
 fn parse_colorfgbg_bg(value: &str) -> Option<ThemeKind> {
     let bg: i32 = value.rsplit(';').next()?.trim().parse().ok()?;
     match bg {
@@ -283,9 +412,61 @@ fn parse_colorfgbg_bg(value: &str) -> Option<ThemeKind> {
     }
 }
 
+/// XDG config path for `rustress/tui.toml`; no `dirs` dependency (TU-19).
+pub fn tui_config_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("rustress").join("tui.toml"));
+    }
+    home.filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/rustress/tui.toml"))
+}
+
+/// The live `tui.toml` path from the process environment.
+pub fn tui_config_path() -> Option<PathBuf> {
+    tui_config_path_from(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Extract `theme.name` from `tui.toml` text; `None` if absent or unknown.
+pub fn parse_theme_toml(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("theme.name") {
+            let value = rest.trim().strip_prefix('=')?.trim();
+            let name = ThemeName::parse(value)?;
+            return Some(name.as_str().to_string());
+        }
+    }
+    None
+}
+
+/// Render the persisted `tui.toml` body for a picker choice.
+pub fn format_theme_toml(name: ThemeName) -> String {
+    format!("theme.name = \"{}\"\n", name.as_str())
+}
+
+/// Read the picker-persisted theme name, if a readable file names one.
+pub fn load_persisted_theme() -> Option<String> {
+    let path = tui_config_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_theme_toml(&text)
+}
+
+/// Persist a picker choice to `tui.toml`, creating parent directories.
+pub fn persist_theme(name: ThemeName) -> std::io::Result<()> {
+    let path = tui_config_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config home"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format_theme_toml(name))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Theme, ThemeKind, parse_colorfgbg_bg};
+    use super::{Theme, ThemeKind, ThemeName, parse_colorfgbg_bg};
 
     #[test]
     fn colorfgbg_dark_indices_select_dark() {
@@ -306,7 +487,6 @@ mod tests {
         assert_eq!(parse_colorfgbg_bg("15;"), None);
         assert_eq!(parse_colorfgbg_bg("15;8"), None);
         assert_eq!(parse_colorfgbg_bg("15;-1"), None);
-        // Fallthrough reaches the dark default in selection.
         assert_eq!(
             Theme::select_kind(None, None, Some("garbage"), None),
             ThemeKind::Dark
@@ -321,6 +501,14 @@ mod tests {
         );
         assert_eq!(
             Theme::select_kind(None, Some("dark"), Some("15;7"), None),
+            ThemeKind::Dark
+        );
+        assert_eq!(
+            Theme::select_kind(None, Some("terminal"), Some("15;7"), None),
+            ThemeKind::Terminal
+        );
+        assert_eq!(
+            Theme::select_kind(None, Some("rustress"), Some("15;7"), None),
             ThemeKind::Dark
         );
     }
@@ -343,7 +531,6 @@ mod tests {
             Theme::select_kind(Some("1"), Some("dark"), Some("15;7"), None),
             ThemeKind::Mono
         );
-        // An empty NO_COLOR means unset, so the override applies.
         assert_eq!(
             Theme::select_kind(Some(""), Some("light"), None, None),
             ThemeKind::Light
@@ -355,6 +542,55 @@ mod tests {
         assert_eq!(
             Theme::select_kind(None, None, Some("15;7"), Some("truecolor")),
             ThemeKind::Light
+        );
+    }
+
+    #[test]
+    fn resolve_name_follows_tu19_precedence() {
+        // Persisted beats env, config, and COLORFGBG.
+        assert_eq!(
+            Theme::resolve_name(
+                None,
+                Some("terminal"),
+                Some("mono"),
+                Some("rustress"),
+                Some("15;7")
+            ),
+            ThemeName::Terminal
+        );
+        // Env beats config and COLORFGBG.
+        assert_eq!(
+            Theme::resolve_name(
+                None,
+                None,
+                Some("rustress-light"),
+                Some("terminal"),
+                Some("15;0")
+            ),
+            ThemeName::RustressLight
+        );
+        // Config beats COLORFGBG.
+        assert_eq!(
+            Theme::resolve_name(None, None, None, Some("mono"), Some("15;0")),
+            ThemeName::Mono
+        );
+        // COLORFGBG sibling, then default.
+        assert_eq!(
+            Theme::resolve_name(None, None, None, None, Some("15;7")),
+            ThemeName::RustressLight
+        );
+        assert_eq!(
+            Theme::resolve_name(None, None, None, None, None),
+            ThemeName::Rustress
+        );
+        // Unknown persisted falls through; NO_COLOR beats all.
+        assert_eq!(
+            Theme::resolve_name(None, Some("banana"), Some("terminal"), None, None),
+            ThemeName::Terminal
+        );
+        assert_eq!(
+            Theme::resolve_name(Some("1"), Some("rustress"), Some("terminal"), None, None),
+            ThemeName::Mono
         );
     }
 
@@ -376,6 +612,7 @@ mod tests {
             theme.focused_border,
             theme.progress_bar,
             theme.sparkline,
+            theme.on_accent,
         ];
         assert!(
             fields
@@ -386,13 +623,52 @@ mod tests {
     }
 
     #[test]
+    fn rustress_tokens_match_design_md() {
+        let theme = Theme::rustress();
+        assert_eq!(Theme::rgb_triplet(theme.primary), Some((226, 88, 39)));
+        assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 203, 189)));
+        assert_eq!(Theme::rgb_triplet(theme.warning), Some((232, 163, 61)));
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((0, 91, 85)));
+        assert_eq!(theme.bg, ratatui::style::Color::Reset);
+        assert_eq!(theme.surface, ratatui::style::Color::Reset);
+        assert_eq!(theme.text, ratatui::style::Color::Reset);
+    }
+
+    #[test]
     fn light_palette_keeps_a_dark_border_on_a_light_bg() {
-        let theme = Theme::light();
-        assert_eq!(
-            Theme::rgb_triplet(theme.border),
-            Some((105, 105, 135)),
-            "the border must stay visible on the light background"
-        );
+        let theme = Theme::rustress_light();
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((0, 47, 43)));
         assert_eq!(Theme::rgb_triplet(theme.text), Some((20, 20, 30)));
+        assert_eq!(Theme::rgb_triplet(theme.primary), Some((178, 58, 18)));
+    }
+
+    #[test]
+    fn terminal_theme_uses_only_ansi_colours() {
+        let theme = Theme::terminal_theme();
+        assert_eq!(Theme::rgb_triplet(theme.primary), None);
+        assert_eq!(theme.secondary, ratatui::style::Color::Cyan);
+        assert_eq!(theme.bg, ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn theme_toml_round_trips_and_paths_follow_xdg() {
+        use super::{format_theme_toml, parse_theme_toml, tui_config_path_from};
+        let text = format_theme_toml(ThemeName::RustressLight);
+        assert_eq!(parse_theme_toml(&text).as_deref(), Some("rustress-light"));
+        assert_eq!(parse_theme_toml("other = 1\n"), None);
+        assert_eq!(parse_theme_toml("theme.name = \"banana\"\n"), None);
+        assert_eq!(
+            tui_config_path_from(Some("/xdg"), Some("/home/u"))
+                .unwrap()
+                .to_string_lossy(),
+            "/xdg/rustress/tui.toml"
+        );
+        assert_eq!(
+            tui_config_path_from(None, Some("/home/u"))
+                .unwrap()
+                .to_string_lossy(),
+            "/home/u/.config/rustress/tui.toml"
+        );
+        assert_eq!(tui_config_path_from(Some(""), None), None);
     }
 }

@@ -116,12 +116,12 @@ mod tests {
     fn dark_banner_grades_from_primary_to_border() {
         let b = banner_from_theme(&Theme::dark());
         assert!(
-            b.starts_with("\x1b[38;2;196;248;245m"),
-            "first line must start at the dark primary: {b:?}"
+            b.starts_with("\x1b[38;2;226;88;39m"),
+            "first line must start at the rustress ember primary: {b:?}"
         );
         assert!(
-            b.contains("\x1b[38;2;79;137;139m"),
-            "last art line must reach the dark border: {b:?}"
+            b.contains("\x1b[38;2;0;91;85m"),
+            "last art line must reach the rustress border: {b:?}"
         );
     }
 
@@ -129,7 +129,7 @@ mod tests {
     fn light_banner_uses_the_light_primary() {
         let b = banner_from_theme(&Theme::light());
         assert!(
-            b.starts_with("\x1b[38;2;214;48;49m"),
+            b.starts_with("\x1b[38;2;178;58;18m"),
             "first line must start at the light primary: {b:?}"
         );
     }
