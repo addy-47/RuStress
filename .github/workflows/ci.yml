@@ -1,11 +1,15 @@
 name: CI
 
-# Verification and publishing run only when a version tag is pushed.
-# Branch pushes and pull requests do not trigger CI.
+# Verification runs on every branch push, every pull request, and every
+# version tag. Publishing stays tag-only: the publish job below is gated on
+# `refs/tags/v`, and re-checks crates.io before uploading.
 on:
   push:
+    branches:
+      - '**'
     tags:
       - 'v*'
+  pull_request:
 
 env:
   CARGO_TERM_COLOR: always

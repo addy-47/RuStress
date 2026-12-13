@@ -17,6 +17,7 @@ Upstream `backend-contracts.md` assumes a server: versioned `/api/<service>/v1` 
 - `Config` is the wire shape for TOML config files (serde) with `#[serde(deny_unknown_fields)]`. A typo key fails loudly; silent defaults are a defect. Field renames/removals need `#[serde(alias)]` and a changelog entry — user config files are a persisted contract.
 - Precedence: CLI > env > config file > defaults (`cli-and-tui.md` §3). A named-but-unreadable config file is a hard error, never silent defaults.
 - Every bounds-bearing field has a named constant, a justified value, and a `validate()` rule (`architecture-invariants.md` §3).
+- **Static-input validation is owned by `Config::validate()` (0.1.3 retro).** Header names/values, HTTP method tokens, and cookie syntax are *static* inputs: they are fully knowable before any worker spawns. `validate()` rejects them (library embedders get the same rejection as CLI users), `main.rs` maps `RunnerError::Config` → exit `2`, and the CLI parser's `CliError` path also exits `2` without echoing the raw value. A static-input defect reaching per-request rendering — or exiting `1` as a runtime failure — is a contract breach. Parse errors name the flag and the reason, never the credential (see `infra-and-security.md` §4; mechanical gate in `lint-gates.sh`).
 
 ## 3. Report contract
 

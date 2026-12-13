@@ -49,5 +49,6 @@ The Phase 1 audit (F-01–F-44, recorded in `docs/work_log.md`) plus source revi
 4. **One snapshot owner.** Run counters (`inflight`, `dropped_scheduled`, `dropped_results`) and `measurement_valid` live with the collector that produces `StatsSnapshot`. No public method returns zeroed run fields.
 5. **No split-brain validity.** Validity is computed once, stored on the snapshot, and read by TUI, headless, and exporters.
 6. **Scheduler split before growth.** Open-loop and closed-loop scheduling split (`runner/scheduler.rs`) before new modes are added.
+7. **Charge per chunk, not per line (0.1.3 retro).** A streaming loader enforces its byte budget on every chunk as it arrives: reject when `charge + line_charge(current.len()) > remaining`, not only when a `\n` or EOF completes a line. A file with one giant newline-free line must trip the cap while it streams; checking only at line boundaries lets the in-flight buffer grow to the per-file limit regardless of the aggregate cap. The same applies to any buffered reader whose retained charge is computed from completed units.
 
 Completion criterion: each gate has a grep, a test, or a compile-time shape proving it. Prose alone fails this section.

@@ -37,6 +37,9 @@ RuStress has no test-type flag today and does not need one — type is intent ex
 - **Stages:** ramp-up → steady → ramp-down. RuStress models one linear ramp each way (`runner/ramp.rs`, pure functions of elapsed time). Multi-stage profiles (k6 `stages[]`) are a 0.1.3+ candidate — pure-function shape must be preserved.
 - **Thresholds (k6):** pass/fail assertions on metrics (e.g. `p(95) < 500ms`, `errors < 1%`) driving the exit code. RuStress has none today. **0.1.3 candidate, spec required** (`docs/cli-and-sandbox-spec.md`): thresholds are additive, evaluated from `StatsSnapshot`, and a breached threshold exits `1` with the breach named on stderr.
 - **Saturation honesty:** open mode drops and counts; closed mode is bounded by `num_users` alone (no second hidden concurrency control — see `Config::max_concurrency` docs).
+- **End-time bound (0.1.3 retro):** every wait is clamped to `start + total_duration()` (`end_time`). Dispatch stops at `end_time`; `sleep_until` deadlines are `min(next_deadline, end_time)`, never the raw next slot. A ramped natural expiry must end the run within one sleep slice of the deadline — ending seconds late means the sleep outlived the schedule.
+- **Ramp sleep slicing (0.1.3 retro):** during ramp-up/ramp-down the scheduler re-evaluates `current_rps` at least every 50 ms (sleep slices ≤50 ms); during steady state a single deadline-bounded sleep to the next slot is correct. A long un-sliced sleep during a ramp silently applies a stale rate for the whole sleep.
+- **O(1) missed-slot drop (0.1.3 retro):** when the schedule falls behind, missed slots are dropped by arithmetic (skipped count from elapsed ÷ period, counted once via `record_scheduled_drops`), never by iterating slot-by-slot. A per-slot loop after a stall is ~1M synchronous iterations at high RPS and freezes the scheduler it is meant to resync.
 
 ## 4. Flag conventions and the 0.1.3 rename map
 

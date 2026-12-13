@@ -59,3 +59,12 @@ Roles: Test Engineer produces evidence; QA Engineer audits and gates. Neither ap
 ## 6. Phase 1 test-first pipeline (retro, 2026-12-12)
 
 Per ticket: Test Engineer audits existing tests against `create-test`, fixes false-greens, writes new seam tests, publishes baseline → Backend Engineer implements → Reviewer signs off → Architect verifies. **Loop-back rule:** when the Backend Engineer introduces a new heuristic, formula, or concurrency branch that the pre-written tests do not cover, the ticket returns to the Test Engineer for targeted adversarial edge-case tests before Architect sign-off. Test Engineer never edits `src/`; Backend Engineer never edits `tests/` in the same ticket. One incremental commit per ticket, made by the subagent that owns the change. A test that mirrored 0.1.2 broken behaviour (e.g. exit `0` on shed runs, `Latency` label on service time) is rewritten against the Phase 1 spec, not deleted to get green.
+
+## 7. Eval harness and forced-drain signal governance (0.1.3 retro)
+
+`benches/eval/` is an evaluation harness, not a benchmark theatre. It runs under the same lifecycle as tests, with `create-eval` owning the Eval Card:
+
+- **Grader changes follow `/create-test` → `/qa` → `/mutate`.** Every grader check starts from a false-green table (what wrong input would this grader wrongly pass?), ships with a unit test at the grader seam (`tests/eval_grader_test.rs`, run by `make check` via the `eval-grader` target), and is mutation-proven: seed the false-green, grader test goes red, revert, green. A grader with no failing-before test is a comment, not a gate.
+- **Deterministic graders only.** No blended score, no LLM judge (Eval Card, `docs/eval/eval-card.md`). A scenario that cannot be graded from observable exits (counters, exit codes, server-side ground truth) is `skip` with a named reason in the report — never pass-by-default, never silently counted.
+- **Reports regenerate or tag unverified.** `docs/eval/` claims come from a named `benches/eval` run (exact command + tier in the report) or carry an explicit unverified marker. Hand-editing a report into truth is a defect.
+- **Forced-drain signal tests are mandatory, per path.** Graceful first-signal drain is not enough: tests must also force the drain to expire — second SIGINT force-quit, drain-cap expiry under a hung target — in *both* headless and TUI paths, asserting terminal restoration and the `130`/`1` precedence (`cli-and-tui.md` §5). A signal test that only ever sends one polite SIGINT proves the happy path twice.

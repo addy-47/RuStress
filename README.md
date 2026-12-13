@@ -88,12 +88,12 @@ Common options: `--ramp-up` / `--ramp-down` (seconds) linearly raise and lower t
 | `-d, --duration <SECS>` | Steady-state duration in seconds. |
 | `--ramp-up <SECS>` / `--ramp-down <SECS>` | Linear ramp stages around the steady phase. |
 | `--timeout <SECS>` | Per-request timeout (default 30s). |
-| `-H, --header <K: V>` | Header, repeatable. Values may be templated. |
-| `--cookie <PAIRS>` | `name=value; name2=value2`, repeatable; replaces any `Cookie` header. |
+| `-H, --header <K: V>` | Header, repeatable. Values may be templated. A header without `:` (or with an empty name) is a startup error, exit `2` — see [Exit codes](#command-line-reference) below. |
+| `--cookie <PAIRS>` | `name=value; name2=value2`, repeatable; replaces any `Cookie` header. A pair without `=` (or with an empty name/value, or control characters) is a startup error, exit `2`. |
 | `-q, --quiet` (alias `--no-progress`) | Suppress banner and progress. The final summary and any measurement-invalid warning are always printed. |
 | `--max-concurrency <N>` | Maximum in-flight requests in open-loop mode (default 128). This is the dominant memory term; see [Memory behaviour](#memory-behaviour). |
 | `--pool-max-idle-per-host <N>` | Idle connections retained per host after requests finish (default 64). Bounds retained sockets, not in-flight requests. |
-| `--pool-idle-timeout <SECS>` | Seconds an idle connection is kept warm (default 64). |
+| `--pool-idle-timeout <SECS>` | Seconds an idle connection is kept warm (default 15, maximum 300). |
 | `--config <PATH>` | TOML config file. Explicit CLI flags override file values. Unknown keys are rejected. |
 | `--think-time <MS>` | Pause between closed-loop iterations (default 0, maximum 300000). |
 | `--command <CMD>` | Run a shell command per iteration instead of an HTTP request. Command takes precedence over `--url`. |
@@ -104,7 +104,7 @@ Subcommands:
 - `rustress dummy [--port <N>] [--bind <ADDR>]` — built-in test target (default `127.0.0.1:8080`; non-loopback binds require explicit `--bind`). Routes: `/fast` (10–50 ms jitter), `/medium` (100–300 ms), `/slow` (1–2 s), `/spike` (mostly 20 ms, some 2 s), `/error` (mixed 200/429/500), `/big` and `/big-ok` (8 MB bodies), `/sized?bytes=N` (exactly `N`-byte 500 body).
 - `rustress report --input <FILE>` — print a consolidated summary of an existing CSV/JSON report.
 
-Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration; `130` interrupted by SIGINT/SIGTERM after draining in-flight work.
+Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration, including static inputs rejected before any worker spawns (malformed `-H`/`--cookie`, invalid HTTP method token); `130` interrupted by SIGINT/SIGTERM after draining in-flight work. Header and cookie errors name the flag and the reason only — the raw value is never echoed, so credentials do not leak into terminal scrollback, CI logs, or bug reports.
 
 ## Templating
 
@@ -115,7 +115,7 @@ URL, body, and header values may contain `{{ ... }}` expressions, evaluated per 
 | `{{ user_id }}` (alias `{{userID}}`) | Virtual-user identifier for this iteration |
 | `{{ uuid() }}` (aliases `{{uuid}}`, `{{requestID}}`) | Fresh UUID v4 |
 | `{{ random_int(min, max) }}` | Random integer in `[min, max)` |
-| `{{ random_choice(a, b, c) }}` | Random choice of the given values |
+| `{{ random_choice(["a", "b", "c"]) }}` | Random choice of one value from the list (an empty list is a startup error) |
 | `{{ random_line("file.txt") }}` | Random line from a file (file contents are cached) |
 | `{{ read_file("file.json") }}` | Entire file contents |
 
@@ -152,7 +152,7 @@ Measured at 500 RPS against the dummy's 8 MB `/big` route, pool settings held co
 
 The same 1000 in-flight run against a small-body route peaks at about 7 MB — the buffer never grows past what a small response needs. The default `--max-concurrency 128` caps the worst case at roughly 96 MB. Raising it is a genuine trade-off: a slow target needs more in-flight requests to sustain a given rate, and when the ceiling binds, RuStress drops and counts instead of queueing (see [Load models](#load-models)). `--pool-max-idle-per-host` is a separate knob: it bounds sockets retained *after* requests finish, which trades handshake overhead against retained memory.
 
-Reproduce with `cargo run --release --example bounded_memory`.
+Explore the trend with `cargo run --release --example bounded_memory` (it walks 8 → 32 → 64 in-flight at 400 RPS with the target in the same process, so its figures read high and stop below the table's top rows).
 
 ## Library usage
 

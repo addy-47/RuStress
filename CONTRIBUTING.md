@@ -30,13 +30,15 @@ cd RuStress
 
 ## Verification gates
 
-All four gates, sequential, before opening a pull request:
+All gates, sequential, before opening a pull request (or run `make check`, which runs the same set including `doc`, examples, and the eval-grader tests):
 
 ```bash
+./scripts/lint-gates.sh
 ./scripts/safe-cargo.sh fmt --check
 ./scripts/safe-cargo.sh clippy --all-targets -- -D warnings
 ./scripts/safe-cargo.sh test --all-targets
 ./scripts/safe-cargo.sh test --doc
+./scripts/safe-cargo.sh build --examples
 ```
 
 Before publishing, `cargo doc --no-deps` (via the wrapper) must also be warning-free. Zero `#[allow(...)]` suppressions: fix the lint, do not silence it. Benchmarks and performance work always run with `--release`.

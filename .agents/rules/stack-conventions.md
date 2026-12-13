@@ -41,7 +41,7 @@ Decide once at construction (`PreparedRequest::new`): method parsing, header val
 
 ## 6. Mechanical review gates
 
-Mechanical checks live in `scripts/lint-gates.sh` (wired into `make check` and CI), not in reviewer memory. Run it on every diff; a FAIL needs a fix or a written, ticketed exception in the script header. The script encodes the old grep table (executor `expect(`, swallowed joins, cache clones, `pub mod cli`, `anyhow` leakage, dead constants, unguarded sleeps, `content_length()`, latency mislabels) — extend the script, never a prose checklist, when a new mechanical class appears.
+Mechanical checks live in `scripts/lint-gates.sh` (wired into `make check` and CI), not in reviewer memory. Run it on every diff; a FAIL needs a fix or a written, ticketed exception in the script header. The script encodes the old grep table (executor `expect(`, swallowed joins, cache clones, `pub mod cli`, `anyhow` leakage, dead constants, unguarded sleeps, `content_length()`, latency mislabels) plus the 0.1.3 gates: no raw `-H`/`--cookie` interpolation in `CliError` formats (credential leak), no bare `+` on ramp stage durations, and deadline-bounded `sleep_until` calls — extend the script, never a prose checklist, when a new mechanical class appears. Each new gate is proven red-on-seeded-defect and green-on-fix in a scratch copy before it lands.
 
 Reviewer judgment (what scripts cannot check), per `.agents/roles/reviewer.md`:
 1. Bound arithmetic: plug realistic production inputs into every new cap formula (would a 5 MiB file pass? what does the constant claim vs actually retain?).

@@ -41,12 +41,59 @@ for name in $(grep -oE "pub const [A-Z_0-9]+" src/core/constants.rs | awk '{prin
 done
 [ -z "$dead" ]; check "no dead constants in core/constants.rs" $? "dead:$dead"
 
-# 8. Scheduler sleeps must take the cancellation token.
-hits=$(grep -rn "sleep_until(" src/runner/ | grep -v "fn sleep_until" | grep -v "," || true)
+# 8. Scheduler sleeps must take the cancellation token. Window-aware:
+#    rustfmt may split a call across lines, so the token may sit up to
+#    3 lines after the `sleep_until(` line.
+hits=$(awk '
+  { a[NR] = $0; n = NR }
+  END {
+    for (i = 1; i <= n; i++) {
+      if (a[i] ~ /sleep_until\(/ && a[i] !~ /fn sleep_until/) {
+        s = ""
+        for (j = i; j <= i + 3 && j <= n; j++) s = s a[j] "\n"
+        if (s !~ /cancel/) print i ": " a[i]
+      }
+    }
+  }' src/runner/scheduler.rs)
 [ -z "$hits" ]; check "sleep_until calls pass cancellation" $? "$hits"
 
 # 9. Headless must not label service times as Latency.
 hits=$(grep -nE '"[^"]*Latency' src/cli/commands/headless.rs || true)
 [ -z "$hits" ]; check "no Latency label in headless output" $? "$hits"
+
+# 10. CliError must never format raw -H/--cookie input (credentials leak
+#     into stderr, CI logs, and bug reports). Flag name + static reason only.
+#     Bans: the quoted '{0}' header echo, passing the raw header string
+#     `h`/`h.clone()` to InvalidHeader, and any `{raw}` interpolation
+#     (its only uses were the InvalidCookie error formats).
+hits=$(grep -nE "header '\{0\}'|InvalidHeader\(h|\{raw\}" src/cli/args.rs || true)
+[ -z "$hits" ]; check "no raw -H/--cookie interpolation in CliError" $? "$hits"
+
+# 11. No bare `+` on ramp stage durations in the runner: u64 stage fields
+#     can overflow before validate runs. Use saturating_add or
+#     Config::total_duration(). Scoped to src/runner/ so the descriptive
+#     error string in core/config.rs is not a false positive.
+hits=$(grep -rnE "ramp_(up|down)_secs[[:space:]]*\+|steady_dur_secs[[:space:]]*\+|\+[[:space:]]*(cfg|self)\.(ramp_up_secs|steady_dur_secs|ramp_down_secs)" src/runner/ || true)
+[ -z "$hits" ]; check "no bare + on ramp stage durations" $? "$hits"
+
+# 12. sleep_until call sites must be deadline-bounded. Window-aware
+#     (5 lines back, 3 forward): a correct site clamps with `.min(`,
+#     sleeps directly to `end_time`, or guards `>= end_time` before
+#     sleeping. A bare `end_time` mention (e.g. a neighbouring call's
+#     argument) does not count — only a clamp or a guard. During ramps
+#     the caller additionally slices sleeps to <=50ms (see
+#     load-testing-domain.md §3); that behaviour is test-proven, not greppable.
+hits=$(awk '
+  { a[NR] = $0; n = NR }
+  END {
+    for (i = 1; i <= n; i++) {
+      if (a[i] ~ /sleep_until\(/ && a[i] !~ /fn sleep_until/) {
+        s = ""
+        for (j = i - 5; j <= i + 3; j++) if (j >= 1 && j <= n) s = s a[j] "\n"
+        if (s !~ /\.min\(|>= end_time|< end_time|sleep_until\(end_time/) print i ": " a[i]
+      }
+    }
+  }' src/runner/scheduler.rs)
+[ -z "$hits" ]; check "sleep_until calls are deadline-bounded" $? "$hits"
 
 exit $fail

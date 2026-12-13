@@ -16,7 +16,10 @@
 | `docs/specs/` | Behavioural contracts. Specs are the source of truth. Code conforms to specs. |
 | `docs/work_log.md` | Append-only session ledger |
 | `.agents/rules/` | Calibrated invariants (index: `rules/README.md`). Load matching file before acting. |
-| `.agents/roles/` | Role ownership. Skills are global (user scope), not vendored in this repo. |
+| `.agents/roles/` | Role ownership. |
+| `.agents/skills/rustress/` | Canonical `rustress` skill (source of truth; `~/.gemini/config/skills/rustress/` is a mirror). Cargo `exclude` keeps it out of the crate. |
+| `benches/eval/` | Layer-2 eval harness: oracle target, competitor adapters, deterministic graders. Governance: `testing-governance.md` §7. |
+| `docs/eval/` | Eval card, shape, and generated reports. Claims here are regenerated from `benches/eval/` runs or tagged unverified — never hand-edited into truth. |
 | `src/core/` | Leaf: `Config`, constants, `ExperimentResult`, `StatsSnapshot`. No subsystem knowledge. |
 | `src/metrics/` | O(1) counters + HDR histograms. Bounded key spaces only. |
 | `src/runner/` | **Hot path.** Decide once at construction; permit before spawn. |
@@ -32,12 +35,16 @@ Single crate: one `Cargo.toml` publishes lib `rustress` + bin `rustress`. No wor
 Sequential only, never concurrent; benchmarks/perf always `--release`:
 
 ```bash
+./scripts/lint-gates.sh
 ./scripts/safe-cargo.sh fmt --check
 ./scripts/safe-cargo.sh clippy --all-targets -- -D warnings
 ./scripts/safe-cargo.sh test --all-targets
 ./scripts/safe-cargo.sh test --doc
+./scripts/safe-cargo.sh build --examples
 # before publishing: cargo doc --no-deps must be warning-free
 ```
+
+`make check` runs the full local set, including `doc`, `build --examples`, and the eval-grader tests (`tests/eval_grader_test.rs`).
 
 Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, never remove the cap. Memory regression tests stay `#[ignore]`d locally (`testing-governance.md` §3) — do not re-enable them.
 
@@ -53,6 +60,7 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 | Build, CI, sandbox, secrets | `infra-and-security.md` | `implement` |
 | Rust code (any) | `stack-conventions.md` + matching role in `.agents/roles/` | `implement` |
 | Tests / benchmarks | `testing-governance.md` | `create-test`, `qa`, `mutate` |
+| Eval harness / reports (`benches/eval/`, `docs/eval/`) | `testing-governance.md` §7 | `create-eval`, `create-test`, `qa` |
 | Review / debug | Matching rule above | `review`, `rca` |
 | Running the tool itself | — | `rustress` skill |
 
@@ -64,7 +72,7 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 - **Sandbox (ADR-0001, Phase 2):** OS limits apply to a child worker under a supervisor — never `rlimit` the terminal-owning process; `RLIMIT_RSS` is unenforced on Linux.
 - **Host quirk:** local crates.io cache `matchit-0.7.3` uses `:name` route syntax; axum `{param}` routes 404 here. `/sized` uses a query param. Re-verify cache before debugging routes.
 - **Zero mocks.** Real `DummyServer`, real sockets, real tempfiles (`testing-governance.md`).
-- **Phase 1 workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files. Tickets: `.scratch/phase1-hardening/issues/`.
+- **Ticket workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files. Current plan: `.scratch/production-013/PLAN.md` (session-local scratch, not shipped).
 - **Specs are source of truth.** A spec/code mismatch is a code defect until an ADR changes the spec. Never edit a spec to mirror a defect.
 - **Mechanical gates catch rule drift:** grep for `expect(`, `let _ =`, dead constants, and `pub mod cli` in review. See `.agents/rules/stack-conventions.md` §6.
 

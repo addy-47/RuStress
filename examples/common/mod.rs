@@ -72,7 +72,7 @@ pub fn report(label: &str, snap: &StatsSnapshot) {
     println!("  failed     {}", snap.fail);
     println!("  bytes      {}", snap.bytes);
     println!(
-        "  latency    p50 {:.2}ms  p95 {:.2}ms  p99 {:.2}ms  max {:.2}ms",
+        "  service    p50 {:.2}ms  p95 {:.2}ms  p99 {:.2}ms  max {:.2}ms",
         snap.p50_service_ms, snap.p95_service_ms, snap.p99_service_ms, snap.max_service_ms
     );
     if snap.dropped_scheduled > 0 {
@@ -80,6 +80,6 @@ pub fn report(label: &str, snap: &StatsSnapshot) {
             "  NOTE: {} request(s) were shed because the generator saturated.",
             snap.dropped_scheduled
         );
-        println!("        Latency figures above do not describe the target.");
+        println!("        The service-time figures above do not describe the target.");
     }
 }
