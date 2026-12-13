@@ -2,12 +2,12 @@
 
 ## Intent and scope
 
-`runner` owns load scheduling, request execution, the HTTP client, ramps, retention, and lifecycle control. The hot path decides everything decidable at construction, acquires a permit before spawning, and never queues work the schedule has already committed to.
+`runner` owns load scheduling, request execution, the HTTP client, ramps, retention, and lifecycle control. The hot path decides everything decidable at construction, acquires a permit before spawning, and never queues work beyond the bounded permit wait of RN-3 (ADR-0008).
 
 ## User stories
 
 - **US-R1** As an operator, I want open-loop requests scheduled on a wall-clock timeline, so offered load is independent of target response time.
-- **US-R2** As an operator, I want saturation to drop-and-count instead of queueing, so latency numbers describe the target or are flagged invalid.
+- **US-R2** As an operator, I want saturation past a small bounded wait to drop-and-count instead of queueing indefinitely, so latency numbers describe the target plus visible queue wait, or are flagged invalid.
 - **US-R3** As an operator, I want natural run end to drain in-flight work, so a completed run has no fake failures.
 - **US-R4** As an embedder, I want retention only when exporting, so headless/library runs pay no ring cost.
 - **US-R5** As an operator, I want hostile targets (huge or endless bodies) stopped by caps, so a run cannot pin permits or exhaust memory.
@@ -21,7 +21,7 @@
 
 ### Open loop (RPS)
 
-- **RN-3 (MUST)** Requests are admitted by semaphore permit acquired **before** spawn. No available permit ⇒ the scheduled request is dropped and `dropped_scheduled` increments. Work is never queued for later replay.
+- **RN-3 (MUST)** Requests are admitted by semaphore permit acquired **before** spawn. On permit exhaustion the scheduler may park ≤100 ms (`PERMIT_WAIT_MAX_LATENESS`, ADR-0008) awaiting a recycle; a dispatched slot keeps its scheduled instant so the wait is counted in `queue_wait`/`latency`. A slot later than the bound at acquire time is shed and `dropped_scheduled` increments (invalidating measurement per ADR-0004); younger due slots retry. Work is never queued beyond the bound.
 - **RN-4 (MUST)** Schedule slip past `MAX_SCHEDULE_SLIP` (1 s) resynchronises to now; every skipped slot counts as a scheduled drop.
 - **RN-5 (MUST)** Every scheduler sleep selects on cancellation. Cancelling during a long low-RPS period returns immediately (no sleep-until hang).
 - **RN-6 (MUST)** At schedule end the engine drains: in-flight requests complete or are abandoned only after the 30 s grace backstop.
