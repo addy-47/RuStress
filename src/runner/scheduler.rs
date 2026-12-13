@@ -220,7 +220,9 @@ impl LoadEngine {
     /// task itself. Younger due slots then retry the acquire. The bound
     /// is rechecked after every acquire (try or waited) against a fresh
     /// clock, so no path dispatches a slot scheduled earlier than
-    /// `now - PERMIT_WAIT_MAX_LATENESS` (ADR-0008).
+    /// `now - PERMIT_WAIT_MAX_LATENESS` (ADR-0008). An expiry at or past
+    /// `end_time` sheds every remaining slot before `end_time` and exits:
+    /// the tail has no next park to wait for.
     async fn dispatch_due_requests(
         &self,
         next_request_time: &mut Instant,
@@ -292,13 +294,46 @@ impl LoadEngine {
                             }
                         }
                         PermitWait::Expired => {
+                            now = Instant::now();
+                            if now >= end_time {
+                                // Tail expiry: the bound deadline clamped
+                                // to `end_time` can fire while tail slots
+                                // are still within the bound, so the
+                                // past-bound shed counts none of them and
+                                // the loop would re-park on the same past
+                                // deadline — a busy-spin until wall time
+                                // passes slot+bound, burning the core the
+                                // permit holders need to finish. The run
+                                // is over: count every remaining slot
+                                // before `end_time` and exit dispatch.
+                                // Slots at/after `end_time` were never
+                                // scheduled by this run.
+                                self.shed_slots_up_to(
+                                    next_request_time,
+                                    period,
+                                    end_time,
+                                    end_time,
+                                );
+                                return;
+                            }
                             // Shed only slots past the bound at expiry;
                             // younger due slots may still dispatch this
                             // call. Overshoot past `bound_deadline` sheds
                             // correspondingly more — the same rule the
                             // acquire path enforces.
-                            now = Instant::now();
+                            let before = *next_request_time;
                             self.shed_slots_past_bound(next_request_time, period, end_time, now);
+                            if *next_request_time == before {
+                                // Oldest slot exactly at the bound cutoff:
+                                // expiry fired at its deadline, so shed up
+                                // to it. Expiry always progresses or exits.
+                                self.shed_slots_up_to(
+                                    next_request_time,
+                                    period,
+                                    bound_deadline,
+                                    end_time,
+                                );
+                            }
                         }
                         PermitWait::Cancelled => return,
                     }
