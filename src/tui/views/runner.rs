@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use reqwest::header::HeaderName;
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
+use tui_textarea::TextArea;
 
 use super::helpers::vertical_chunks;
 use crate::core::config::{Config, Mode};
@@ -199,6 +200,17 @@ pub struct RunnerView {
     pub out_prefix: Option<String>,
     /// Per-field hit rects from the last render (TU-18 mouse focus).
     pub field_rects: Vec<(FormField, Rect)>,
+    /// Multiline editor for the Body field (tui-textarea, Phase 0
+    /// spike). `inputs[3]` mirrors its text for `get_config`.
+    pub body_text: TextArea<'static>,
+}
+
+fn text_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 impl RunnerView {
@@ -208,6 +220,7 @@ impl RunnerView {
             Mode::Users => "users",
         };
 
+        let initial_body = initial.body.clone().unwrap_or_default();
         let inputs = vec![
             (FormField::Url, Input::new(initial.url)),
             (FormField::Method, Input::new(initial.method)),
@@ -215,10 +228,7 @@ impl RunnerView {
                 FormField::Headers,
                 Input::new(format_headers(&initial.headers)),
             ),
-            (
-                FormField::Body,
-                Input::new(initial.body.unwrap_or_default()),
-            ),
+            (FormField::Body, Input::new(initial_body.clone())),
             (FormField::LoadMode, Input::new(load_mode.to_string())),
             (
                 FormField::Target,
@@ -262,7 +272,31 @@ impl RunnerView {
             // TUI does not silently drop the configured export prefix.
             out_prefix: initial.out_prefix,
             field_rects: Vec::new(),
+            body_text: TextArea::new(text_lines(&initial_body)),
         }
+    }
+
+    fn body_joined(&self) -> String {
+        self.body_text.lines().join("\n")
+    }
+
+    fn sync_body_mirror(&mut self) {
+        let joined = self.body_joined();
+        self.inputs[3].1 = Input::new(joined);
+    }
+
+    fn resync_body_from_mirror_if_diverged(&mut self) {
+        let mirror = self.inputs[3].1.value().to_string();
+        if mirror != self.body_joined() {
+            self.body_text = TextArea::new(text_lines(&mirror));
+        }
+    }
+
+    fn edit_body(&mut self, key: crossterm::event::KeyEvent) {
+        self.resync_body_from_mirror_if_diverged();
+        self.body_text.input(key);
+        self.sync_body_mirror();
+        self.validate();
     }
 
     pub fn validate(&mut self) {
@@ -371,7 +405,11 @@ impl RunnerView {
                 return false;
             }
             (_, KeyCode::Enter) => {
-                if self.focused_field < visible.len() - 1 {
+                // In the Body field Enter inserts a newline (textarea);
+                // elsewhere it moves to the next field.
+                if visible[self.focused_field] == FormField::Body {
+                    self.edit_body(key);
+                } else if self.focused_field < visible.len() - 1 {
                     self.focus_next();
                 }
                 return false;
@@ -387,6 +425,13 @@ impl RunnerView {
                 }
             }
             _ => {}
+        }
+
+        // The Body field edits through the multiline textarea; every
+        // other field stays on tui-input (single-line).
+        if visible[self.focused_field] == FormField::Body {
+            self.edit_body(key);
+            return false;
         }
 
         let global_idx = visible[self.focused_field] as usize;
@@ -539,7 +584,7 @@ impl RunnerView {
                 Span::styled(
                     mode_label,
                     Style::default()
-                        .fg(theme.bg)
+                        .fg(theme.on_accent)
                         .bg(theme.secondary)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -563,7 +608,15 @@ impl RunnerView {
             let is_focused = i == self.focused_field;
             let label = field.label();
             let input = &self.inputs[global_idx].1;
-            let value = input.value();
+            // Body is multiline: show line breaks as ⏎ markers on the
+            // single form row.
+            let value_owned;
+            let value: &str = if *field == FormField::Body {
+                value_owned = self.body_text.lines().join(" ⏎ ");
+                &value_owned
+            } else {
+                input.value()
+            };
 
             let indicator = if is_focused { "▶ " } else { "  " };
             let is_error = self.errors.contains_key(field);
@@ -584,7 +637,7 @@ impl RunnerView {
                 // Bold keeps the focused field visible in the monochrome
                 // theme, where fg/bg both reset to the terminal default.
                 Style::default()
-                    .fg(theme.bg)
+                    .fg(theme.on_accent)
                     .bg(if is_error { theme.error } else { theme.primary })
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -602,15 +655,15 @@ impl RunnerView {
                 ),
             ]);
 
-            // TU-18 hit rect: paragraph padding is 1 cell on every side,
+            // TU-18 hit rect: bordered panel (1) + padding (1) inset,
             // each field row is followed by a spacer row.
             let col_area = if i < 5 { cols[0] } else { cols[1] };
             self.field_rects.push((
                 *field,
                 Rect {
-                    x: col_area.x + 1,
-                    y: col_area.y + 1 + 2 * (i % 5) as u16,
-                    width: col_area.width.saturating_sub(2),
+                    x: col_area.x + 2,
+                    y: col_area.y + 2 + 2 * (i % 5) as u16,
+                    width: col_area.width.saturating_sub(4),
                     height: 2,
                 },
             ));
@@ -628,7 +681,8 @@ impl RunnerView {
             Paragraph::new(left_lines).block(
                 Block::default()
                     .title(" BASIC ")
-                    .borders(Borders::NONE)
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_style())
                     .padding(ratatui::widgets::Padding::uniform(1)),
             ),
             cols[0],
@@ -637,7 +691,8 @@ impl RunnerView {
             Paragraph::new(right_lines).block(
                 Block::default()
                     .title(" ADVANCED ")
-                    .borders(Borders::NONE)
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_style())
                     .padding(ratatui::widgets::Padding::uniform(1)),
             ),
             cols[1],
@@ -654,11 +709,14 @@ impl RunnerView {
 
             // ── Info Header ──
             let (label, badge_style) = if self.errors.contains_key(&field) {
-                (" ERROR ", theme.error_style().bg(theme.error).fg(theme.bg))
+                (
+                    " ERROR ",
+                    theme.error_style().bg(theme.error).fg(theme.on_accent),
+                )
             } else {
                 (
                     " INFO ",
-                    theme.panel_style().bg(theme.secondary).fg(theme.bg),
+                    theme.panel_style().bg(theme.secondary).fg(theme.on_accent),
                 )
             };
 
@@ -746,6 +804,25 @@ mod tests {
                 .any(|e| e.contains("Authorization")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn body_field_edits_multiline_through_textarea() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut view = RunnerView::new(Config::default());
+        view.inputs[0].1 = Input::new("http://127.0.0.1:9/x".to_string());
+        // Visible index 3 is Body in RPS mode.
+        view.focused_field = 3;
+        let send = |view: &mut RunnerView, code: KeyCode| {
+            view.handle_input(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        send(&mut view, KeyCode::Char('{'));
+        send(&mut view, KeyCode::Char('"'));
+        send(&mut view, KeyCode::Enter);
+        send(&mut view, KeyCode::Char('}'));
+        let cfg = view.get_config().expect("valid form");
+        assert_eq!(cfg.body.as_deref(), Some("{\"\n}"));
+        assert!(view.inputs[3].1.value().contains('\n'));
     }
 
     #[test]

@@ -49,6 +49,7 @@ tower = "0.5"
 #
 tracing = "0.1"
 tui-input = { version = "0.11", features = ["crossterm"] }
+tui-textarea = { version = "0.7", features = ["crossterm"] }
 uuid = { version = "1.13", features = ["v4", "serde"] }
 
 [dev-dependencies]

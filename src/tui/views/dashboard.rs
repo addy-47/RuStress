@@ -352,7 +352,7 @@ fn render_shed_notice(frame: &mut Frame<'_>, area: Rect, s: &StatsSnapshot, them
         height: 1,
     };
     let style = Style::default()
-        .fg(theme.bg)
+        .fg(theme.on_accent)
         .bg(theme.warning)
         .add_modifier(Modifier::BOLD);
     frame.render_widget(Paragraph::new(notice).style(style), strip);

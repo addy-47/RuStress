@@ -595,16 +595,19 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
     }
 
-    spans.push(Span::styled(
+    // Second line: theme + run state + validity. Keeping the meta on
+    // its own line guarantees TU-20 visibility at the 80x24 minimum,
+    // where the hint line alone would fill the width.
+    let mut meta: Vec<Span> = vec![Span::styled(
         format!(" theme:{} ", theme.name.as_str()),
         theme.subtle_style(),
-    ));
-    spans.push(Span::styled(
+    )];
+    meta.push(Span::styled(
         format!(" {} ", app.dash_view.status),
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
     ));
     if app.dash_view.stats.dropped_scheduled > 0 {
-        spans.push(Span::styled(
+        meta.push(Span::styled(
             " MEASUREMENT INVALID ",
             Style::default()
                 .fg(theme.on_accent)
@@ -612,7 +615,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
-        spans.push(Span::styled(" MEASUREMENT VALID ", theme.subtle_style()));
+        meta.push(Span::styled(" MEASUREMENT VALID ", theme.subtle_style()));
     }
 
     let block = Block::default()
@@ -620,7 +623,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
-    let para = Paragraph::new(Line::from(spans)).block(block);
+    let para = Paragraph::new(vec![Line::from(spans), Line::from(meta)]).block(block);
     frame.render_widget(para, area);
 }
 
@@ -1022,8 +1025,9 @@ mod tests {
         let mut app = App::new(Config::default());
         render_once(&mut app);
         // Right-column first row is the Target field (visible index 5
-        // in RPS mode, where Think Time is hidden).
-        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 5));
+        // in RPS mode, where Think Time is hidden). Bordered panel +
+        // padding puts it at row 6.
+        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 6));
         assert_eq!(app.runner_view.focused_field, 5);
         // Header tabs: Config at x12..22, Dashboard at x24..37, row 0.
         app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 30, 0));
@@ -1041,6 +1045,41 @@ mod tests {
         assert_eq!(app.dash_view.scroll_offset, 1);
         app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, 10, 10));
         assert_eq!(app.dash_view.scroll_offset, 0);
+    }
+
+    fn render_text(app: &mut App) -> String {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.render(frame, area);
+            })
+            .expect("test draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn status_bar_shows_theme_and_validity_at_minimum_size() {
+        let mut app = App::new(Config::default());
+        app.set_theme(ThemeName::Rustress, false);
+        let text = render_text(&mut app);
+        assert!(text.contains("theme:rustress"), "theme name visible");
+        assert!(text.contains("MEASUREMENT VALID"), "validity visible");
+        assert!(text.contains("Esc/Ctrl+C/Ctrl+Q"), "quit hint visible");
+
+        app.dash_view.stats.dropped_scheduled = 3;
+        let text = render_text(&mut app);
+        assert!(
+            text.contains("MEASUREMENT INVALID"),
+            "shed state is a text label, not colour alone"
+        );
     }
 
     #[test]
