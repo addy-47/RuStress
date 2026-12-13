@@ -35,7 +35,7 @@ CUJ-1 headless open-loop, CUJ-2 closed-loop users, CUJ-3 host-safe saturation, C
 | 2 | Instrument noise floor | `/noop` 0 ms target at 1k/5k/20k RPS: reported p50/p99/max service time, avg queue wait |
 | 3 | Throughput ceiling & CPU efficiency | Max zero-shed RPS across 64 B / 4 KB / templated-5 MiB / HTTPS profiles; CPU µs/request; RPS per core; Layer-1 microbench deltas |
 | 4 | Saturation honesty | Periodic-stall target (500 ms every 2 s): true tail or honest drops; validity flag + exit 1 `pass^5` |
-| 5 | Host & terminal safety | `VmHWM` leak slope (10k vs 200k), concurrency RSS curve, FD high-water, infinite-stream abort < 2 s, PTY exit 130 + termios check |
+| 5 | Host & terminal safety | `VmHWM` leak slope, post-plateau (60k vs 200k; see Memory slope), concurrency RSS curve, FD high-water, infinite-stream abort < 2 s, PTY exit 130 + termios check |
 
 ## Error-analysis seed
 
@@ -54,11 +54,17 @@ Failure taxonomy from the Phase 1 audit (F-01–F-44, recorded in `docs/work_log
 - Safety and report contracts: `pass^5` on current side.
 - Accuracy: counts/bytes exact; flat target p50/p99 ±2% or ±2 ms; bimodal ±5%.
 - Natural completion: zero fake `cancelled` errors.
-- Memory: `VmHWM` growth 10k → 200k within ±10%; FDs bounded by concurrency + pool.
+- Memory: post-plateau `VmHWM` growth 60k → 200k within ±10% (not loosened), AND both slope medians at or under the absolute plateau bound of 96 MiB (98,304 KiB); FDs bounded by concurrency + pool. See the Memory slope definition below; the plateau bound is additional to the ±10% and never replaces it.
+
+## Memory slope definition (post-plateau)
+
+- Fixed ring cost: `RESULT_RING_CAPACITY = 50,000` entries (`src/core/constants.rs`). The retention ring fills at 50,000 requests, so RSS steps up once as it fills (~37 MB measured fixed step) and then plateaus. A 10k low leg measures below the plateau and grades that one-time fill step as if it were a leak. That pre-plateau pair is retired.
+- Slope pair: low leg 60,000 requests (above the 50,000-entry ring capacity) vs high leg 200,000 requests, both at 10,000/s (6 s vs 20 s). Both legs sit post-plateau, so the ±10% growth bound grades retention growth with request count, not the fixed ring fill.
+- Absolute plateau bound: 96 MiB (98,304 KiB) on each leg's median `VmHWM`, and the same value as each leg's per-trial `MemoryRun` bound. Derivation: short-run base RSS (~14 MiB, the old 10k median) + the ~37 MB filled ring + allocator and concurrency headroom at 10k/s rounds to the pre-existing 96 MiB high-leg bound; measured post-fill medians in the ticket-06 campaign report were 46,792 KiB (current) and 50,540 KiB (baseline), about half the bound, so the bound keeps roughly 2x headroom over the measured plateau without loosening it. A run that leaks early and then plateaus under ±10% growth still fails this bound. RCA proved the plateau itself flat (200k → 600k requests at equal RSS); this pair checks the same property inside the harness.
 - Ceiling/efficiency: reported as curves; current side must be ≥ baseline completed requests (within 1% noise) and CPU µs per *successful* request is the efficiency figure, or the delta is named with numbers. Competitor gaps are reported, not hidden. These thresholds are enforced by the harness ship gate (`benches/eval/report.rs`), which exits nonzero on smoke/full runs when a current-side contract fails.
 
 ## Measurement rules
 
 - Peak RSS = kernel `VmHWM` (exact peak), with periodic `VmRSS` for slope; CPU from `/proc/<pid>/stat` utime+stime; open FDs from `/proc/<pid>/fd`.
-- Generator pinned via `taskset` when available; otherwise the report states unpinned. **Documented limitation:** oracle CPU isolation is not provided — the oracle runs in-process on harness threads (unpinned); only the generator is pinned. Reports state this explicitly.
+- Generator pinned via `taskset` to the last CPU when available; otherwise the report states unpinned. Oracle pinned via `sched_setaffinity` on its dedicated serving thread to the second-to-last CPU, a set distinct from the generator pin, when the host has at least 2 CPUs. On a 1-CPU host (or when the affinity call fails) the oracle runs unpinned and the report states that limitation explicitly. The actual oracle pin (and the requested pin) is recorded per trial in the JSONL oracle snapshot and in the report header.
 - Sequential runs only. Warmup discarded. Alternating side order per trial.

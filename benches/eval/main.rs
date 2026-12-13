@@ -157,14 +157,13 @@ fn locate_side(kind: &SideKind) -> Option<PathBuf> {
     }
 }
 
-fn pin_cpu() -> Option<usize> {
-    if metrics::taskset_available() {
-        std::thread::available_parallelism()
-            .ok()
-            .map(|n| n.get().saturating_sub(1))
-    } else {
-        None
-    }
+/// `(generator, oracle)` pin plan for this host (eval card):
+/// generator on the last CPU, oracle on the second-to-last.
+fn pin_plan() -> (Option<usize>, Option<usize>) {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    metrics::pin_plan(cpus, metrics::taskset_available())
 }
 
 fn trial_timeout(scenario: &Scenario) -> Duration {
@@ -188,8 +187,9 @@ async fn run_one(
     out_dir: &Path,
     trial_label: &str,
     pin: Option<usize>,
+    oracle_pin: Option<usize>,
 ) -> TrialRecord {
-    let server = match target::OracleServer::start().await {
+    let server = match target::OracleServer::start(oracle_pin).await {
         Ok(s) => s,
         Err(e) => {
             let ctx = make_ctx(
@@ -333,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
     let out_dir = out_root.join(&ts);
     std::fs::create_dir_all(&out_dir)?;
     let jsonl_path = out_dir.join("trials.jsonl");
-    let pin = pin_cpu();
+    let (pin, oracle_pin) = pin_plan();
 
     let mut notes: Vec<String> = Vec::new();
     let mut sides: Vec<Side> = Vec::new();
@@ -430,6 +430,7 @@ async fn main() -> anyhow::Result<()> {
                 &out_dir,
                 &format!("{}_warmup_{}", scenario.id, side.label),
                 pin,
+                oracle_pin,
             )
             .await;
             println!(
@@ -505,6 +506,7 @@ async fn main() -> anyhow::Result<()> {
                     &out_dir,
                     &label,
                     pin,
+                    oracle_pin,
                 )
                 .await;
                 println!(
@@ -548,6 +550,8 @@ async fn main() -> anyhow::Result<()> {
         kernel,
         cpu_count,
         generator_pinned: pin.is_some(),
+        generator_cpu: pin,
+        oracle_cpu: oracle_pin,
         baseline_path: baseline_path_used,
         baseline_version,
         current_path: current_abs.display().to_string(),

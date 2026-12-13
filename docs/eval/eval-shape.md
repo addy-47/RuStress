@@ -29,7 +29,7 @@ Cargo registration: one `[[bench]]` target `eval` with `harness = false`, module
 
 ## Oracle target (in-harness, never the SUT's dummy)
 
-Routes: `/noop` (0 ms, 64 B), `/flat50` (fixed 50 ms), `/bimodal` (95% 5 ms / 4% 50 ms / 1% 500 ms, seeded), `/stall` (5 ms + 500 ms pause every 2 s), `/sized?bytes=N`, `/chunked`, `/infinite`, `/error-mix` (known proportions), `/big` (8 MB). Counters: accepted TCP connections, requests with arrival timestamps, bytes sent, statuses emitted, per-route processing-time records for oracle percentiles. Binds loopback on an ephemeral port; pinned to its own CPU set when `taskset` is available.
+Routes: `/noop` (0 ms, 64 B), `/flat50` (fixed 50 ms), `/bimodal` (95% 5 ms / 4% 50 ms / 1% 500 ms, seeded), `/stall` (5 ms + 500 ms pause every 2 s), `/sized?bytes=N`, `/chunked`, `/infinite`, `/error-mix` (known proportions), `/big` (8 MB). Counters: accepted TCP connections, requests with arrival timestamps, bytes sent, statuses emitted, per-route processing-time records for oracle percentiles. Binds loopback on an ephemeral port; its dedicated serving thread is pinned via `sched_setaffinity` to the second-to-last CPU (distinct from the generator's last-CPU `taskset` pin) when the host has at least 2 CPUs, and the actual pin is recorded per trial.
 
 ## Adapters
 
@@ -52,7 +52,7 @@ Compare (k=3): shared subset (accuracy, noise floor, ceiling, memory/CPU) per in
 ## Execution rules
 
 - Sequential only. Alternating side order per trial. Warmup trial discarded per scenario.
-- `taskset` pinning of the generator when available; the oracle target runs in-process unpinned (documented limitation, stated in every report).
+- `taskset` pinning of the generator (last CPU) when available; the oracle target runs on a dedicated in-process thread pinned via `sched_setaffinity` (second-to-last CPU) when the host has at least 2 CPUs — otherwise it runs unpinned and every report states that limitation and the actual per-trial pin.
 - Per-trial isolation: fresh port, fresh temp dir, fresh target counters.
 - Timeouts: every trial bounded; a timeout is a recorded failure with taxonomy name, never a hang.
 

@@ -4,12 +4,13 @@
 //! Latencies in the JSON report are nanoseconds; converted to ms here.
 //! Users mode maps to `-workers`/`-max-workers` with an unbounded rate.
 //!
-//! UNVERIFIED on the current host (ticket 04): vegeta is not installed
-//! here, so this adapter has no live proof in this environment. The
-//! historical report's vegeta byte counts read 0 because this adapter
-//! passed `-max-body=0`, discarding response bodies before counting;
-//! that flag is removed. Re-verify against a live vegeta before citing
-//! vegeta numbers.
+//! vegeta is installed at `~/go/bin` on this host and this adapter
+//! ran live in the compare tier (ticket 06 campaign; ticket 08
+//! removes the stale "unverified on this host" note). The historical
+//! report's vegeta byte counts read 0 because this adapter passed
+//! `-max-body=0`, discarding response bodies before counting; that
+//! flag is removed. Fields vegeta does not report (avg queue wait,
+//! dropped) stay blank (`None`) here, never invented.
 
 use super::{LoadToolAdapter, RunCtx, TrialResult, tool_version};
 use crate::metrics;

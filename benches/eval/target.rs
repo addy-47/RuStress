@@ -159,6 +159,8 @@ impl OracleState {
             templated_header_requests: inner.header_requests,
             templated_header_distinct: inner.header_values.len() as u64,
             templated_header_overflow: inner.header_overflow,
+            requested_pin_cpu: None,
+            pinned_cpu: None,
         }
     }
 }
@@ -193,6 +195,12 @@ pub struct OracleSnapshot {
     pub templated_header_requests: u64,
     pub templated_header_distinct: u64,
     pub templated_header_overflow: bool,
+    /// CPU the oracle serving thread was requested to pin to, and the
+    /// CPU it actually verified pinned to (`None` = unpinned).
+    #[serde(default)]
+    pub requested_pin_cpu: Option<usize>,
+    #[serde(default)]
+    pub pinned_cpu: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -396,43 +404,104 @@ async fn route_big(
 pub struct OracleServer {
     pub base_url: String,
     state: Arc<OracleState>,
-    handle: tokio::task::JoinHandle<()>,
+    requested_pin_cpu: Option<usize>,
+    pinned_cpu: Option<usize>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl OracleServer {
-    pub async fn start() -> anyhow::Result<Self> {
+    /// Start the oracle on a dedicated single-threaded runtime whose
+    /// thread is pinned to `requested_pin_cpu` when given (distinct
+    /// from the generator pin; see `metrics::pin_plan`). A failed or
+    /// absent pin leaves the oracle unpinned and is recorded on every
+    /// snapshot (`requested_pin_cpu`/`pinned_cpu`), never hidden.
+    pub async fn start(requested_pin_cpu: Option<usize>) -> anyhow::Result<Self> {
         let state = Arc::new(OracleState::new());
-        let app = Router::new()
-            .route("/noop", get(route_noop).post(route_noop))
-            .route("/flat50", get(route_flat50).post(route_flat50))
-            .route("/bimodal", get(route_bimodal).post(route_bimodal))
-            .route("/stall", get(route_stall).post(route_stall))
-            .route("/sized", get(route_sized).post(route_sized))
-            .route("/chunked", get(route_chunked).post(route_chunked))
-            .route("/infinite", get(route_infinite).post(route_infinite))
-            .route("/error-mix", get(route_error_mix).post(route_error_mix))
-            .route("/big", get(route_big).post(route_big))
-            .with_state(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16)).await?;
-        let addr = listener.local_addr()?;
-        let handle = tokio::spawn(async move {
-            let svc = app.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(e) = axum::serve(listener, svc).await {
-                eprintln!("oracle server error: {e}");
-            }
-        });
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<Result<(SocketAddr, Option<usize>), String>>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let thread_state = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("eval-oracle".to_string())
+            .spawn(move || {
+                let pinned =
+                    requested_pin_cpu.filter(|cpu| crate::metrics::pin_current_thread(*cpu));
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("oracle runtime: {e}")));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let app = Router::new()
+                        .route("/noop", get(route_noop).post(route_noop))
+                        .route("/flat50", get(route_flat50).post(route_flat50))
+                        .route("/bimodal", get(route_bimodal).post(route_bimodal))
+                        .route("/stall", get(route_stall).post(route_stall))
+                        .route("/sized", get(route_sized).post(route_sized))
+                        .route("/chunked", get(route_chunked).post(route_chunked))
+                        .route("/infinite", get(route_infinite).post(route_infinite))
+                        .route("/error-mix", get(route_error_mix).post(route_error_mix))
+                        .route("/big", get(route_big).post(route_big))
+                        .with_state(Arc::clone(&thread_state));
+                    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0u16)).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("oracle bind: {e}")));
+                            return;
+                        }
+                    };
+                    let addr = match listener.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("oracle addr: {e}")));
+                            return;
+                        }
+                    };
+                    let serve = tokio::spawn(async move {
+                        let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+                        if let Err(e) = axum::serve(listener, svc).await {
+                            eprintln!("oracle server error: {e}");
+                        }
+                    });
+                    let _ = ready_tx.send(Ok((addr, pinned)));
+                    let _ = shutdown_rx.await;
+                    serve.abort();
+                });
+            })
+            .map_err(|e| anyhow::anyhow!("oracle thread spawn: {e}"))?;
+        let (addr, pinned_cpu) = ready_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("oracle thread ended before ready"))?
+            .map_err(anyhow::Error::msg)?;
         Ok(Self {
             base_url: format!("http://{addr}"),
             state,
-            handle,
+            requested_pin_cpu,
+            pinned_cpu,
+            shutdown_tx: Some(shutdown_tx),
+            thread: Some(thread),
         })
     }
 
     pub async fn snapshot(&self) -> OracleSnapshot {
-        self.state.snapshot().await
+        let mut snap = self.state.snapshot().await;
+        snap.requested_pin_cpu = self.requested_pin_cpu;
+        snap.pinned_cpu = self.pinned_cpu;
+        snap
     }
 
-    pub fn shutdown(self) {
-        self.handle.abort();
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }

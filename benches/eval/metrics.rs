@@ -70,6 +70,59 @@ pub fn taskset_available() -> bool {
     which("taskset").is_some()
 }
 
+/// CPU pin plan: `(generator, oracle)`.
+///
+/// Generator goes to the last CPU (via `taskset`, so only when taskset
+/// exists); the oracle serving thread goes to the second-to-last CPU
+/// (via `sched_setaffinity`, independent of taskset), so the two sets
+/// are distinct whenever both exist. Hosts with fewer than 2 CPUs get
+/// no oracle pin (sharing the single CPU is unavoidable); 0 CPUs
+/// (unknown parallelism) pins nothing.
+pub fn pin_plan(cpu_count: usize, taskset: bool) -> (Option<usize>, Option<usize>) {
+    let generator = if taskset && cpu_count >= 1 {
+        Some(cpu_count - 1)
+    } else {
+        None
+    };
+    let oracle = if cpu_count >= 2 {
+        Some(cpu_count - 2)
+    } else {
+        None
+    };
+    (generator, oracle)
+}
+
+/// glibc `cpu_set_t`: 1024 bits.
+#[repr(C)]
+struct CpuSet {
+    bits: [u64; 16],
+}
+
+unsafe extern "C" {
+    fn sched_setaffinity(pid: i32, size: usize, set: *const CpuSet) -> i32;
+    fn sched_getaffinity(pid: i32, size: usize, set: *mut CpuSet) -> i32;
+}
+
+/// Pin the calling thread to `cpu` and verify. Returns true only when
+/// the kernel reports the thread on exactly that CPU afterwards.
+pub fn pin_current_thread(cpu: usize) -> bool {
+    if cpu >= 1024 {
+        return false;
+    }
+    let mut set = CpuSet { bits: [0; 16] };
+    set.bits[cpu / 64] = 1u64 << (cpu % 64);
+    // SAFETY: pid 0 is the calling thread; `set` outlives the call.
+    let rc = unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &set) };
+    if rc != 0 {
+        return false;
+    }
+    let mut got = CpuSet { bits: [0; 16] };
+    // SAFETY: pid 0 is the calling thread; `got` is writable storage.
+    let rc =
+        unsafe { sched_getaffinity(0, std::mem::size_of::<CpuSet>(), &mut got as *mut CpuSet) };
+    rc == 0 && got.bits[cpu / 64] & (1u64 << (cpu % 64)) != 0
+}
+
 /// Which-like lookup over PATH plus the usual tool install dirs.
 pub fn which(name: &str) -> Option<PathBuf> {
     if name.contains('/') {

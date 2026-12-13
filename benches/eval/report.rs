@@ -28,6 +28,10 @@ pub struct ReportMeta {
     pub kernel: String,
     pub cpu_count: usize,
     pub generator_pinned: bool,
+    pub generator_cpu: Option<usize>,
+    /// Requested oracle pin; the actual pin is per-trial on the oracle
+    /// snapshot (`pinned_cpu`) and echoed in the report header.
+    pub oracle_cpu: Option<usize>,
     pub baseline_path: Option<String>,
     pub baseline_version: Option<String>,
     pub current_path: String,
@@ -345,6 +349,29 @@ pub fn ship_gate_verdict(
     (lines, blocked)
 }
 
+/// Actual oracle pin confirmed by a serving thread, if any trial
+/// recorded one. The header reports this, not the plan.
+fn actual_oracle_pin(records: &[TrialRecord]) -> Option<usize> {
+    records.iter().find_map(|r| r.oracle.pinned_cpu)
+}
+
+fn oracle_pin_status(records: &[TrialRecord], meta: &ReportMeta) -> String {
+    match (actual_oracle_pin(records), meta.oracle_cpu) {
+        (Some(actual), Some(requested)) => format!(
+            "oracle pinned via sched_setaffinity (dedicated serving thread) to CPU {actual} (requested CPU {requested}; distinct from the generator pin)"
+        ),
+        (Some(actual), None) => format!(
+            "oracle pinned via sched_setaffinity (dedicated serving thread) to CPU {actual}"
+        ),
+        (None, Some(requested)) => format!(
+            "oracle pin to CPU {requested} requested but NOT confirmed by any serving thread (unpinned)"
+        ),
+        (None, None) => {
+            "oracle unpinned (no distinct oracle CPU: host has fewer than 2 CPUs)".to_string()
+        }
+    }
+}
+
 pub fn write_report(
     records: &[TrialRecord],
     scenarios: &[&Scenario],
@@ -368,10 +395,17 @@ pub fn write_report(
     out.push_str(&format!(
         "- Generator pinning: {}\n",
         if meta.generator_pinned {
-            "pinned via taskset (last CPU); oracle target runs in-process in the harness and is unpinned"
+            match meta.generator_cpu {
+                Some(cpu) => format!("pinned via taskset to CPU {cpu} (last CPU)"),
+                None => "pinned via taskset (last CPU)".to_string(),
+            }
         } else {
-            "unpinned (taskset unavailable or disabled)"
+            "unpinned (taskset unavailable or disabled)".to_string()
         }
+    ));
+    out.push_str(&format!(
+        "- Oracle pinning: {}; per-trial actual pin is recorded on each oracle snapshot in the raw JSONL\n",
+        oracle_pin_status(records, meta)
     ));
     match (&meta.baseline_path, &meta.baseline_version) {
         (Some(p), v) => out.push_str(&format!(
@@ -542,7 +576,10 @@ pub fn write_report(
         }
     }
     if !slope_lines.is_empty() {
-        out.push_str("## Memory slope pair verdicts (S19 10k vs S20 200k at 10k/s, ±10%)\n\n");
+        out.push_str(&format!(
+            "## Memory slope pair verdicts (S19 60k vs S20 200k at 10k/s, post-plateau ±10% and plateau bound {} KiB)\n\n",
+            grader::RSS_PLATEAU_MAX_KIB
+        ));
         for line in slope_lines {
             out.push_str(&line);
             out.push('\n');
@@ -668,9 +705,15 @@ pub fn write_report(
             }
         }
     }
-    unverified.push(
-        "Oracle CPU isolation NOT provided: the oracle target runs in-process on harness threads (unpinned); only the generator is pinned via taskset when available. Oracle CPU contention is a documented limitation of this harness, not a measured impossibility.".to_string(),
-    );
+    unverified.push(match (actual_oracle_pin(records), meta.oracle_cpu) {
+        (Some(actual), _) => format!(
+            "Oracle serving thread pinned to CPU {actual} via sched_setaffinity (dedicated thread, distinct from the generator pin); pin recorded per trial on the oracle snapshot."
+        ),
+        (None, Some(requested)) => format!(
+            "Oracle pin to CPU {requested} was requested but no serving thread confirmed it; oracle ran unpinned in this campaign (see header)."
+        ),
+        (None, None) => "Oracle CPU isolation NOT provided on this host: fewer than 2 CPUs, so no distinct oracle CPU exists; the oracle ran unpinned on the shared CPU. This is a host-size limitation, stated here rather than silently assumed away.".to_string(),
+    });
     let heldout_ids: Vec<&str> = scenarios
         .iter()
         .filter(|s| s.split == Split::HeldOut)

@@ -449,20 +449,23 @@ pub static SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "S19",
-        name: "rss-slope-low-10k",
+        name: "rss-slope-low-60k",
         pillar: 5,
         cuj: "CUJ-3",
         split: Dev,
         tiers: &[Full, Compare],
         path: "/noop",
-        // Same rate as S20 (was 1,000 vs 20,000): the pair must isolate
-        // request-count growth at fixed concurrency, not pool/buffer
-        // growth from a 20x rate difference.
+        // Post-plateau low leg (eval card, Memory slope): 60,000
+        // requests at the same 10k/s as S20. 60k exceeds the 50,000
+        // entry retention ring (`RESULT_RING_CAPACITY`,
+        // src/core/constants.rs), so the fixed ~37 MB ring fill is
+        // already inside this leg and the pair grades post-plateau
+        // growth, not the one-time fill step the old 10k leg measured.
         rate: Some(10000),
         users: None,
         think_time_ms: None,
         headers: &[],
-        duration_secs: 1,
+        duration_secs: 6,
         max_concurrency: None,
         request_timeout_secs: Some(10),
         body_bytes: None,
@@ -471,7 +474,9 @@ pub static SCENARIOS: &[Scenario] = &[
         signal_after_secs: None,
         pty: false,
         grade: GradeKind::MemoryRun {
-            max_peak_rss_kb: 64 * 1024,
+            // Plateau bound (grader::RSS_PLATEAU_MAX_KIB): the filled
+            // ring is inside this leg now, so it shares S20's bound.
+            max_peak_rss_kb: 96 * 1024,
         },
     },
     Scenario {
@@ -495,6 +500,7 @@ pub static SCENARIOS: &[Scenario] = &[
         signal_after_secs: None,
         pty: false,
         grade: GradeKind::MemoryRun {
+            // Plateau bound (grader::RSS_PLATEAU_MAX_KIB), same as S19.
             max_peak_rss_kb: 96 * 1024,
         },
     },

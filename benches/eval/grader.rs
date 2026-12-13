@@ -21,8 +21,20 @@ pub const FLAT_TOLERANCE_PCT: f64 = 2.0;
 pub const FLAT_TOLERANCE_MS: f64 = 2.0;
 /// Bimodal-profile latency tolerance: ±5% of oracle or ±2 ms.
 pub const BIMODAL_TOLERANCE_PCT: f64 = 5.0;
-/// Memory slope: VmHWM growth 10k -> 200k within ±10%.
+/// Memory slope: post-plateau VmHWM growth 60k -> 200k within ±10%.
+/// The ±10% is not loosened from the pre-plateau pair; measuring both
+/// legs past the ring fill is what makes it grade growth, not the fill.
 pub const RSS_GROWTH_MAX_PCT: f64 = 10.0;
+/// Retention ring capacity, mirrored as a literal from
+/// `rustress::core::constants::RESULT_RING_CAPACITY` (50,000); see
+/// `MAX_DRAINED_BODY_BYTES_PER_REQUEST` for the literal precedent.
+/// The slope low leg must offer more than this many requests.
+pub const RESULT_RING_CAPACITY: usize = 50_000;
+/// Absolute plateau bound for each slope leg's median VmHWM (KiB):
+/// 96 MiB. Derivation in docs/eval/eval-card.md (Memory slope):
+/// ~14 MiB base + ~37 MB filled ring + allocator/concurrency headroom.
+/// Additional to the ±10%: a run flat past this bound still fails.
+pub const RSS_PLATEAU_MAX_KIB: u64 = 96 * 1024;
 /// Oracle-observed arrival rate must match the offered rate within ±10%
 /// (open-loop scenarios only). Catches overshoot that count-vs-oracle
 /// cannot see, because both sides overshoot together.
@@ -667,9 +679,11 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
     grades
 }
 
-/// Pair verdict for the memory leak slope: median VmHWM at the high
-/// request count must be within ±RSS_GROWTH_MAX_PCT of the low count.
-/// S19/S20 now run at the same rate, so the pair isolates count growth.
+/// Pair verdict for the post-plateau memory slope (see eval card):
+/// median VmHWM growth must stay within ±RSS_GROWTH_MAX_PCT AND both
+/// medians must stay at or under RSS_PLATEAU_MAX_KIB. S19 (60k) runs
+/// past the 50k ring capacity, so both legs include the fixed ring
+/// fill (~37 MB) and the pair isolates count growth after the plateau.
 pub fn memory_pair_verdict(
     side: &str,
     low_median_kb: Option<f64>,
@@ -678,12 +692,16 @@ pub fn memory_pair_verdict(
     match (low_median_kb, high_median_kb) {
         (Some(low), Some(high)) if low > 0.0 => {
             let growth_pct = (high - low) / low * 100.0;
+            let plateau = RSS_PLATEAU_MAX_KIB as f64;
+            let pass = growth_pct.abs() <= RSS_GROWTH_MAX_PCT && low <= plateau && high <= plateau;
             g(
                 &format!("rss-slope-{side}"),
-                growth_pct.abs() <= RSS_GROWTH_MAX_PCT,
+                pass,
                 "rss-growth",
                 format!(
-                    "median VmHWM low {low:.0} KiB -> high {high:.0} KiB ({growth_pct:+.1}%, bound ±{RSS_GROWTH_MAX_PCT}%)"
+                    "post-plateau (ring capacity {RESULT_RING_CAPACITY} entries): median VmHWM low {low:.0} KiB -> high {high:.0} KiB ({growth_pct:+.1}%, bound ±{RSS_GROWTH_MAX_PCT}%); plateau bound {RSS_PLATEAU_MAX_KIB} KiB (low {}, high {})",
+                    if low <= plateau { "ok" } else { "OVER" },
+                    if high <= plateau { "ok" } else { "OVER" },
                 ),
             )
         }

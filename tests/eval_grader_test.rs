@@ -385,10 +385,10 @@ fn infinite_bounded_abort_passes() {
 fn memory_run_over_bound_fails() {
     let sc = scenario("S19");
     let mut r = clean_result("S19", "rustress", "current");
-    r.requests = Some(10000);
-    r.success = Some(10000);
+    r.requests = Some(60000);
+    r.success = Some(60000);
     r.peak_rss_kb = Some(200 * 1024);
-    let grades = grader::grade(&sc, &r, &clean_oracle(10000));
+    let grades = grader::grade(&sc, &r, &clean_oracle(60000));
     assert!(!overall_pass(&grades), "{grades:?}");
     assert!(has_fail(&grades, "rss-growth"), "{grades:?}");
 }
@@ -626,15 +626,146 @@ fn bimodal_scenario_has_enough_samples() {
 }
 
 // MUTANT: S19/S20 pair confounded again (different rates, so the slope
-// verdict grades concurrency buffers, not retention growth).
+// verdict grades concurrency buffers, not retention growth), or the
+// low leg drops back under the ring fill so the pair grades the
+// one-time ~37 MB fill step as a leak.
 #[test]
 fn rss_slope_pair_is_same_rate() {
     let low = scenario("S19");
     let high = scenario("S20");
     assert_eq!(low.rate, high.rate, "slope pair must share a rate");
     assert!(high.duration_secs > low.duration_secs);
-    assert_eq!(low.rate.unwrap_or(0) * low.duration_secs, 10_000);
+    let low_offered = low.rate.unwrap_or(0) * low.duration_secs;
+    assert!(
+        low_offered >= 60_000,
+        "S19 offered {low_offered}, need >= 60,000 (post-plateau)"
+    );
+    assert!(
+        low_offered > grader::RESULT_RING_CAPACITY as u64,
+        "S19 offered {low_offered} must exceed ring capacity {}",
+        grader::RESULT_RING_CAPACITY
+    );
+    assert_eq!(low.rate.unwrap_or(0) * low.duration_secs, 60_000);
     assert_eq!(high.rate.unwrap_or(0) * high.duration_secs, 200_000);
+    // Both legs carry the plateau bound as their per-trial MemoryRun
+    // bound: the filled ring is inside both legs now.
+    for sc in [&low, &high] {
+        match sc.grade {
+            scenarios::GradeKind::MemoryRun { max_peak_rss_kb } => {
+                assert_eq!(max_peak_rss_kb, grader::RSS_PLATEAU_MAX_KIB, "{}", sc.id)
+            }
+            _ => panic!("{} must be a MemoryRun slope leg", sc.id),
+        }
+    }
+    assert_eq!(grader::RESULT_RING_CAPACITY, 50_000);
+    assert_eq!(grader::RSS_PLATEAU_MAX_KIB, 96 * 1024);
+}
+
+// Positive control: both legs post-plateau, growth within ±10%, both
+// medians under the plateau bound.
+#[test]
+fn rss_slope_post_plateau_passes() {
+    let verdict = grader::memory_pair_verdict("current", Some(47_000.0), Some(48_000.0));
+    assert!(
+        verdict.pass,
+        "post-plateau flat pair must pass: {verdict:?}"
+    );
+}
+
+// MUTANT: slope bound back to growth-only with no absolute plateau
+// check; a pair flat at 150 MiB (leaked early, then flat) passes.
+#[test]
+fn rss_slope_plateau_bound_fails_even_when_flat() {
+    let verdict = grader::memory_pair_verdict("current", Some(150_000.0), Some(152_000.0));
+    assert!(
+        !verdict.pass,
+        "flat pair over the plateau bound must fail: {verdict:?}"
+    );
+    assert_eq!(verdict.taxonomy.as_deref(), Some("rss-growth"));
+    assert!(
+        verdict.detail.contains("plateau bound 98304 KiB"),
+        "detail must name the bound: {}",
+        verdict.detail
+    );
+}
+
+// MUTANT: ±10% post-plateau bound loosened (e.g. to ±30% to absorb the
+// old pre-plateau fill step); +27.7% growth under the plateau passes.
+#[test]
+fn rss_slope_growth_over_bound_fails() {
+    let verdict = grader::memory_pair_verdict("current", Some(47_000.0), Some(60_000.0));
+    assert!(!verdict.pass, "growth over ±10% must fail: {verdict:?}");
+    assert_eq!(verdict.taxonomy.as_deref(), Some("rss-growth"));
+}
+
+// MUTANT: ship-gate rss-slope line dropped or growth-only; a flat but
+// over-plateau current pair leaves the campaign verdict PASS.
+#[test]
+fn ship_gate_slope_plateau_bound_blocks() {
+    let mut records = Vec::new();
+    for (id, req, rss) in [
+        ("S19", 60_000u64, 150_000u64),
+        ("S20", 200_000u64, 152_000u64),
+    ] {
+        let sc = scenario(id);
+        let mut r = clean_result(id, "rustress", "current");
+        r.requests = Some(req);
+        r.success = Some(req);
+        r.peak_rss_kb = Some(rss);
+        let grades = grader::grade(&sc, &r, &clean_oracle(req));
+        records.push(TrialRecord {
+            result: r,
+            oracle: clean_oracle(req),
+            grades,
+        });
+    }
+    let sc_refs: Vec<&Scenario> = scenarios::SCENARIOS
+        .iter()
+        .filter(|s| s.id == "S19" || s.id == "S20")
+        .collect();
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    let slope = lines
+        .iter()
+        .find(|l| l.check == "rss-slope")
+        .expect("rss-slope gate line");
+    assert_eq!(slope.pass, Some(false), "slope line must fail: {slope:?}");
+    assert!(blocked, "gate must block on over-plateau slope");
+}
+
+// MUTANT: oracle pin plan overlaps the generator pin (both last CPU),
+// or small-core hosts get a pin to a CPU that does not exist.
+#[test]
+fn oracle_pin_plan_is_distinct_and_small_core_safe() {
+    assert_eq!(metrics::pin_plan(8, true), (Some(7), Some(6)));
+    assert_eq!(metrics::pin_plan(2, true), (Some(1), Some(0)));
+    assert_eq!(metrics::pin_plan(1, true), (Some(0), None));
+    assert_eq!(metrics::pin_plan(0, true), (None, None));
+    // Without taskset the generator is unpinned; the oracle pin (via
+    // sched_setaffinity) does not depend on taskset.
+    assert_eq!(metrics::pin_plan(8, false), (None, Some(6)));
+    for cpus in 2..=32 {
+        let (generator, ora) = metrics::pin_plan(cpus, true);
+        assert_ne!(generator, ora, "{cpus} CPUs: pins must be distinct");
+        assert!(
+            ora.is_some_and(|c| c < cpus),
+            "{cpus} CPUs: oracle pin exists"
+        );
+    }
+}
+
+// MUTANT: per-trial oracle pin metadata dropped from the snapshot, so
+// the report header cannot state the actual pin.
+#[test]
+fn oracle_pin_metadata_recorded_on_snapshot() {
+    let mut snap = clean_oracle(300);
+    snap.requested_pin_cpu = Some(6);
+    snap.pinned_cpu = Some(6);
+    let json = serde_json::to_string(&snap).expect("snapshot serializes");
+    assert!(json.contains("\"pinned_cpu\":6"), "json: {json}");
+    assert!(json.contains("\"requested_pin_cpu\":6"), "json: {json}");
+    let back: OracleSnapshot = serde_json::from_str(&json).expect("snapshot round-trips");
+    assert_eq!(back.pinned_cpu, Some(6));
+    assert_eq!(back.requested_pin_cpu, Some(6));
 }
 
 // MUTANT: held-out scenarios drift into the smoke tier where tuning
