@@ -106,11 +106,15 @@ Subcommands:
 
 Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration, including static inputs rejected before any worker spawns (malformed `-H`/`--cookie`, invalid HTTP method token); `130` interrupted by SIGINT/SIGTERM after draining in-flight work. Header and cookie errors name the flag and the reason only — the raw value is never echoed, so credentials do not leak into terminal scrollback, CI logs, or bug reports.
 
-TUI theme environment variables, highest precedence first:
+### TUI keys, mouse, and themes
 
-- `NO_COLOR` (non-empty) — monochrome TUI. An empty value means unset.
-- `RUSTRESS_THEME=dark|light` — forces that palette; any other value is ignored.
-- `COLORFGBG` — background index `0`–`6` selects dark, `7` selects light; otherwise the dark default applies.
+- `Ctrl+R` starts/restarts a run, `Ctrl+S` stops an active run, `Ctrl+C` quits (also `Ctrl+Q`; `Esc` closes a dialog first, then quits).
+- `Ctrl+P` opens the command palette, including from inside a form field; `?` opens help outside form fields.
+- `Ctrl+B` is a leader key on the Dashboard: the next key is a chord (`Ctrl+B t` opens the theme picker, `Ctrl+B q` quits, `Ctrl+B r` starts). In the Config form `Ctrl+B` does nothing, so fields keep their keys.
+- The Body field is a multiline editor: `Enter` inserts a newline there (in other fields `Enter` moves to the next field).
+- Mouse: click the Config/Dashboard header tabs, form fields, or dialog rows; the wheel scrolls dialogs and the dashboard. Clicking outside a dialog closes it.
+
+Built-in themes: `rustress` (default; ember/teal on a transparent background), `rustress-light`, `terminal` (follows your terminal's ANSI palette), and `mono` (colour-free). Pick one via `Ctrl+B t` or the palette (`Ctrl+P`); the choice persists as `theme.name` in `tui.toml`, and `Ctrl+T` cycles themes. Precedence, highest first: `NO_COLOR` set to a non-empty value → `mono` (empty means unset) > picker-persisted `tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values are ignored) > `COLORFGBG` background index (`0`–`6` → `rustress`, `7` → `rustress-light`) > default `rustress`.
 
 ## Templating
 

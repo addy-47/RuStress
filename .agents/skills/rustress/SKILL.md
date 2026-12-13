@@ -121,10 +121,27 @@ Config fields include `url`, `method`, `body`, `mode`, `target_rps`,
 `pool_max_idle_per_host`, `pool_idle_timeout_secs`, and a `[headers]`
 table. Every config field above is also exposed as a CLI flag.
 
-TUI theme environment variables, highest precedence first: `NO_COLOR`
-set to a non-empty value → monochrome (empty `NO_COLOR=""` means
-unset) > `RUSTRESS_THEME=dark|light` (any other value ignored) >
-`COLORFGBG` background index (0–6 dark, 7 light) > dark default.
+TUI keys: `Ctrl+R` start/restart, `Ctrl+S` stop an active run,
+`Ctrl+C` quit (also `Ctrl+Q`; `Esc` closes a dialog first, then
+quits). `Ctrl+P` opens the command palette, including from inside a
+form field; `?` opens help outside form fields. `Ctrl+B` is a leader
+key on the Dashboard (the next key is a chord); in the Config form
+`Ctrl+B` does nothing, so fields keep their keys. The Body field is
+multiline: `Enter` inserts a newline there (elsewhere `Enter` moves
+to the next field). Mouse: click header tabs (Config/Dashboard),
+form fields, or dialog rows; wheel scrolls dialogs and the
+dashboard; click outside a dialog closes it.
+
+TUI themes (builtins): `rustress` (default; ember/teal, transparent
+background), `rustress-light`, `terminal` (follows your terminal's
+ANSI palette), `mono` (colour-free). Open the picker with the exact
+chord `Ctrl+B t` or via the palette (`Ctrl+P`); `Ctrl+T` cycles
+themes. Picker choices persist as `theme.name` in `tui.toml`.
+Precedence, highest first: `NO_COLOR` set to a non-empty value →
+`mono` (empty `NO_COLOR=""` means unset) > picker-persisted
+`tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values ignored)
+> `COLORFGBG` background index (0–6 → `rustress`, 7 →
+`rustress-light`) > default `rustress`.
 
 ## Reference — exit codes
 
