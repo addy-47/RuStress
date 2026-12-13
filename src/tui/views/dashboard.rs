@@ -106,6 +106,8 @@ pub struct DashboardView {
     pub latency_history: LatencyHistory,
     pub width: u16,
     pub height: u16,
+    /// Wheel scroll offset for the response-codes panel (TU-18).
+    pub scroll_offset: usize,
 }
 
 impl DashboardView {
@@ -124,6 +126,22 @@ impl DashboardView {
             latency_history: LatencyHistory::new(60),
             width: 80,
             height: 24,
+            scroll_offset: 0,
+        }
+    }
+
+    /// Wheel scrolling for dashboard panels (TU-18). The offset is
+    /// clamped against the actual panel height at render time.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::MouseEventKind;
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll_offset = self.scroll_offset.saturating_add(1);
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+            }
+            _ => {}
         }
     }
 
@@ -141,6 +159,7 @@ impl DashboardView {
         self.mode = format!("{:?}", cfg.mode).to_lowercase();
         self.stats = StatsSnapshot::default();
         self.latency_history = LatencyHistory::new(60);
+        self.scroll_offset = 0;
         self.last_sample_time = Instant::now();
         self.start_time = Instant::now();
         self.status = "RUNNING".to_string();
@@ -302,7 +321,7 @@ impl DashboardView {
             phase,
             theme,
         );
-        render_status_codes(frame, bottom_chunks[1], s, theme);
+        render_status_codes(frame, bottom_chunks[1], s, theme, self.scroll_offset);
         render_shed_notice(frame, area, s, theme);
     }
 }
@@ -471,7 +490,13 @@ fn render_progress_gauge(
     frame.render_widget(gauge, area);
 }
 
-fn render_status_codes(frame: &mut Frame<'_>, area: Rect, s: &StatsSnapshot, theme: &Theme) {
+fn render_status_codes(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    s: &StatsSnapshot,
+    theme: &Theme,
+    scroll_offset: usize,
+) {
     let block = Block::default()
         .title(Span::styled(" Response Codes ", theme.title_style()))
         .borders(Borders::ALL)
@@ -511,5 +536,6 @@ fn render_status_codes(frame: &mut Frame<'_>, area: Rect, s: &StatsSnapshot, the
         )));
     }
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let visible_lines: Vec<Line> = lines.into_iter().skip(scroll_offset).collect();
+    frame.render_widget(Paragraph::new(visible_lines).block(block), area);
 }

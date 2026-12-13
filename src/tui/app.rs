@@ -50,6 +50,8 @@ pub struct App {
     pub leader_until: Option<Instant>,
     /// Theme active before the picker opened, for Esc revert (TU-19).
     pub theme_before_picker: Option<ThemeName>,
+    /// Header tab hit rects from the last render (TU-18).
+    pub tab_rects: Vec<(AppView, Rect)>,
 }
 
 impl App {
@@ -82,6 +84,7 @@ impl App {
             dialogs: DialogStack::new(),
             leader_until: None,
             theme_before_picker: None,
+            tab_rects: Vec::new(),
         }
     }
 
@@ -351,13 +354,23 @@ impl App {
             let _ = self.apply_dialog_outcome(outcome);
             return;
         }
-        if self.view == AppView::Runner {
-            // Offset for header
-            let mut m = mouse;
-            if m.row > 0 {
-                m.row -= 1;
-                self.runner_view.handle_mouse(m);
+        // TU-18: header tabs are clickable in either view.
+        if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        {
+            for (view, rect) in &self.tab_rects {
+                let inside = mouse.column >= rect.x
+                    && mouse.column < rect.x.saturating_add(rect.width)
+                    && mouse.row >= rect.y
+                    && mouse.row < rect.y.saturating_add(rect.height);
+                if inside {
+                    self.view = *view;
+                    return;
+                }
             }
+        }
+        match self.view {
+            AppView::Runner => self.runner_view.handle_mouse(mouse),
+            AppView::Dashboard => self.dash_view.handle_mouse(mouse),
         }
     }
 
@@ -441,7 +454,7 @@ impl App {
             ],
         );
 
-        render_header(frame, chunks[0], &self.theme, active_tab);
+        self.tab_rects = render_header(frame, chunks[0], &self.theme, active_tab);
 
         match self.view {
             AppView::Runner => {
@@ -462,8 +475,40 @@ impl App {
     }
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &str) {
+fn render_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &Theme,
+    active_tab: &str,
+) -> Vec<(AppView, Rect)> {
     let tabs = ["Config", "Dashboard"];
+    // TU-18 tab hit rects: " RUSTRESS " (10) + "  " (2), then per tab
+    // prefix (3) + label + trailing space, with "  " before later tabs.
+    let mut tab_rects = Vec::new();
+    {
+        let mut x = area.x + 12;
+        for (i, tab) in tabs.iter().enumerate() {
+            if i > 0 {
+                x += 2;
+            }
+            let width = 3 + tab.chars().count() as u16 + 1;
+            let view = if i == 0 {
+                AppView::Runner
+            } else {
+                AppView::Dashboard
+            };
+            tab_rects.push((
+                view,
+                Rect {
+                    x,
+                    y: area.y,
+                    width,
+                    height: 1,
+                },
+            ));
+            x += width;
+        }
+    }
     let tab_spans: Vec<Span> = tabs
         .iter()
         .enumerate()
@@ -503,6 +548,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, theme: &Theme, active_tab: &
     spans.extend(tab_spans);
     let para = Paragraph::new(Line::from(spans)).block(block);
     frame.render_widget(para, area);
+    tab_rects
 }
 
 /// TU-20 status bar: registry-generated contextual hints, current
@@ -944,6 +990,57 @@ mod tests {
         if let Some(path) = crate::tui::theme::tui_config_path() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    fn mouse_at(
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn render_once(app: &mut App) {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.render(frame, area);
+            })
+            .expect("test draw");
+    }
+
+    #[test]
+    fn header_tabs_and_form_fields_are_clickable() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = App::new(Config::default());
+        render_once(&mut app);
+        // Right-column first row is the Target field (visible index 5
+        // in RPS mode, where Think Time is hidden).
+        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 5));
+        assert_eq!(app.runner_view.focused_field, 5);
+        // Header tabs: Config at x12..22, Dashboard at x24..37, row 0.
+        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 30, 0));
+        assert_eq!(app.view, AppView::Dashboard);
+        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 15, 0));
+        assert_eq!(app.view, AppView::Runner);
+    }
+
+    #[test]
+    fn dashboard_wheel_scrolls_panels() {
+        use crossterm::event::MouseEventKind;
+        let mut app = App::new(Config::default());
+        app.view = AppView::Dashboard;
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollDown, 10, 10));
+        assert_eq!(app.dash_view.scroll_offset, 1);
+        app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, 10, 10));
+        assert_eq!(app.dash_view.scroll_offset, 0);
     }
 
     #[test]

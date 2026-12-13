@@ -197,6 +197,8 @@ pub struct RunnerView {
     pub pool_max_idle_per_host: u32,
     pub pool_idle_timeout_secs: u64,
     pub out_prefix: Option<String>,
+    /// Per-field hit rects from the last render (TU-18 mouse focus).
+    pub field_rects: Vec<(FormField, Rect)>,
 }
 
 impl RunnerView {
@@ -259,6 +261,7 @@ impl RunnerView {
             // like the other non-form values above, so launching from the
             // TUI does not silently drop the configured export prefix.
             out_prefix: initial.out_prefix,
+            field_rects: Vec::new(),
         }
     }
 
@@ -396,24 +399,23 @@ impl RunnerView {
     }
 
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
-        use crossterm::event::MouseEventKind;
-        if matches!(mouse.kind, MouseEventKind::Down(_)) {
-            let visible = visible_fields(&self.load_mode);
-            // A frame narrower than two columns yields col_width 0, and the
-            // integer division below would panic.
-            let col_width = (self.width / 2).max(1);
-            let row = (mouse.row as i32 - 1) / 2;
-            let col = mouse.column / col_width;
-
-            if (0..5).contains(&row) {
-                let idx = if col == 0 {
-                    row as usize
-                } else {
-                    row as usize + 5
-                };
-                if idx < visible.len() {
-                    self.focused_field = idx;
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        // Hit-test against the rects stored during the last render
+        // (TU-18). Coordinates are absolute terminal cells.
+        let visible = visible_fields(&self.load_mode);
+        for (field, rect) in &self.field_rects {
+            let inside = mouse.column >= rect.x
+                && mouse.column < rect.x.saturating_add(rect.width)
+                && mouse.row >= rect.y
+                && mouse.row < rect.y.saturating_add(rect.height);
+            if inside {
+                if let Some(index) = visible.iter().position(|candidate| candidate == field) {
+                    self.focused_field = index;
                 }
+                return;
             }
         }
     }
@@ -554,6 +556,7 @@ impl RunnerView {
 
         let mut left_lines = vec![];
         let mut right_lines = vec![];
+        self.field_rects.clear();
 
         for (i, field) in visible.iter().enumerate() {
             let global_idx = *field as usize;
@@ -598,6 +601,19 @@ impl RunnerView {
                     val_style,
                 ),
             ]);
+
+            // TU-18 hit rect: paragraph padding is 1 cell on every side,
+            // each field row is followed by a spacer row.
+            let col_area = if i < 5 { cols[0] } else { cols[1] };
+            self.field_rects.push((
+                *field,
+                Rect {
+                    x: col_area.x + 1,
+                    y: col_area.y + 1 + 2 * (i % 5) as u16,
+                    width: col_area.width.saturating_sub(2),
+                    height: 2,
+                },
+            ));
 
             if i < 5 {
                 left_lines.push(line);
