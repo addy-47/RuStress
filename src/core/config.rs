@@ -412,15 +412,20 @@ fn is_valid_header_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-/// Whether a `Cookie` header value is `name=value` pairs separated by `;`,
-/// with a non-empty name and value per pair. Mirrors the CLI `--cookie`
-/// parser; `split_once('=')` keeps `==` padding in values.
+/// Whether a `Cookie` header value is `name=value` pairs separated by `;`.
+/// The CLI `--cookie` parser separately enforces non-empty name and value
+/// for the `--cookie` flag shape; this check is the `Cookie` header syntax
+/// gate for config/`-H` values and templated segments.
 ///
 /// Templated segments are judged on the static text outside `{{...}}`:
-/// the static text must itself carry a literal `=` with non-empty static
-/// sides, so a template cannot smuggle a malformed pair past validation
-/// (the old `{{` bypass). A template-only segment has no static text and
-/// defers to request build.
+/// a template-only segment (empty static text) defers to request build;
+/// any other segment must contain a literal `=` in its static text, so a
+/// template cannot smuggle a bareword segment past validation (the old
+/// `{{` bypass). Tradeoff: the `=` alone passes, regardless of which side
+/// a template fills (`session={{token}}`, `{{k}}={{v}}` pass). A template
+/// that renders empty can then yield a malformed pair at request time;
+/// rejecting empty static sides instead would also reject the legitimate
+/// template-filled patterns, so that check is deliberately not done here.
 fn is_valid_cookie_value(value: &str) -> bool {
     let mut pairs = 0;
     for segment in value.split(';') {
@@ -433,10 +438,7 @@ fn is_valid_cookie_value(value: &str) -> bool {
             pairs += 1;
             continue;
         }
-        let Some((name, pair_value)) = static_text.split_once('=') else {
-            return false;
-        };
-        if name.trim().is_empty() || pair_value.trim().is_empty() {
+        if !static_text.contains('=') {
             return false;
         }
         pairs += 1;
@@ -971,27 +973,30 @@ mod tests {
             cfg
         };
 
-        // No `{{` bypass: the static text outside templates must itself be
-        // `name=value` with both static sides non-empty.
+        // No `{{` bypass: a non-template-only segment must carry a literal
+        // `=` in its static text (outside `{{...}}`). An `=` that exists
+        // only inside a template does not count.
         for value in [
+            "bareword-{{uuid}}",
             "session{{token}}",
             "session",
-            "=value{{token}}",
-            "session={{token}}",
             "a=b; bad{{token}}",
             "a{{x='='}}b",
             "",
         ] {
             assert!(
                 with_cookie(value).validate().is_err(),
-                "cookie {value:?} has no literal `=` with non-empty static sides"
+                "cookie {value:?} has no literal `=` in its static text"
             );
         }
 
-        // Static-valid skeletons pass, templates only augment them; a
-        // template-only segment defers to request build.
+        // A literal `=` in the static text passes, regardless of which
+        // side a template fills. A template-only segment defers to
+        // request build.
         for value in [
             "a=b",
+            "session={{token}}",
+            "{{k}}={{v}}",
             "a=b{{suffix}}",
             "a{{token}}=b",
             "{{whole_pair}}",
