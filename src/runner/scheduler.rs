@@ -27,6 +27,35 @@ const MAX_SCHEDULE_SLIP: Duration = Duration::from_secs(1);
 /// any slice immediately.
 const RAMP_SLEEP_SLICE: Duration = Duration::from_millis(50);
 
+/// Oldest lateness a slot may reach while dispatch waits for a permit.
+///
+/// Measured on one pinned core at 20k RPS (ticket 07): wake lateness is
+/// routinely 1–5 ms at a 50 µs period, with occasional 20–40 ms stalls
+/// where nothing in the generator runs. Permits are held by spawned
+/// tasks whose queue-plus-service time is ~1 ms at p50, so they recycle
+/// within ~200 µs of the scheduler parking whenever it gets CPU. The
+/// old code shed the whole due burst on first permit failure, counting
+/// those stalls as saturation at ~25% CPU. Now dispatch parks on the
+/// semaphore (no requests queue: in-flight stays permit-bounded, and a
+/// dispatched slot keeps its scheduled time, so any wait lands in
+/// `queue_wait`/`latency`) until the oldest due slot reaches this bound.
+/// Past it, only the expired slots are shed and counted; younger due
+/// slots stay dispatchable. A target that cannot recycle a permit
+/// within the bound at the concurrency ceiling sheds exactly as before.
+const PERMIT_WAIT_MAX_LATENESS: Duration = Duration::from_millis(100);
+
+/// Outcome of one bounded permit-recycle wait in `dispatch_due_requests`.
+enum PermitWait {
+    /// A permit recycled within the bound; dispatch the oldest due slot.
+    Acquired(tokio::sync::OwnedSemaphorePermit),
+    /// The oldest due slot reached the lateness bound: shed expired
+    /// slots, then retry for the younger ones still due.
+    Expired,
+    /// The run was cancelled (or the semaphore closed, which cannot
+    /// happen while the engine holds it): stop dispatching.
+    Cancelled,
+}
+
 impl LoadEngine {
     /// Closed-loop mode: a fixed pool of virtual users, each looping.
     pub(crate) async fn run_users(&self, cancel: CancellationToken) {
@@ -105,7 +134,8 @@ impl LoadEngine {
 
             let period = Duration::from_secs_f64(1.0 / target_rps).max(Duration::from_nanos(1));
             self.absorb_schedule_slip(&mut next_request_time, period, end_time);
-            self.dispatch_due_requests(&mut next_request_time, period, &cancel, end_time);
+            self.dispatch_due_requests(&mut next_request_time, period, &cancel, end_time)
+                .await;
             let slice = if self.in_ramp(start.elapsed()) {
                 RAMP_SLEEP_SLICE
             } else {
@@ -165,19 +195,24 @@ impl LoadEngine {
     /// Spawn every request whose scheduled time has arrived.
     ///
     /// Dispatch stops at `end_time`: a slot scheduled at or after the end of
-    /// the run is never sent and never counted as shed. On permit failure the
-    /// whole remaining due batch is dropped and counted in one arithmetic
-    /// step, never one synchronous iteration per missed slot — at 1M RPS a
-    /// one-second backlog is a million iterations of permit attempts on the
-    /// scheduler task itself.
-    fn dispatch_due_requests(
+    /// the run is never sent and never counted as shed. On permit failure
+    /// the scheduler parks until a permit recycles or the oldest due slot
+    /// reaches [`PERMIT_WAIT_MAX_LATENESS`]; a late wake makes a whole
+    /// burst due at once (50 µs period vs millisecond wake lateness on one
+    /// core), and shedding that burst on first failure counted timer
+    /// granularity as saturation. Past the bound only the expired slots
+    /// are dropped and counted, arithmetically and in one step — never one
+    /// synchronous iteration per missed slot, which at 1M RPS turns a
+    /// one-second backlog into a million permit attempts on the scheduler
+    /// task itself. Younger due slots then retry the acquire.
+    async fn dispatch_due_requests(
         &self,
         next_request_time: &mut Instant,
         period: Duration,
         cancel: &CancellationToken,
         end_time: Instant,
     ) {
-        let now = Instant::now();
+        let mut now = Instant::now();
         while *next_request_time <= now && *next_request_time < end_time {
             if cancel.is_cancelled() {
                 return;
@@ -194,15 +229,92 @@ impl LoadEngine {
                     }
                 }
                 Err(_) => {
-                    let count = due_slot_count(*next_request_time, now, period, end_time);
-                    if count > 0 {
-                        self.stats.record_scheduled_drops(count);
-                        *next_request_time =
-                            advance_by_slots(*next_request_time, period, count, end_time);
+                    // A wait must never manufacture lateness past the slip
+                    // bound `absorb_schedule_slip` enforces between calls:
+                    // shed instead of dispatching ancient slots.
+                    if now.saturating_duration_since(*next_request_time) > MAX_SCHEDULE_SLIP {
+                        self.shed_slots_up_to(next_request_time, period, now, end_time);
+                        return;
                     }
-                    return;
+                    let bound_deadline = next_request_time
+                        .checked_add(PERMIT_WAIT_MAX_LATENESS)
+                        .unwrap_or(end_time)
+                        .min(end_time);
+                    match self
+                        .await_permit_recycle(bound_deadline, cancel, end_time)
+                        .await
+                    {
+                        PermitWait::Acquired(permit) => {
+                            now = Instant::now();
+                            if *next_request_time >= end_time || cancel.is_cancelled() {
+                                return;
+                            }
+                            if now.saturating_duration_since(*next_request_time) > MAX_SCHEDULE_SLIP
+                            {
+                                drop(permit);
+                                self.shed_slots_up_to(next_request_time, period, now, end_time);
+                                return;
+                            }
+                            self.spawn_scheduled(*next_request_time, permit, cancel.clone());
+                            match next_request_time.checked_add(period) {
+                                Some(next) => *next_request_time = next,
+                                None => {
+                                    *next_request_time = end_time;
+                                    return;
+                                }
+                            }
+                        }
+                        PermitWait::Expired => {
+                            // Shed only slots at/past the bound; younger
+                            // due slots may still dispatch this call.
+                            self.shed_slots_up_to(
+                                next_request_time,
+                                period,
+                                bound_deadline,
+                                end_time,
+                            );
+                            now = Instant::now();
+                        }
+                        PermitWait::Cancelled => return,
+                    }
                 }
             }
+        }
+    }
+
+    /// Drop and count every due slot at or before `up_to`, in one
+    /// arithmetic step, resuming at the first slot after it.
+    fn shed_slots_up_to(
+        &self,
+        next_request_time: &mut Instant,
+        period: Duration,
+        up_to: Instant,
+        end_time: Instant,
+    ) {
+        let count = due_slot_count(*next_request_time, up_to, period, end_time);
+        if count > 0 {
+            self.stats.record_scheduled_drops(count);
+            *next_request_time = advance_by_slots(*next_request_time, period, count, end_time);
+        }
+    }
+
+    /// Park until a permit recycles, `deadline` passes, or the run is
+    /// cancelled. The sleep is clamped to `end_time` so a wait at the run
+    /// boundary cannot outlive the schedule.
+    async fn await_permit_recycle(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        end_time: Instant,
+    ) -> PermitWait {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PermitWait::Cancelled,
+            permit = self.permits.clone().acquire_owned() => match permit {
+                Ok(permit) => PermitWait::Acquired(permit),
+                Err(_) => PermitWait::Cancelled,
+            },
+            _ = sleep_until(deadline.min(end_time), cancel, Duration::ZERO) => PermitWait::Expired,
         }
     }
 }
