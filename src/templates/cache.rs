@@ -166,6 +166,12 @@ impl FileCache {
         let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
         let mut lines: Vec<String> = Vec::new();
         let mut current: Vec<u8> = Vec::new();
+        // Sticky per-line flag: once the in-progress line contains any
+        // non-whitespace byte it stays charged. Only the newly appended
+        // slice is scanned per chunk (and only while the flag is unset),
+        // so the scan is linear in bytes read; rescanning all of
+        // `current` per fill would be quadratic on a huge line.
+        let mut current_has_content = false;
         let mut charge: u64 = 0;
         let mut file_bytes: u64 = 0;
         loop {
@@ -186,9 +192,15 @@ impl FileCache {
                     while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
                         current.extend_from_slice(&buf[start..start + rel]);
                         Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
+                        // The line completed; the next line starts clean.
+                        current_has_content = false;
                         start += rel + 1;
                     }
-                    current.extend_from_slice(&buf[start..]);
+                    let tail = &buf[start..];
+                    if !current_has_content && tail.iter().any(|b| !b.is_ascii_whitespace()) {
+                        current_has_content = true;
+                    }
+                    current.extend_from_slice(tail);
                     // Charge the in-progress line per chunk, not only at
                     // its terminating newline: one huge line would
                     // otherwise buffer the whole per-file limit before
@@ -196,7 +208,7 @@ impl FileCache {
                     // line so far is all whitespace: `finish_line` drops
                     // blank lines uncharged, so a whitespace-only line can
                     // never be retained and must not trip the budget.
-                    if !current.iter().all(u8::is_ascii_whitespace) {
+                    if current_has_content {
                         let projected = charge.saturating_add(Self::line_charge_len(current.len()));
                         if projected > remaining {
                             return Err(TemplateError::CacheByteLimit {
@@ -524,5 +536,25 @@ mod tests {
         )
         .expect("a whitespace-only line must not trip the per-chunk budget");
         assert_eq!(lines, vec!["kept".to_string()]);
+
+        // Mixed content: a whitespace prefix followed by content flips the
+        // sticky flag, so the line is charged per chunk from then on. The
+        // refusal must fire mid-line (projected charge below the full
+        // line's charge), not only at EOF in `finish_line`.
+        let mixed_path = dir.path().join("blank-then-content.txt");
+        let mixed_line = format!("{}x{}", " ".repeat(20_000), "y".repeat(20_000));
+        fs::write(&mixed_path, &mixed_line).expect("write fixture");
+        let err = FileCache::load_lines(
+            mixed_path.to_str().expect("utf8 path"),
+            FileCache::line_charge("kept"),
+        )
+        .expect_err("content after a whitespace prefix must be charged per chunk");
+        let TemplateError::CacheByteLimit { bytes, .. } = err else {
+            panic!("expected a byte-limit refusal, got: {err}");
+        };
+        assert!(
+            bytes < FileCache::line_charge_len(mixed_line.len()),
+            "refusal must fire per chunk before EOF, got charge {bytes}"
+        );
     }
 }
