@@ -50,7 +50,9 @@ done
 # requires the 1st argument to be `end_time`, to contain
 # `.min(end_time)` in the same call, to be a variable whose nearest
 # preceding assignment statement contains `.min(end_time)`, or to be
-# compared against `end_time` by a guard within 8 lines above the call.
+# compared against `end_time` by a guard within 8 lines above the call
+# whose block exits the loop/function (contains break/continue/return;
+# a guard that only logs does not bound the sleep).
 sched_hits=$(awk '
   function strip_line(s,   out,i,c,nc,instr,esc) {
     out = ""; instr = 0; esc = 0
@@ -74,6 +76,21 @@ sched_hits=$(awk '
     s2 = ""; lim = st + 5; if (lim > n) lim = n
     for (j2 = st; j2 <= lim; j2++) { s2 = s2 a[j2] " "; if (a[j2] ~ /;/) break }
     return s2
+  }
+  function guard_exits(j, upto,   k,t,c,depth,seen,blk,instr3,esc3,closed) {
+    blk = ""; depth = 0; seen = 0; instr3 = 0; esc3 = 0
+    for (k = j; k < upto && k <= n; k++) {
+      blk = blk a[k] " "; closed = 0
+      for (t = 1; t <= length(a[k]); t++) {
+        c = substr(a[k], t, 1)
+        if (instr3) { if (esc3) esc3 = 0; else if (c == "\\") esc3 = 1; else if (c == "\"") instr3 = 0; continue }
+        if (c == "\"") { instr3 = 1; continue }
+        if (c == "{") { depth++; seen = 1 }
+        else if (c == "}") { depth--; if (seen && depth == 0) { closed = 1; break } }
+      }
+      if (seen && depth == 0) break
+    }
+    return (blk ~ /(^|[^A-Za-z0-9_])(break|continue|return)([^A-Za-z0-9_]|$)/)
   }
   function parse_args(s,   pos,i,c,depth,instr2,esc2) {
     pos = index(s, "sleep_until("); if (pos == 0) return 0
@@ -111,7 +128,7 @@ sched_hits=$(awk '
           apat1 = "let[[:space:]]+(mut[[:space:]]+)?" var "[[:space:]]*=[^=]"
           apat2 = "(^|[^A-Za-z0-9_])" var "[[:space:]]*=[^=<>]"
           for (j = i - 1; j >= 1 && j >= i - 8; j--) {
-            if (a[j] ~ gpat || a[j] ~ rpat) ok = 1
+            if ((a[j] ~ gpat || a[j] ~ rpat) && guard_exits(j, i)) ok = 1
             if (a[j] ~ apat1 || a[j] ~ apat2) {
               ast = gather(j)
               if (ast ~ /\.min\([[:space:]]*end_time/) ok = 1
@@ -133,8 +150,10 @@ hits=$(grep -nE '"[^"]*Latency' src/cli/commands/headless.rs || true)
 # 10. CliError must never carry raw -H/--cookie input (credentials leak
 #     into stderr, CI logs, and bug reports). Comment-stripped, positive
 #     allowlist matching only the shapes present in args.rs today:
-#     InvalidHeader/InvalidCookie take a string-literal reason only
-#     (`"..."` must be the first token after `(`), and CliError::Config
+#     InvalidHeader/InvalidCookie take exactly one string literal as the
+#     FULL argument expression, optionally followed by `.to_string()`
+#     (any other suffix/prefix — .replace(), format!, concatenation,
+#     a variable — fails), and CliError::Config
 #     takes only format!("failed to ... config file '{path}': {e}") —
 #     its format string must not mention -H/--cookie and every {...}
 #     interpolation must be {path} or {e}. Any variable (h, value, raw,
@@ -163,13 +182,44 @@ hits=$(awk '
     for (j2 = st; j2 <= lim; j2++) { s2 = s2 a[j2] " "; if (a[j2] ~ /;/) break }
     return s2
   }
+  function full_literal(s,   p,q,op,i,c,esc) {
+    p = index(s, "InvalidHeader("); q = index(s, "InvalidCookie(")
+    if (p == 0 || (q != 0 && q < p)) p = q
+    if (p == 0) return 0
+    op = index(substr(s, p), "("); i = p + op
+    while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+    if (substr(s, i, 1) != "\"") return 0
+    i++; esc = 0
+    while (i <= length(s)) {
+      c = substr(s, i, 1)
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") break
+      i++
+    }
+    if (i > length(s)) return 0
+    i++
+    while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+    if (substr(s, i, 12) == ".to_string()") {
+      i += 12
+      while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+    }
+    c = substr(s, i, 1)
+    if (c == ")") return 1
+    if (c == ",") {
+      i++
+      while (i <= length(s) && (substr(s, i, 1) == " " || substr(s, i, 1) == "\t")) i++
+      return (substr(s, i, 1) == ")")
+    }
+    return 0
+  }
   { a[NR] = strip_line($0); n = NR }
   END {
     for (i = 1; i <= n; i++) {
       if (a[i] ~ /InvalidHeader\(|InvalidCookie\(/) {
         s = gather(i)
         if (s ~ /Invalid(Header|Cookie)\(String\)/) continue
-        if (!(s ~ /Invalid(Header|Cookie)\([[:space:]]*"/)) print i ": " a[i]
+        if (!full_literal(s)) print i ": " a[i]
       }
       if (a[i] ~ /CliError::Config\(/) {
         s = gather(i)
