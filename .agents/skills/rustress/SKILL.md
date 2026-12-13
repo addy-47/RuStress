@@ -136,12 +136,14 @@ TUI themes (builtins): `rustress` (default; ember/teal, transparent
 background), `rustress-light`, `terminal` (follows your terminal's
 ANSI palette), `mono` (colour-free). Open the picker with the exact
 chord `Ctrl+B t` or via the palette (`Ctrl+P`); `Ctrl+T` cycles
-themes. Picker choices persist as `theme.name` in `tui.toml`.
+themes. Picker choices persist as `persisted_theme` in `tui.toml`.
 Precedence, highest first: `NO_COLOR` set to a non-empty value →
 `mono` (empty `NO_COLOR=""` means unset) > picker-persisted
-`tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values ignored)
-> `COLORFGBG` background index (0–6 → `rustress`, 7 →
-`rustress-light`) > default `rustress`.
+`persisted_theme` > `RUSTRESS_THEME` (a theme name; unknown values
+ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG`
+background index (0–6 → `rustress`, 7 → `rustress-light`) > default
+`rustress`. `RUSTRESS_TUI_CONFIG_DIR` (non-empty) overrides the
+`tui.toml` directory (the file is `<dir>/tui.toml`).
 
 ## Reference — exit codes
 

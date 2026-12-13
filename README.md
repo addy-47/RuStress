@@ -114,7 +114,7 @@ Exit codes: `0` run completed and measurement valid; `1` runtime failure or meas
 - The Body field is a multiline editor: `Enter` inserts a newline there (in other fields `Enter` moves to the next field).
 - Mouse: click the Config/Dashboard header tabs, form fields, or dialog rows; the wheel scrolls dialogs and the dashboard. Clicking outside a dialog closes it.
 
-Built-in themes: `rustress` (default; ember/teal on a transparent background), `rustress-light`, `terminal` (follows your terminal's ANSI palette), and `mono` (colour-free). Pick one via `Ctrl+B t` or the palette (`Ctrl+P`); the choice persists as `theme.name` in `tui.toml`, and `Ctrl+T` cycles themes. Precedence, highest first: `NO_COLOR` set to a non-empty value → `mono` (empty means unset) > picker-persisted `tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values are ignored) > `COLORFGBG` background index (`0`–`6` → `rustress`, `7` → `rustress-light`) > default `rustress`.
+Built-in themes: `rustress` (default; ember/teal on a transparent background), `rustress-light`, `terminal` (follows your terminal's ANSI palette), and `mono` (colour-free). Pick one via `Ctrl+B t` or the palette (`Ctrl+P`); the choice persists as `persisted_theme` in `tui.toml`, and `Ctrl+T` cycles themes. Precedence, highest first: `NO_COLOR` set to a non-empty value → `mono` (empty means unset) > picker-persisted `persisted_theme` > `RUSTRESS_THEME` (a theme name; unknown values are ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG` background index (`0`–`6` → `rustress`, `7` → `rustress-light`) > default `rustress`. `RUSTRESS_TUI_CONFIG_DIR` (non-empty) overrides the `tui.toml` directory — the file is `<dir>/tui.toml`.
 
 ## Templating
 

@@ -25,7 +25,7 @@ The binary is a thin clap shell over the library: parse, merge config, dispatch,
 
 - **CL-7 (MUST)** stdout carries the final summary (and clap help/version). Banner, preamble, progress, export notices, and diagnostics go to stderr.
 - **CL-8 (MUST)** ANSI is emitted only when the destination stream is a TTY and `NO_COLOR` is unset or empty (`NO_COLOR=""` means unset). Clap errors go to stderr with exit 2; help goes to stdout with exit 0, ANSI stripped when piped.
-- **Theme precedence (MUST)** TUI theme: `NO_COLOR` set to a non-empty value → monochrome (empty `NO_COLOR=""` means unset) > `RUSTRESS_THEME=dark|light` (any other value ignored) > `COLORFGBG` background index (0–6 dark, 7 light) > dark default.
+- **Theme precedence (MUST)** TUI theme: `NO_COLOR` set to a non-empty value → `mono` (empty `NO_COLOR=""` means unset) > picker-persisted `persisted_theme` in `tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG` background index (0–6 → `rustress`, 7 → `rustress-light`) > default `rustress`.
 - **CL-9 (MUST)** `--quiet`/`--no-progress` suppress banner, preamble, and progress only. The summary and the measurement-invalid warning are never suppressed.
 
 ### Dispatch and guard
