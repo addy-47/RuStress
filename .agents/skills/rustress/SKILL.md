@@ -5,12 +5,6 @@ description: Load-test HTTP endpoints with the RuStress CLI. Use when asked to b
 
 # RuStress
 
-> **Status: pending Ticket-02 verification.** Flag claims were verified
-> against `src/cli/args.rs` and `src/core/constants.rs` on 2026-12-13.
-> Backend Ticket-02 changes (exit-2 static-input ownership, secret-safe
-> `CliError` messages) must be re-verified by the architect before this
-> skill is treated as final.
-
 RuStress is a terminal-native load generator written in Rust. It ships as
 one crate with a library and a binary (`rustress`), version **0.1.3**
 (in-tree `Cargo.toml`; check crates.io before assuming it is published).
