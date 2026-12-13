@@ -106,6 +106,12 @@ Subcommands:
 
 Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration, including static inputs rejected before any worker spawns (malformed `-H`/`--cookie`, invalid HTTP method token); `130` interrupted by SIGINT/SIGTERM after draining in-flight work. Header and cookie errors name the flag and the reason only — the raw value is never echoed, so credentials do not leak into terminal scrollback, CI logs, or bug reports.
 
+TUI theme environment variables, highest precedence first:
+
+- `NO_COLOR` (non-empty) — monochrome TUI. An empty value means unset.
+- `RUSTRESS_THEME=dark|light` — forces that palette; any other value is ignored.
+- `COLORFGBG` — background index `0`–`6` selects dark, `7` selects light; otherwise the dark default applies.
+
 ## Templating
 
 URL, body, and header values may contain `{{ ... }}` expressions, evaluated per request:

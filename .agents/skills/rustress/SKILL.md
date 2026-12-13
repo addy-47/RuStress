@@ -121,6 +121,11 @@ Config fields include `url`, `method`, `body`, `mode`, `target_rps`,
 `pool_max_idle_per_host`, `pool_idle_timeout_secs`, and a `[headers]`
 table. Every config field above is also exposed as a CLI flag.
 
+TUI theme environment variables, highest precedence first: `NO_COLOR`
+set to a non-empty value → monochrome (empty `NO_COLOR=""` means
+unset) > `RUSTRESS_THEME=dark|light` (any other value ignored) >
+`COLORFGBG` background index (0–6 dark, 7 light) > dark default.
+
 ## Reference — exit codes
 
 | Code | Meaning |
