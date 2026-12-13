@@ -15,6 +15,9 @@ pub enum CommandId {
     PrevField,
     ToggleMode,
     OpenHelp,
+    OpenPalette,
+    CycleTheme,
+    OpenThemePicker,
 }
 
 /// Where a hint may be shown.
@@ -127,6 +130,30 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Session",
         keybind: "?",
         leader_key: Some('h'),
+        contexts: &[HintContext::Dashboard],
+    },
+    CommandDef {
+        id: CommandId::OpenPalette,
+        title: "Command palette",
+        group: "Session",
+        keybind: "Ctrl+P",
+        leader_key: Some('p'),
+        contexts: &[HintContext::Config, HintContext::Dashboard],
+    },
+    CommandDef {
+        id: CommandId::CycleTheme,
+        title: "Cycle theme",
+        group: "Appearance",
+        keybind: "Ctrl+T",
+        leader_key: None,
+        contexts: &[HintContext::Config, HintContext::Dashboard],
+    },
+    CommandDef {
+        id: CommandId::OpenThemePicker,
+        title: "Theme picker",
+        group: "Appearance",
+        keybind: "Ctrl+B t",
+        leader_key: Some('t'),
         contexts: &[HintContext::Dashboard],
     },
 ];

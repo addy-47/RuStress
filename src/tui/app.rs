@@ -48,6 +48,8 @@ pub struct App {
     pub dialogs: DialogStack,
     /// Leader (`Ctrl+B`) deadline (TU-15); `None` when not armed.
     pub leader_until: Option<Instant>,
+    /// Theme active before the picker opened, for Esc revert (TU-19).
+    pub theme_before_picker: Option<ThemeName>,
 }
 
 impl App {
@@ -79,6 +81,7 @@ impl App {
             height: 24,
             dialogs: DialogStack::new(),
             leader_until: None,
+            theme_before_picker: None,
         }
     }
 
@@ -143,6 +146,43 @@ impl App {
                 self.dialogs.push(DialogState::help());
                 false
             }
+            CommandId::OpenPalette => {
+                if !self.dialogs.top_is_palette() {
+                    self.dialogs.push(DialogState::palette());
+                }
+                false
+            }
+            CommandId::CycleTheme => {
+                let builtins = ThemeName::builtins();
+                let next = builtins
+                    .iter()
+                    .position(|name| *name == self.theme.name)
+                    .map(|index| builtins[(index + 1) % builtins.len()])
+                    .unwrap_or(ThemeName::Rustress);
+                self.set_theme(next, true);
+                self.status_msg = Some(format!("Theme: {}", next.as_str()));
+                false
+            }
+            CommandId::OpenThemePicker => {
+                self.open_theme_picker();
+                false
+            }
+        }
+    }
+
+    fn open_theme_picker(&mut self) {
+        self.theme_before_picker = Some(self.theme.name);
+        self.dialogs
+            .push(DialogState::theme_picker(self.theme.name));
+    }
+
+    /// Apply the theme picker's live preview to the current frame.
+    fn sync_theme_preview(&mut self) {
+        let preview = self.dialogs.top().and_then(|top| top.preview_theme());
+        if let Some(name) = preview
+            && name != self.theme.name
+        {
+            self.set_theme(name, false);
         }
     }
 
@@ -150,7 +190,11 @@ impl App {
         match outcome {
             DialogOutcome::None => false,
             DialogOutcome::Close => {
+                let was_picker = self.dialogs.top_is_theme_picker();
                 self.dialogs.pop();
+                if was_picker && let Some(previous) = self.theme_before_picker.take() {
+                    self.set_theme(previous, false);
+                }
                 false
             }
             DialogOutcome::RunCommand(id) => {
@@ -159,7 +203,9 @@ impl App {
             }
             DialogOutcome::PickTheme(name) => {
                 self.dialogs.pop();
-                self.set_theme(name, false);
+                self.theme_before_picker = None;
+                self.set_theme(name, true);
+                self.status_msg = Some(format!("Theme: {}", name.as_str()));
                 false
             }
         }
@@ -197,12 +243,24 @@ impl App {
             };
         }
 
+        // TU-15/17: Ctrl+P opens the palette even inside text fields
+        // (a control chord, never field text). Ctrl+T cycles theme.
+        if ctrl && key.code == KeyCode::Char('p') {
+            return self.execute_command(CommandId::OpenPalette);
+        }
+        if ctrl && key.code == KeyCode::Char('t') && !self.dialogs.top_is_theme_picker() {
+            return self.execute_command(CommandId::CycleTheme);
+        }
+
         // TU-16: an open dialog traps keys; Esc closes it (not quit).
         if self.dialogs.is_open() {
             let outcome = match self.dialogs.top().map(|top| top.handle_key(key)) {
                 Some(outcome) => outcome,
                 None => DialogOutcome::None,
             };
+            if outcome == DialogOutcome::None {
+                self.sync_theme_preview();
+            }
             return self.apply_dialog_outcome(outcome);
         }
 
@@ -287,6 +345,9 @@ impl App {
                 Some(outcome) => outcome,
                 None => DialogOutcome::None,
             };
+            if outcome == DialogOutcome::None {
+                self.sync_theme_preview();
+            }
             let _ = self.apply_dialog_outcome(outcome);
             return;
         }
@@ -468,7 +529,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
-            " r run · s stop · q quit · h help · Esc cancel ",
+            " r run · s stop · q quit · p palette · t theme · h help · Esc cancel ",
             Style::default().fg(theme.text),
         ));
     } else {
@@ -848,6 +909,41 @@ mod tests {
         assert!(!app.handle_key(key(KeyCode::Char('?'))));
         assert!(!app.dialogs.is_open());
         assert!(app.runner_view.inputs[0].1.value().contains('?'));
+    }
+
+    #[test]
+    fn ctrl_p_opens_palette_in_field_and_dashboard() {
+        let mut app = App::new(Config::default());
+        assert!(!app.handle_key(ctrl('p')), "palette opens in runner");
+        assert!(app.dialogs.top_is_palette());
+        assert!(!app.handle_key(key(KeyCode::Esc)));
+        assert!(!app.dialogs.is_open());
+        app.view = AppView::Dashboard;
+        assert!(!app.handle_key(ctrl('p')));
+        assert!(app.dialogs.top_is_palette());
+    }
+
+    #[test]
+    fn theme_picker_previews_then_esc_reverts_and_enter_persists() {
+        let mut app = App::new(Config::default());
+        app.set_theme(ThemeName::Rustress, false);
+        app.open_theme_picker();
+        assert!(!app.handle_key(key(KeyCode::Down)));
+        assert_eq!(app.theme.name, ThemeName::RustressLight, "live preview");
+        assert!(!app.handle_key(key(KeyCode::Esc)));
+        assert_eq!(app.theme.name, ThemeName::Rustress, "Esc reverts");
+
+        app.open_theme_picker();
+        app.handle_key(key(KeyCode::Down));
+        assert!(!app.handle_key(key(KeyCode::Enter)));
+        assert_eq!(app.theme.name, ThemeName::RustressLight);
+        assert_eq!(
+            crate::tui::theme::load_persisted_theme().as_deref(),
+            Some("rustress-light")
+        );
+        if let Some(path) = crate::tui::theme::tui_config_path() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

@@ -66,6 +66,10 @@ pub struct DialogState {
     /// Last rendered rects for mouse hit-testing (set during render).
     pub area: Rect,
     pub row_rects: Vec<Rect>,
+    /// True for the command palette dialog.
+    pub is_palette: bool,
+    /// True for the theme picker dialog (live preview applies).
+    pub is_theme_picker: bool,
 }
 
 impl DialogState {
@@ -78,12 +82,13 @@ impl DialogState {
             scroll: 0,
             area: Rect::default(),
             row_rects: Vec::new(),
+            is_palette: false,
+            is_theme_picker: false,
         }
     }
 
-    /// Help dialog generated from the full registry (TU-17).
-    pub fn help() -> Self {
-        let entries = COMMANDS
+    fn registry_entries() -> Vec<DialogEntry> {
+        COMMANDS
             .iter()
             .map(|def| DialogEntry {
                 label: format!("{} — {}", def.group, def.title),
@@ -91,8 +96,53 @@ impl DialogState {
                 command: Some(def.id),
                 theme: None,
             })
+            .collect()
+    }
+
+    /// Help dialog generated from the full registry (TU-17).
+    pub fn help() -> Self {
+        Self::new("Help — all bindings", Self::registry_entries())
+    }
+
+    /// Fuzzy command palette over the registry (TU-17).
+    pub fn palette() -> Self {
+        let mut dialog = Self::new("Command palette", Self::registry_entries());
+        dialog.is_palette = true;
+        dialog
+    }
+
+    /// Theme picker over the builtins (TU-19); selection starts on the
+    /// active theme so preview movement is relative to it.
+    pub fn theme_picker(current: ThemeName) -> Self {
+        let entries = ThemeName::builtins()
+            .into_iter()
+            .map(|name| DialogEntry {
+                label: name.as_str().to_string(),
+                hint: if name == current {
+                    "active".to_string()
+                } else {
+                    String::new()
+                },
+                command: None,
+                theme: Some(name),
+            })
             .collect();
-        Self::new("Help — all bindings", entries)
+        let mut dialog = Self::new("Theme — Enter applies, Esc reverts", entries);
+        dialog.is_theme_picker = true;
+        dialog.selected = ThemeName::builtins()
+            .iter()
+            .position(|name| *name == current)
+            .unwrap_or(0);
+        dialog
+    }
+
+    /// Candidate theme for live preview while the picker is open.
+    pub fn preview_theme(&self) -> Option<ThemeName> {
+        if self.is_theme_picker {
+            self.selected_entry().and_then(|entry| entry.theme)
+        } else {
+            None
+        }
     }
 
     pub fn from_entries(title: impl Into<String>, entries: Vec<DialogEntry>) -> Self {
@@ -105,15 +155,17 @@ impl DialogState {
 
     fn filtered_indices(&self) -> Vec<usize> {
         let query = self.query.trim();
-        self.entries
+        let mut scored: Vec<(u16, usize)> = self
+            .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                query.is_empty()
-                    || fuzzy_score(query, &format!("{} {}", entry.label, entry.hint)).is_some()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(query, &format!("{} {}", entry.label, entry.hint))
+                    .map(|score| (score, index))
             })
-            .map(|(index, _)| index)
-            .collect()
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, index)| index).collect()
     }
 
     pub fn selected_entry(&self) -> Option<&DialogEntry> {
@@ -325,6 +377,14 @@ impl DialogStack {
 
     pub fn is_open(&self) -> bool {
         !self.stack.is_empty()
+    }
+
+    pub fn top_is_palette(&self) -> bool {
+        self.stack.last().is_some_and(|top| top.is_palette)
+    }
+
+    pub fn top_is_theme_picker(&self) -> bool {
+        self.stack.last().is_some_and(|top| top.is_theme_picker)
     }
 
     pub fn depth(&self) -> usize {
