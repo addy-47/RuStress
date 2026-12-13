@@ -577,7 +577,7 @@ pub fn write_report(
     }
     if !slope_lines.is_empty() {
         out.push_str(&format!(
-            "## Memory slope pair verdicts (S19 60k vs S20 200k at 10k/s, post-plateau ±10% and plateau bound {} KiB)\n\n",
+            "## Memory slope pair verdicts (S19 60k vs S20 200k at 10k/s, post-plateau one-sided +10% growth (high <= low x1.10) and plateau bound {} KiB)\n\n",
             grader::RSS_PLATEAU_MAX_KIB
         ));
         for line in slope_lines {

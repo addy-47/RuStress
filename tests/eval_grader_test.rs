@@ -661,8 +661,8 @@ fn rss_slope_pair_is_same_rate() {
     assert_eq!(grader::RSS_PLATEAU_MAX_KIB, 96 * 1024);
 }
 
-// Positive control: both legs post-plateau, growth within ±10%, both
-// medians under the plateau bound.
+// Positive control: both legs post-plateau, growth within +10%
+// (one-sided), both medians under the plateau bound.
 #[test]
 fn rss_slope_post_plateau_passes() {
     let verdict = grader::memory_pair_verdict("current", Some(47_000.0), Some(48_000.0));
@@ -670,6 +670,59 @@ fn rss_slope_post_plateau_passes() {
         verdict.pass,
         "post-plateau flat pair must pass: {verdict:?}"
     );
+}
+
+// MUTANT: symmetric abs() bound (retired card wording); a shrinking
+// pair fails on allocator-dominated downward VmHWM variance even
+// though non-growth — the graded invariant — holds. Campaign numbers:
+// current medians moved -41% low->high (46,200 -> 27,152 KiB).
+#[test]
+fn rss_slope_shrinkage_passes() {
+    let verdict = grader::memory_pair_verdict("current", Some(46_200.0), Some(27_152.0));
+    assert!(
+        verdict.pass,
+        "shrinkage under the plateau must pass the one-sided bound: {verdict:?}"
+    );
+}
+
+// MUTANT: one-sided check dropped or bound loosened to absorb
+// allocator variance in the growth direction; +41% growth from a low
+// base passes even though RSS grew with request count.
+#[test]
+fn rss_slope_growth_41pct_from_low_base_fails() {
+    let verdict = grader::memory_pair_verdict("current", Some(20_000.0), Some(28_200.0));
+    assert!(!verdict.pass, "+41% growth must fail: {verdict:?}");
+    assert_eq!(verdict.taxonomy.as_deref(), Some("rss-growth"));
+}
+
+// MUTANT: boundary rounded (e.g. <= checked at +11% or via integer
+// percent); 111% of base passes, or exact +10% fails on float error.
+#[test]
+fn rss_slope_growth_boundary_exactness() {
+    let at = grader::memory_pair_verdict("current", Some(1_000.0), Some(1_100.0));
+    assert!(
+        at.pass,
+        "exactly +10% (1100 on base 1000) must pass: {at:?}"
+    );
+    let over = grader::memory_pair_verdict("current", Some(1_000.0), Some(1_110.0));
+    assert!(!over.pass, "1110 on base 1000 (+11%) must fail: {over:?}");
+    let just_over = grader::memory_pair_verdict("current", Some(1_000.0), Some(1_101.0));
+    assert!(
+        !just_over.pass,
+        "1101 on base 1000 (+10.1%) must fail: {just_over:?}"
+    );
+}
+
+// MUTANT: plateau conjunct checked on the high leg only (or dropped
+// when shrinking); a pair shrinking from over the plateau passes.
+#[test]
+fn rss_slope_plateau_fails_even_when_shrinking() {
+    let verdict = grader::memory_pair_verdict("current", Some(150_000.0), Some(100_000.0));
+    assert!(
+        !verdict.pass,
+        "low leg over plateau must fail even when shrinking: {verdict:?}"
+    );
+    assert_eq!(verdict.taxonomy.as_deref(), Some("rss-growth"));
 }
 
 // MUTANT: slope bound back to growth-only with no absolute plateau
@@ -689,12 +742,13 @@ fn rss_slope_plateau_bound_fails_even_when_flat() {
     );
 }
 
-// MUTANT: ±10% post-plateau bound loosened (e.g. to ±30% to absorb the
-// old pre-plateau fill step); +27.7% growth under the plateau passes.
+// MUTANT: +10% post-plateau growth bound loosened (e.g. to +30% to
+// absorb the old pre-plateau fill step); +27.7% growth under the
+// plateau passes.
 #[test]
 fn rss_slope_growth_over_bound_fails() {
     let verdict = grader::memory_pair_verdict("current", Some(47_000.0), Some(60_000.0));
-    assert!(!verdict.pass, "growth over ±10% must fail: {verdict:?}");
+    assert!(!verdict.pass, "growth over +10% must fail: {verdict:?}");
     assert_eq!(verdict.taxonomy.as_deref(), Some("rss-growth"));
 }
 

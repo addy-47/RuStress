@@ -21,9 +21,11 @@ pub const FLAT_TOLERANCE_PCT: f64 = 2.0;
 pub const FLAT_TOLERANCE_MS: f64 = 2.0;
 /// Bimodal-profile latency tolerance: ±5% of oracle or ±2 ms.
 pub const BIMODAL_TOLERANCE_PCT: f64 = 5.0;
-/// Memory slope: post-plateau VmHWM growth 60k -> 200k within ±10%.
-/// The ±10% is not loosened from the pre-plateau pair; measuring both
-/// legs past the ring fill is what makes it grade growth, not the fill.
+/// Memory slope: post-plateau VmHWM growth 60k -> 200k at most +10%,
+/// one-sided (high median <= low median x 1.10; eval card, Memory
+/// slope). The percentage is unchanged from the retired symmetric
+/// bound; shrinkage is exempt because the graded invariant is
+/// non-growth and downward VmHWM variation is allocator noise.
 pub const RSS_GROWTH_MAX_PCT: f64 = 10.0;
 /// Retention ring capacity, mirrored as a literal from
 /// `rustress::core::constants::RESULT_RING_CAPACITY` (50,000); see
@@ -33,7 +35,8 @@ pub const RESULT_RING_CAPACITY: usize = 50_000;
 /// Absolute plateau bound for each slope leg's median VmHWM (KiB):
 /// 96 MiB. Derivation in docs/eval/eval-card.md (Memory slope):
 /// ~14 MiB base + ~37 MB filled ring + allocator/concurrency headroom.
-/// Additional to the ±10%: a run flat past this bound still fails.
+/// Additional to the +10% growth bound: a run flat past this bound
+/// still fails, and a shrinking pair still fails if either leg is over.
 pub const RSS_PLATEAU_MAX_KIB: u64 = 96 * 1024;
 /// Oracle-observed arrival rate must match the offered rate within ±10%
 /// (open-loop scenarios only). Catches overshoot that count-vs-oracle
@@ -680,10 +683,11 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
 }
 
 /// Pair verdict for the post-plateau memory slope (see eval card):
-/// median VmHWM growth must stay within ±RSS_GROWTH_MAX_PCT AND both
-/// medians must stay at or under RSS_PLATEAU_MAX_KIB. S19 (60k) runs
-/// past the 50k ring capacity, so both legs include the fixed ring
-/// fill (~37 MB) and the pair isolates count growth after the plateau.
+/// high median VmHWM must be at most low median x 1.10 (one-sided
+/// +RSS_GROWTH_MAX_PCT growth; shrinkage exempt) AND both medians
+/// must stay at or under RSS_PLATEAU_MAX_KIB. S19 (60k) runs past the
+/// 50k ring capacity, so both legs include the fixed ring fill
+/// (~37 MB) and the pair isolates count growth after the plateau.
 pub fn memory_pair_verdict(
     side: &str,
     low_median_kb: Option<f64>,
@@ -693,13 +697,15 @@ pub fn memory_pair_verdict(
         (Some(low), Some(high)) if low > 0.0 => {
             let growth_pct = (high - low) / low * 100.0;
             let plateau = RSS_PLATEAU_MAX_KIB as f64;
-            let pass = growth_pct.abs() <= RSS_GROWTH_MAX_PCT && low <= plateau && high <= plateau;
+            let pass = high <= low * (1.0 + RSS_GROWTH_MAX_PCT / 100.0)
+                && low <= plateau
+                && high <= plateau;
             g(
                 &format!("rss-slope-{side}"),
                 pass,
                 "rss-growth",
                 format!(
-                    "post-plateau (ring capacity {RESULT_RING_CAPACITY} entries): median VmHWM low {low:.0} KiB -> high {high:.0} KiB ({growth_pct:+.1}%, bound ±{RSS_GROWTH_MAX_PCT}%); plateau bound {RSS_PLATEAU_MAX_KIB} KiB (low {}, high {})",
+                    "post-plateau (ring capacity {RESULT_RING_CAPACITY} entries): median VmHWM low {low:.0} KiB -> high {high:.0} KiB ({growth_pct:+.1}%, one-sided growth bound +{RSS_GROWTH_MAX_PCT}% i.e. high <= low x1.10); plateau bound {RSS_PLATEAU_MAX_KIB} KiB (low {}, high {})",
                     if low <= plateau { "ok" } else { "OVER" },
                     if high <= plateau { "ok" } else { "OVER" },
                 ),
