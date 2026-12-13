@@ -192,14 +192,19 @@ impl FileCache {
                     // Charge the in-progress line per chunk, not only at
                     // its terminating newline: one huge line would
                     // otherwise buffer the whole per-file limit before
-                    // any budget check ran.
-                    let projected = charge.saturating_add(Self::line_charge_len(current.len()));
-                    if projected > remaining {
-                        return Err(TemplateError::CacheByteLimit {
-                            cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
-                            path: path.to_string(),
-                            bytes: projected,
-                        });
+                    // any budget check ran. Skip the projection while the
+                    // line so far is all whitespace: `finish_line` drops
+                    // blank lines uncharged, so a whitespace-only line can
+                    // never be retained and must not trip the budget.
+                    if !current.iter().all(u8::is_ascii_whitespace) {
+                        let projected = charge.saturating_add(Self::line_charge_len(current.len()));
+                        if projected > remaining {
+                            return Err(TemplateError::CacheByteLimit {
+                                cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                                path: path.to_string(),
+                                bytes: projected,
+                            });
+                        }
                     }
                     buf.len()
                 }
@@ -503,5 +508,21 @@ mod tests {
             .get_lines(under_path.to_str().expect("utf8 path"))
             .expect("a just-under honest charge must be admitted");
         assert_eq!(lines.len(), under_count);
+    }
+
+    #[test]
+    fn a_whitespace_only_in_progress_line_is_not_charged_per_chunk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("blank-then-kept.txt");
+        // 20,000 spaces span several 8 KiB chunks and are eventually
+        // dropped as a blank line, so they must never be charged. The
+        // budget admits exactly the one kept line.
+        fs::write(&path, format!("{} \nkept\n", " ".repeat(20_000))).expect("write fixture");
+        let lines = FileCache::load_lines(
+            path.to_str().expect("utf8 path"),
+            FileCache::line_charge("kept"),
+        )
+        .expect("a whitespace-only line must not trip the per-chunk budget");
+        assert_eq!(lines, vec!["kept".to_string()]);
     }
 }

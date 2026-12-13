@@ -249,25 +249,18 @@ impl Config {
 
         // Static header syntax is an input error (exit 2 at the CLI), so it
         // is rejected here at construction rather than failing request
-        // builds mid-run. Messages name the rule and the header name only:
-        // values are credentials and never echoed.
+        // builds mid-run. Messages are rule-only: neither the header name
+        // nor the value is echoed, as either may carry a credential.
         for (name, value) in &self.headers {
             if !is_valid_http_token(name) {
-                errors.push(format!(
-                    "header name must be a valid HTTP token (got '{name}')"
-                ));
+                errors.push("header name must be a valid HTTP token".into());
                 continue;
             }
             if !is_valid_header_value(value) {
-                errors.push(format!(
-                    "header value for '{name}' contains invalid control characters"
-                ));
+                errors.push("header value contains invalid control characters".into());
                 continue;
             }
-            if name.eq_ignore_ascii_case("cookie")
-                && !value.contains("{{")
-                && !is_valid_cookie_value(value)
-            {
+            if name.eq_ignore_ascii_case("cookie") && !is_valid_cookie_value(value) {
                 errors.push("cookie header value must be name=value pairs".into());
             }
         }
@@ -419,9 +412,15 @@ fn is_valid_header_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-/// Whether a static `Cookie` header value is `name=value` pairs separated
-/// by `;`, with a non-empty name and value per pair. Mirrors the CLI
-/// `--cookie` parser; `split_once('=')` keeps `==` padding in values.
+/// Whether a `Cookie` header value is `name=value` pairs separated by `;`,
+/// with a non-empty name and value per pair. Mirrors the CLI `--cookie`
+/// parser; `split_once('=')` keeps `==` padding in values.
+///
+/// Templated segments are judged on the static text outside `{{...}}`:
+/// the static text must itself carry a literal `=` with non-empty static
+/// sides, so a template cannot smuggle a malformed pair past validation
+/// (the old `{{` bypass). A template-only segment has no static text and
+/// defers to request build.
 fn is_valid_cookie_value(value: &str) -> bool {
     let mut pairs = 0;
     for segment in value.split(';') {
@@ -429,7 +428,12 @@ fn is_valid_cookie_value(value: &str) -> bool {
         if segment.is_empty() {
             continue;
         }
-        let Some((name, pair_value)) = segment.split_once('=') else {
+        let static_text = strip_template_spans(segment);
+        if static_text.trim().is_empty() {
+            pairs += 1;
+            continue;
+        }
+        let Some((name, pair_value)) = static_text.split_once('=') else {
             return false;
         };
         if name.trim().is_empty() || pair_value.trim().is_empty() {
@@ -438,6 +442,27 @@ fn is_valid_cookie_value(value: &str) -> bool {
         pairs += 1;
     }
     pairs > 0
+}
+
+/// The text of `segment` outside every `{{...}}` template span. An
+/// unclosed `{{` swallows the rest of the segment as template text; the
+/// template compile at request construction rejects it there.
+fn strip_template_spans(segment: &str) -> String {
+    let mut static_text = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(start) = rest.find("{{") {
+        static_text.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        match after_open.find("}}") {
+            Some(end) => rest = &after_open[end + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    static_text.push_str(rest);
+    static_text
 }
 
 fn default_method() -> String {
@@ -885,5 +910,99 @@ mod tests {
             "a blank command must be rejected: {:?}",
             blank_command.validate()
         );
+    }
+
+    #[test]
+    fn header_validation_errors_do_not_echo_the_header_name() {
+        let marker = "X-Api-Key-SENTINELNAME";
+        let base = Config {
+            url: "http://localhost:8080".into(),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+
+        // Invalid header name (the space is not a token char).
+        let mut bad_name = base.clone();
+        bad_name.headers.insert(format!("{marker} Bad"), "v".into());
+        let messages = bad_name
+            .validate()
+            .expect_err("an invalid header name must be rejected")
+            .messages()
+            .join("\n");
+        assert!(
+            !messages.contains(marker),
+            "the header name must not be echoed: {messages}"
+        );
+        assert!(
+            messages.contains("header name must be a valid HTTP token"),
+            "the rule must be named: {messages}"
+        );
+
+        // Valid header name, invalid header value (control character).
+        let mut bad_value = base;
+        bad_value
+            .headers
+            .insert(marker.to_string(), "bad\u{1}value".into());
+        let messages = bad_value
+            .validate()
+            .expect_err("an invalid header value must be rejected")
+            .messages()
+            .join("\n");
+        assert!(
+            !messages.contains(marker),
+            "the header name must not be echoed: {messages}"
+        );
+        assert!(
+            messages.contains("header value contains invalid control characters"),
+            "the rule must be named: {messages}"
+        );
+    }
+
+    #[test]
+    fn cookie_mixed_static_and_template_segments_are_judged_on_static_text() {
+        let base = Config {
+            url: "http://localhost:8080".into(),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+        let with_cookie = |value: &str| {
+            let mut cfg = base.clone();
+            cfg.headers.insert("Cookie".to_string(), value.to_string());
+            cfg
+        };
+
+        // No `{{` bypass: the static text outside templates must itself be
+        // `name=value` with both static sides non-empty.
+        for value in [
+            "session{{token}}",
+            "session",
+            "=value{{token}}",
+            "session={{token}}",
+            "a=b; bad{{token}}",
+            "a{{x='='}}b",
+            "",
+        ] {
+            assert!(
+                with_cookie(value).validate().is_err(),
+                "cookie {value:?} has no literal `=` with non-empty static sides"
+            );
+        }
+
+        // Static-valid skeletons pass, templates only augment them; a
+        // template-only segment defers to request build.
+        for value in [
+            "a=b",
+            "a=b{{suffix}}",
+            "a{{token}}=b",
+            "{{whole_pair}}",
+            "a=b; {{whole_pair}}",
+            "a=b; c=d",
+        ] {
+            assert!(
+                with_cookie(value).validate().is_ok(),
+                "cookie {value:?} must pass static validation: {:?}",
+                with_cookie(value).validate()
+            );
+        }
     }
 }

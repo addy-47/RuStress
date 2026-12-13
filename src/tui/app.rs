@@ -394,6 +394,28 @@ pub struct TuiRunOutcome {
     pub signalled: bool,
 }
 
+/// Exit-tail precedence for `run_tui` (B1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiTail {
+    Signalled,
+    DrawError,
+    RunFailure,
+}
+
+/// Pure precedence seam for the `run_tui` tail:
+/// `Signalled > DrawError > RunFailure > None`.
+fn tui_tail(signalled: bool, draw_error: bool, run_failure: bool) -> Option<TuiTail> {
+    if signalled {
+        Some(TuiTail::Signalled)
+    } else if draw_error {
+        Some(TuiTail::DrawError)
+    } else if run_failure {
+        Some(TuiTail::RunFailure)
+    } else {
+        None
+    }
+}
+
 pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
     // Register the process-signal streams eagerly, before the terminal is
     // taken over: on Unix, `signal()` installs the handler at creation, so a
@@ -551,24 +573,65 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
     app.check_completion();
 
     // Teardown happens in TerminalGuard::drop when this function returns, on
-    // every arm below. Exit precedence mirrors headless: signalled (130)
-    // outranks a failed run (1), which outranks clean completion (0). A
-    // signalled exit is reported in the outcome (B7) so the CLI shell can
+    // every arm below. Exit precedence mirrors headless and runs through the
+    // pure `tui_tail` seam (B1): signalled (130) outranks a draw failure (1),
+    // which outranks a failed run (1), which outranks clean completion (0).
+    // A signalled exit is reported in the outcome (B7) so the CLI shell can
     // export its partial results before mapping it to exit 130, even when
     // the run also failed or a draw failed: the operator's signal is the
-    // reason the session ended. Without a signal, a draw failure or a
-    // failed run task returns an error (exit 1) instead of the success
-    // outcome, so a panic is never reported as a completed test.
-    if signalled {
-        return Ok(TuiRunOutcome { stats, signalled });
+    // reason the session ended. Under `Signalled` the masked draw/run
+    // failures are logged instead of discarded silently. Without a signal,
+    // a draw failure or a failed run task returns an error (exit 1) instead
+    // of the success outcome, so a panic is never reported as a completed
+    // test.
+    match tui_tail(signalled, draw_error.is_some(), app.run_failure.is_some()) {
+        Some(TuiTail::Signalled) => {
+            if let Some(e) = &draw_error {
+                tracing::error!("terminal draw failed before signalled shutdown: {e}");
+            }
+            if let Some(failure) = &app.run_failure {
+                tracing::error!("load run failed before signalled shutdown: {failure}");
+            }
+            Ok(TuiRunOutcome { stats, signalled })
+        }
+        Some(TuiTail::DrawError) => Err(match draw_error {
+            Some(e) => e.into(),
+            None => RunnerError::Io(std::io::Error::other("terminal draw failed")),
+        }),
+        Some(TuiTail::RunFailure) => Err(match app.run_failure.take() {
+            Some(failure) => {
+                RunnerError::Io(std::io::Error::other(format!("load run failed: {failure}")))
+            }
+            None => RunnerError::Io(std::io::Error::other("load run failed")),
+        }),
+        None => Ok(TuiRunOutcome { stats, signalled }),
     }
-    match draw_error {
-        Some(e) => Err(e.into()),
-        None => match app.run_failure.take() {
-            Some(failure) => Err(RunnerError::Io(std::io::Error::other(format!(
-                "load run failed: {failure}"
-            )))),
-            None => Ok(TuiRunOutcome { stats, signalled }),
-        },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // MUTANT: swap the Signalled/DrawError precedence in `tui_tail`; the
+    // rows with both flags set go red.
+    #[test]
+    fn tui_tail_precedence_truth_table() {
+        let cases: [((bool, bool, bool), Option<TuiTail>); 8] = [
+            ((false, false, false), None),
+            ((false, false, true), Some(TuiTail::RunFailure)),
+            ((false, true, false), Some(TuiTail::DrawError)),
+            ((false, true, true), Some(TuiTail::DrawError)),
+            ((true, false, false), Some(TuiTail::Signalled)),
+            ((true, false, true), Some(TuiTail::Signalled)),
+            ((true, true, false), Some(TuiTail::Signalled)),
+            ((true, true, true), Some(TuiTail::Signalled)),
+        ];
+        for ((signalled, draw_error, run_failure), expected) in cases {
+            assert_eq!(
+                tui_tail(signalled, draw_error, run_failure),
+                expected,
+                "signalled={signalled} draw_error={draw_error} run_failure={run_failure}"
+            );
+        }
     }
 }
