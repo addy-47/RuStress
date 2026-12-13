@@ -42,11 +42,19 @@ const RAMP_SLEEP_SLICE: Duration = Duration::from_millis(50);
 /// Past it, only the expired slots are shed and counted; younger due
 /// slots stay dispatchable. A target that cannot recycle a permit
 /// within the bound at the concurrency ceiling sheds exactly as before.
+///
+/// The bound is enforced after *every* acquire — including a try-acquire
+/// that succeeds right after a late wake, and a waited acquire the
+/// biased select polls before its expiry sleep (ADR-0008): slots
+/// scheduled earlier than `now - PERMIT_WAIT_MAX_LATENESS` are shed
+/// arithmetically before anything spawns, so a stall between wake and
+/// poll can never dispatch a past-bound slot.
 const PERMIT_WAIT_MAX_LATENESS: Duration = Duration::from_millis(100);
 
 /// Outcome of one bounded permit-recycle wait in `dispatch_due_requests`.
 enum PermitWait {
-    /// A permit recycled within the bound; dispatch the oldest due slot.
+    /// A permit recycled; the caller enforces the lateness bound before
+    /// dispatching (the select may poll this branch after the deadline).
     Acquired(tokio::sync::OwnedSemaphorePermit),
     /// The oldest due slot reached the lateness bound: shed expired
     /// slots, then retry for the younger ones still due.
@@ -102,10 +110,15 @@ impl LoadEngine {
     /// Open-loop mode: schedule requests against a wall-clock timeline.
     ///
     /// Concurrency is capped by a semaphore permit acquired *before* spawning.
-    /// When no permit is available the scheduled request is dropped and counted
-    /// rather than queued, which keeps resident memory bounded and keeps the
-    /// open-loop rate honest. A non-zero drop count is the signal that the
-    /// generator, not the target, was the bottleneck.
+    /// On permit exhaustion the scheduler may park up to
+    /// [`PERMIT_WAIT_MAX_LATENESS`] awaiting a recycle (ADR-0008) — work is
+    /// never queued beyond that bound: a slot still past the bound at
+    /// acquire time is dropped and counted, never dispatched late. A
+    /// dispatched slot keeps its scheduled instant, so any wait is visible
+    /// in `queue_wait`/`latency`. In-flight work stays permit-bounded, so
+    /// resident memory stays bounded and the open-loop rate stays honest.
+    /// A non-zero drop count is the signal that the generator, not the
+    /// target, was the bottleneck.
     pub(crate) async fn run_rps(&self, cancel: CancellationToken) {
         let total_duration = self.cfg.total_duration();
         let start = Instant::now();
@@ -204,7 +217,10 @@ impl LoadEngine {
     /// are dropped and counted, arithmetically and in one step — never one
     /// synchronous iteration per missed slot, which at 1M RPS turns a
     /// one-second backlog into a million permit attempts on the scheduler
-    /// task itself. Younger due slots then retry the acquire.
+    /// task itself. Younger due slots then retry the acquire. The bound
+    /// is rechecked after every acquire (try or waited) against a fresh
+    /// clock, so no path dispatches a slot scheduled earlier than
+    /// `now - PERMIT_WAIT_MAX_LATENESS` (ADR-0008).
     async fn dispatch_due_requests(
         &self,
         next_request_time: &mut Instant,
@@ -219,6 +235,15 @@ impl LoadEngine {
             }
             match self.permits.clone().try_acquire_owned() {
                 Ok(permit) => {
+                    // A late wake can hand this branch a burst whose oldest
+                    // slots are already past the bound (the 1 s slip check
+                    // in `absorb_schedule_slip` does not resync them):
+                    // shed those before spawning anything (ADR-0008).
+                    now = Instant::now();
+                    self.shed_slots_past_bound(next_request_time, period, end_time, now);
+                    if *next_request_time > now || *next_request_time >= end_time {
+                        return;
+                    }
                     self.spawn_scheduled(*next_request_time, permit, cancel.clone());
                     match next_request_time.checked_add(period) {
                         Some(next) => *next_request_time = next,
@@ -229,13 +254,9 @@ impl LoadEngine {
                     }
                 }
                 Err(_) => {
-                    // A wait must never manufacture lateness past the slip
-                    // bound `absorb_schedule_slip` enforces between calls:
-                    // shed instead of dispatching ancient slots.
-                    if now.saturating_duration_since(*next_request_time) > MAX_SCHEDULE_SLIP {
-                        self.shed_slots_up_to(next_request_time, period, now, end_time);
-                        return;
-                    }
+                    // The timer bounds the park; the bound is then enforced
+                    // again after the acquire against a fresh clock, which
+                    // also covers a park the biased select resolves late.
                     let bound_deadline = next_request_time
                         .checked_add(PERMIT_WAIT_MAX_LATENESS)
                         .unwrap_or(end_time)
@@ -249,11 +270,17 @@ impl LoadEngine {
                             if *next_request_time >= end_time || cancel.is_cancelled() {
                                 return;
                             }
-                            if now.saturating_duration_since(*next_request_time) > MAX_SCHEDULE_SLIP
-                            {
-                                drop(permit);
-                                self.shed_slots_up_to(next_request_time, period, now, end_time);
-                                return;
+                            // Enforce the bound on this path too: the
+                            // biased select polls acquire before the
+                            // expiry sleep, so a scheduler stalled past
+                            // the deadline still lands here with a permit
+                            // for a past-bound slot. Shed those slots
+                            // arithmetically; dispatch only within bound.
+                            // The acquired permit is released unused when
+                            // no due slot remains within the bound.
+                            self.shed_slots_past_bound(next_request_time, period, end_time, now);
+                            if *next_request_time > now || *next_request_time >= end_time {
+                                continue;
                             }
                             self.spawn_scheduled(*next_request_time, permit, cancel.clone());
                             match next_request_time.checked_add(period) {
@@ -265,15 +292,13 @@ impl LoadEngine {
                             }
                         }
                         PermitWait::Expired => {
-                            // Shed only slots at/past the bound; younger
-                            // due slots may still dispatch this call.
-                            self.shed_slots_up_to(
-                                next_request_time,
-                                period,
-                                bound_deadline,
-                                end_time,
-                            );
+                            // Shed only slots past the bound at expiry;
+                            // younger due slots may still dispatch this
+                            // call. Overshoot past `bound_deadline` sheds
+                            // correspondingly more — the same rule the
+                            // acquire path enforces.
                             now = Instant::now();
+                            self.shed_slots_past_bound(next_request_time, period, end_time, now);
                         }
                         PermitWait::Cancelled => return,
                     }
@@ -296,6 +321,32 @@ impl LoadEngine {
             self.stats.record_scheduled_drops(count);
             *next_request_time = advance_by_slots(*next_request_time, period, count, end_time);
         }
+    }
+
+    /// Shed arithmetically every due slot scheduled earlier than
+    /// `now - PERMIT_WAIT_MAX_LATENESS` (ADR-0008).
+    ///
+    /// Called after every acquire — try or waited — and on wait expiry,
+    /// always against the caller's fresh `now`, so the bound holds even
+    /// when the scheduler was stalled past its timer deadline before it
+    /// could poll. Slots scheduled exactly at the cutoff are within the
+    /// bound (lateness equal to it, not past it) and stay dispatchable;
+    /// `due_slot_count` counts inclusively, hence the one-nanosecond
+    /// step back from the cutoff.
+    fn shed_slots_past_bound(
+        &self,
+        next_request_time: &mut Instant,
+        period: Duration,
+        end_time: Instant,
+        now: Instant,
+    ) {
+        let Some(cutoff) = now.checked_sub(PERMIT_WAIT_MAX_LATENESS) else {
+            return;
+        };
+        let Some(up_to) = cutoff.checked_sub(Duration::from_nanos(1)) else {
+            return;
+        };
+        self.shed_slots_up_to(next_request_time, period, up_to, end_time);
     }
 
     /// Park until a permit recycles, `deadline` passes, or the run is
