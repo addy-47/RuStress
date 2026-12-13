@@ -3,6 +3,7 @@
 pub mod app;
 pub mod banner;
 pub mod event;
+pub mod fuzzy;
 pub mod guard;
 pub mod theme;
 pub mod views;
