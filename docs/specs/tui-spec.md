@@ -28,6 +28,16 @@ The TUI is the observation surface: a configurator form (Runner view) and a live
 - **TU-9 (MUST)** Completion is checked every loop tick and every render, not only on stats frames: a finished controller always reaches `FINISHED`/`FAILED`. `Resize` marks the frame dirty.
 - **TU-10 (MUST)** Natural duration expiry moves the dashboard to `DRAINING` without cancelling: in-flight work completes. Only explicit stop/quit/signal cancels.
 
+### Interaction revamp (2026-12-13, ADR-backed by TUI-REVAMP-PLAN)
+
+- **TU-14 (MUST)** Every advertisable key action is defined once in a command registry (id, title, group, keybind, handler). Help text, status-bar hints, and the palette are generated from the registry; no view hand-writes key hints. Existing behaviours (TU-5/TU-6 keys) keep working through the registry.
+- **TU-15 (MUST)** `Ctrl+B` is the leader key: the next keypress is interpreted as a command chord (timeout ~2s, Esc cancels). Leader chords never fire while a text field has focus, except the palette/help openers `Ctrl+P` and `?` outside fields. Esc closes the top dialog if one is open; otherwise TU-6 quit applies.
+- **TU-16 (MUST)** Overlays are dialogs on a stack rendered over the current view: focus-trapped, Esc/back closes, click-outside closes, mouse wheel scrolls list dialogs. Dialogs never block the render/input loop (TU-4) and never delay signal drain (TU-2/TU-3).
+- **TU-17 (MUST)** `Ctrl+P` opens a fuzzy command palette over registry commands; `?` opens help listing every registered binding, filterable. Both are dialogs (TU-16), keyboard- and mouse-operable.
+- **TU-18 (MUST)** Mouse: form fields, tabs, dialog rows, and palette/help rows are clickable; wheel scrolls dialogs and dashboard panels. Mouse capture stays behind `TerminalGuard` (TU-1) with teardown order unchanged.
+- **TU-19 (MUST)** Themes are named token sets. Built-ins: `rustress` (default; logo ember/teal, transparent surfaces), `rustress-light`, `terminal` (ANSI 0–15 following the user palette), `mono` (`NO_COLOR`). Selection precedence: in-app picker choice (persisted) > `RUSTRESS_THEME` > config > `COLORFGBG` light/dark sibling > default. Tokens per `DESIGN.md`; no color literals outside theme definitions.
+- **TU-20 (MUST)** A status bar is always visible: contextual key hints generated from the registry, current theme name, and run/measurement-valid state. INVALID is conveyed by text label, never color alone.
+
 ### Configuration honesty
 
 - **TU-11 (MUST)** `get_config()` preserves values the form cannot edit (timeout, max concurrency, pool settings, out_prefix) from the configuration the TUI was launched with. Form-editable fields come from the form; invalid numeric input is reported in the status line, never silently replaced.
@@ -47,4 +57,4 @@ The TUI is the observation surface: a configurator form (Runner view) and a live
 ## Open questions
 
 - Real-time steering of a running load.
-- Visual redesign (Phase 2; Phase 1 changed mechanics and honesty only).
+- Visual redesign sequencing and library choices (see `.scratch/production-013/TUI-REVAMP-PLAN.md`); interaction spec TU-14..TU-20 governs.
