@@ -3,13 +3,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use reqwest::header::HeaderName;
 use tui_input::backend::crossterm::EventHandler;
 use tui_input::{Input, InputRequest};
 use tui_textarea::TextArea;
 
-use super::helpers::{horizontal_chunks, vertical_chunks};
+use super::helpers::{horizontal_chunks, render_surface_panel, vertical_chunks};
 use crate::collections::Collection;
 use crate::core::config::{Config, Mode, Stage};
 use crate::core::error::ConfigError;
@@ -51,13 +51,7 @@ impl FormField {
                     "Target RPS"
                 }
             }
-            FormField::Duration => {
-                if load_mode == "users" {
-                    "Duration (s)"
-                } else {
-                    "Steady (s)"
-                }
-            }
+            FormField::Duration => "Duration (s)",
             FormField::RampUp => "Ramp Up (s)",
             FormField::RampDown => "Ramp Down (s)",
             FormField::ThinkTime => "Think Time (ms)",
@@ -73,18 +67,19 @@ impl FormField {
             FormField::LoadMode => "Press Space to switch between Open-Loop and Closed-Loop",
             FormField::Target => "Target arrival rate (RPS) or concurrent virtual users (VUs)",
             FormField::Duration => "Steady-state duration in seconds",
-            FormField::RampUp => "Linear ramp-up duration before steady state (Open-Loop only)",
-            FormField::RampDown => "Linear cool-down duration after steady state (Open-Loop only)",
+            FormField::RampUp => "Linear ramp-up duration before steady state (RPS and VUs)",
+            FormField::RampDown => "Linear cool-down duration after steady state (RPS and VUs)",
             FormField::ThinkTime => "Pause between requests per virtual user (Closed-Loop only)",
         }
     }
 }
 
-/// Honest visibility: Open-Loop (RPS) ramps; Closed-Loop (VUs) has think time
-/// and does NOT ramp VUs today, so non-effective knobs are hidden.
+/// Honest visibility: both Open-Loop (RPS) and Closed-Loop (VUs) support
+/// RampUp and RampDown (`runner/engine.rs` `user_spawn_interval` and
+/// `runner/ramp.rs` `current_users`). ThinkTime applies to Closed-Loop only.
 fn is_field_visible(field: FormField, load_mode: &str) -> bool {
     if load_mode == "users" {
-        !matches!(field, FormField::RampUp | FormField::RampDown)
+        true
     } else {
         field != FormField::ThinkTime
     }
@@ -180,6 +175,7 @@ pub enum FocusPane {
 pub enum ToolbarHit {
     Collections,
     Schedule,
+    Run,
 }
 
 /// Which cell of a stage row owns text input.
@@ -388,8 +384,9 @@ impl StageEditor {
 
 /// Build a multi-row Unicode block profile chart for the current schedule.
 /// Returns `rows` strings of equal display width `cols` (top row first).
+/// Both Open-Loop (RPS) and Closed-Loop (VUs) honor ramp-up and ramp-down.
 pub fn schedule_chart_rows(
-    load_mode: &str,
+    _load_mode: &str,
     ramp_up: u64,
     steady: u64,
     ramp_down: u64,
@@ -397,23 +394,25 @@ pub fn schedule_chart_rows(
     cols: usize,
 ) -> Vec<String> {
     let w = cols.max(6);
+    let total_u64 = ramp_up
+        .saturating_add(steady)
+        .saturating_add(ramp_down)
+        .max(1);
+    let total = total_u64 as f64;
+    let ramp_up_end = ramp_up as f64;
+    let steady_end = ramp_up.saturating_add(steady) as f64;
     let heights: Vec<f64> = (0..w)
         .map(|i| {
-            if load_mode == "users" {
+            let t = ((i as f64 + 0.5) / w as f64) * total;
+            if ramp_up > 0 && t < ramp_up_end {
+                (t / ramp_up_end).clamp(0.05, 1.0)
+            } else if t < steady_end {
                 1.0
+            } else if ramp_down > 0 {
+                let rem = total - t;
+                (rem / ramp_down as f64).clamp(0.05, 1.0)
             } else {
-                let total = (ramp_up + steady + ramp_down).max(1) as f64;
-                let t = ((i as f64 + 0.5) / w as f64) * total;
-                if ramp_up > 0 && t < ramp_up as f64 {
-                    (t / ramp_up as f64).clamp(0.05, 1.0)
-                } else if t < (ramp_up + steady) as f64 {
-                    1.0
-                } else if ramp_down > 0 {
-                    let rem = total - t;
-                    (rem / ramp_down as f64).clamp(0.05, 1.0)
-                } else {
-                    1.0
-                }
+                1.0
             }
         })
         .collect();
@@ -492,9 +491,10 @@ fn estimate_requests_text(
     ramp_down: u64,
 ) -> String {
     if load_mode == "users" {
-        format!("OK: {steady}s closed-loop run, {target} VUs")
+        let total = ramp_up.saturating_add(steady).saturating_add(ramp_down);
+        format!("OK: {total}s closed-loop run, {target} VUs")
     } else {
-        let total = ramp_up + steady + ramp_down;
+        let total = ramp_up.saturating_add(steady).saturating_add(ramp_down);
         let est = ((ramp_up as f64 * 0.5 + steady as f64 + ramp_down as f64 * 0.5) * target as f64)
             .round() as u64;
         let s = est.to_string();
@@ -602,6 +602,8 @@ pub struct RunnerView {
     pub curl_cancel_rect: Rect,
     /// A transient status line produced inside the view, drained by `App`.
     pub toast: Option<String>,
+    /// Set when the operator clicks `[▶ Run]`, drained by `App`.
+    pub run_requested: bool,
 }
 
 /// Split preserving a trailing empty line (`"a\n"` -> `["a", ""]`).
@@ -688,6 +690,7 @@ impl RunnerView {
             radio_rects: Vec::new(),
             curl_cancel_rect: Rect::default(),
             toast: None,
+            run_requested: false,
         }
     }
 
@@ -913,10 +916,40 @@ impl RunnerView {
 
     /// True while an inline prompt or row edit owns Esc.
     pub fn inline_edit_open(&self) -> bool {
-        self.collections.prompt.is_some()
+        self.collections.has_overlay()
             || self.headers.editing
             || self.headers.picker.is_some()
             || self.stages.editing
+    }
+
+    /// True while a text input owns printable keys (so `?` stays literal inside
+    /// URL/Body/header inputs, but opens Quick Guide on non-text Setup controls).
+    pub fn text_field_focused(&self) -> bool {
+        if self.curl_prompt.is_some() {
+            return true;
+        }
+        if self.collections_focused {
+            return self.collections.prompt.is_some();
+        }
+        if self.stages_focused {
+            return self.stages.editing;
+        }
+        match self.focused_field_kind() {
+            FormField::Method | FormField::LoadMode => false,
+            FormField::Headers => self.headers.editing,
+            FormField::Url
+            | FormField::Body
+            | FormField::Target
+            | FormField::Duration
+            | FormField::RampUp
+            | FormField::RampDown
+            | FormField::ThinkTime => true,
+        }
+    }
+
+    /// Drain a `[▶ Run]` button click request for `App`.
+    pub fn take_run_request(&mut self) -> bool {
+        std::mem::take(&mut self.run_requested)
     }
 
     /// Drain a status message produced inside the view.
@@ -1430,6 +1463,7 @@ impl RunnerView {
                 match hit {
                     ToolbarHit::Collections => self.toggle_collections(),
                     ToolbarHit::Schedule => self.toggle_schedule(),
+                    ToolbarHit::Run => self.run_requested = true,
                 }
                 return;
             }
@@ -1680,16 +1714,19 @@ impl RunnerView {
             self.collections.hits.clear();
             self.stages.hits.clear();
             self.curl_cancel_rect = Rect::default();
-            let block = Block::default()
-                .title(" Setup ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border))
-                .style(Style::default().bg(theme.surface));
+            let inner = render_surface_panel(
+                frame,
+                area,
+                Span::styled(" Setup ", theme.title_style().bg(theme.bg)),
+                ratatui::layout::Alignment::Left,
+                Style::default().fg(theme.border),
+                ratatui::widgets::Padding::horizontal(1),
+                theme,
+            );
             frame.render_widget(
                 Paragraph::new("Terminal too small - resize to at least 70x16")
-                    .style(Style::default().fg(theme.text).bg(theme.surface))
-                    .block(block),
-                area,
+                    .style(Style::default().fg(theme.text).bg(theme.surface)),
+                inner,
             );
             return;
         }
@@ -1759,43 +1796,189 @@ impl RunnerView {
             None
         };
 
-        let panel_pad = if spacious {
+        let panel_pad = if area.width >= 120 && area.height >= 34 {
             ratatui::widgets::Padding::new(2, 2, 1, 1)
         } else {
             ratatui::widgets::Padding::horizontal(1)
         };
         let field_gap: u16 = if spacious { 1 } else { 0 };
-        let lm_h = if spacious { 7 } else { 5 };
-        let left_rows = vertical_chunks(mid, vec![Constraint::Min(8), Constraint::Length(lm_h)]);
 
         let active = self.active_pane();
         let spec_focused = active == FocusPane::Spec;
         let surface_style = Style::default().bg(theme.surface).fg(theme.text);
         let focused_kind = self.focused_field_kind();
 
-        // ── Request Spec ──
-        let req_block = Block::default()
-            .title(Span::styled(
+        // ── Request (full mid height; Load Model sits in top inline Run strip) ──
+        let req_inner = render_surface_panel(
+            frame,
+            mid,
+            Span::styled(
                 if spec_focused {
-                    "▶ REQUEST SPEC "
+                    "▶ REQUEST "
                 } else {
-                    " REQUEST SPEC "
+                    " REQUEST "
                 },
-                theme.title_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_style(if spec_focused {
+                theme.title_style().bg(theme.bg),
+            ),
+            ratatui::layout::Alignment::Left,
+            if spec_focused {
                 theme.focused_border_style()
             } else {
                 theme.border_style()
-            })
-            .style(surface_style)
-            .padding(panel_pad);
-        let req_inner = req_block.inner(left_rows[0]);
-        frame.render_widget(req_block, left_rows[0]);
-        fill_rect(frame, req_inner, surface_style);
+            },
+            panel_pad,
+            theme,
+        );
         if req_inner.height > 0 && req_inner.width > 0 {
             let mut cur_y = req_inner.y;
+
+            // Top inline Run strip: RPS/VUs radios + Target + Duration (s) + [▶ Run]
+            let lm_focused = !self.collections_focused
+                && !self.stages_focused
+                && focused_kind == FormField::LoadMode;
+            let is_rps = self.load_mode == "rps";
+            let rps_label = if is_rps { "(*) RPS" } else { "( ) RPS" };
+            let vu_label = if is_rps { "( ) VUs" } else { "(*) VUs" };
+            let run_label = "[▶ Run]";
+            let target_lbl = if is_rps { "RPS:" } else { "VUs:" };
+            let target_txt = format!(" {target_lbl} {} ", self.inputs[5].1.value());
+            let dur_txt = format!(" Duration (s): {} ", self.inputs[6].1.value());
+
+            let strip_rect = Rect {
+                x: req_inner.x,
+                y: cur_y,
+                width: req_inner.width,
+                height: 1,
+            };
+            let mut sx = strip_rect.x;
+            let max_x = strip_rect.x + strip_rect.width;
+            let mut strip_spans: Vec<Span> = Vec::new();
+            let marker = if lm_focused { "> " } else { "  " };
+            strip_spans.push(Span::styled(marker, Style::default().fg(theme.primary)));
+            sx = sx.saturating_add(2);
+
+            let radio_style = |selected: bool| {
+                if selected {
+                    Style::default()
+                        .fg(theme.secondary)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.subtle).bg(theme.surface)
+                }
+            };
+            let rps_w = rps_label.chars().count() as u16;
+            if sx + rps_w <= max_x {
+                strip_spans.push(Span::styled(rps_label, radio_style(is_rps)));
+                self.radio_rects.push((
+                    "rps",
+                    Rect {
+                        x: sx,
+                        y: cur_y,
+                        width: rps_w,
+                        height: 1,
+                    },
+                ));
+                sx += rps_w;
+                if sx < max_x {
+                    strip_spans.push(Span::raw(" "));
+                    sx += 1;
+                }
+            }
+            let vu_w = vu_label.chars().count() as u16;
+            if sx + vu_w <= max_x {
+                strip_spans.push(Span::styled(vu_label, radio_style(!is_rps)));
+                self.radio_rects.push((
+                    "users",
+                    Rect {
+                        x: sx,
+                        y: cur_y,
+                        width: vu_w,
+                        height: 1,
+                    },
+                ));
+                sx += vu_w;
+                if sx < max_x {
+                    strip_spans.push(Span::raw(" "));
+                    sx += 1;
+                }
+            }
+            self.field_rects.push((
+                FormField::LoadMode,
+                Rect {
+                    x: strip_rect.x,
+                    y: cur_y,
+                    width: sx.saturating_sub(strip_rect.x),
+                    height: 1,
+                },
+            ));
+
+            let run_w = run_label.chars().count() as u16;
+            let run_x = max_x.saturating_sub(run_w);
+
+            let target_w = target_txt.chars().count() as u16;
+            if sx + target_w < run_x {
+                let target_style = if focused_kind == FormField::Target {
+                    theme.focused_field_style()
+                } else {
+                    Style::default().fg(theme.text).bg(theme.highlight)
+                };
+                strip_spans.push(Span::styled(target_txt, target_style));
+                self.field_rects.push((
+                    FormField::Target,
+                    Rect {
+                        x: sx,
+                        y: cur_y,
+                        width: target_w,
+                        height: 1,
+                    },
+                ));
+                sx += target_w;
+                if sx < run_x {
+                    strip_spans.push(Span::raw(" "));
+                    sx += 1;
+                }
+            }
+            let dur_w = dur_txt.chars().count() as u16;
+            if sx + dur_w < run_x {
+                let dur_style = if focused_kind == FormField::Duration {
+                    theme.focused_field_style()
+                } else {
+                    Style::default().fg(theme.text).bg(theme.highlight)
+                };
+                strip_spans.push(Span::styled(dur_txt, dur_style));
+                self.field_rects.push((
+                    FormField::Duration,
+                    Rect {
+                        x: sx,
+                        y: cur_y,
+                        width: dur_w,
+                        height: 1,
+                    },
+                ));
+                sx += dur_w;
+            }
+            let gap = run_x.saturating_sub(sx);
+            if gap > 0 {
+                strip_spans.push(Span::raw(" ".repeat(gap as usize)));
+            }
+            if run_w <= strip_rect.width {
+                strip_spans.push(Span::styled(run_label, theme.tab_active_style()));
+                self.toolbar_rects.push((
+                    ToolbarHit::Run,
+                    Rect {
+                        x: run_x,
+                        y: cur_y,
+                        width: run_w,
+                        height: 1,
+                    },
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(strip_spans)).style(surface_style),
+                strip_rect,
+            );
+            cur_y += 1 + field_gap;
 
             // URL row (full inner width)
             let url_focused = focused_kind == FormField::Url && !self.collections_focused;
@@ -1978,6 +2161,34 @@ impl RunnerView {
                 Block::default().style(Style::default().bg(theme.highlight).fg(theme.text)),
             );
             frame.render_widget(&self.body_text, editor_rect);
+            let body_is_empty =
+                self.body_text.lines().len() == 1 && self.body_text.lines()[0].is_empty();
+            if body_is_empty && editor_rect.width > 4 && editor_rect.height > 0 {
+                let full_ph = r#"{"id":"{{ uuid() }}","n":{{ random_int(1,100) }}} or @file.json"#;
+                let short_ph = r#"{"id":"{{ uuid() }}"} or @file.json"#;
+                let placeholder = if editor_rect.width as usize >= full_ph.len() {
+                    full_ph
+                } else {
+                    short_ph
+                };
+                let shown: String = placeholder
+                    .chars()
+                    .take(editor_rect.width as usize)
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        shown,
+                        Style::default().fg(theme.subtle).bg(theme.highlight),
+                    )))
+                    .style(Style::default().bg(theme.highlight)),
+                    Rect {
+                        x: editor_rect.x,
+                        y: editor_rect.y,
+                        width: editor_rect.width,
+                        height: 1,
+                    },
+                );
+            }
             if body_focused {
                 let (cursor_row, cursor_col) = self.body_text.cursor();
                 let row = (cursor_row as u16).min(editor_rect.height.saturating_sub(1));
@@ -1986,9 +2197,6 @@ impl RunnerView {
             }
             self.field_rects.push((FormField::Body, body_label_rect));
         }
-
-        // ── Load Model ──
-        self.render_load_model(frame, left_rows[1], theme, panel_pad);
 
         // ── Right drawer: Traffic Schedule ──
         if let Some(rect) = sched_area {
@@ -2090,17 +2298,18 @@ impl RunnerView {
         } else {
             theme.title_style()
         };
-        let info_block = Block::default()
-            .title(Span::styled(title, info_title_style))
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .padding(ratatui::widgets::Padding::new(2, 2, 0, 0))
-            .style(surface_style);
-        frame.render_widget(
-            Paragraph::new(status_lines)
-                .style(surface_style)
-                .block(info_block),
+        let info_inner = render_surface_panel(
+            frame,
             rows[4],
+            Span::styled(title, info_title_style.bg(theme.bg)),
+            ratatui::layout::Alignment::Left,
+            border_style,
+            ratatui::widgets::Padding::new(2, 2, 0, 0),
+            theme,
+        );
+        frame.render_widget(
+            Paragraph::new(status_lines).style(surface_style),
+            info_inner,
         );
     }
 
@@ -2249,100 +2458,6 @@ impl RunnerView {
         frame.set_cursor_position((x.min(area.x + area.width.saturating_sub(4)), area.y));
     }
 
-    /// LOAD MODEL panel with clickable radio rows and word-aware clipping.
-    fn render_load_model(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        theme: &Theme,
-        panel_pad: ratatui::widgets::Padding,
-    ) {
-        let focused = !self.collections_focused
-            && !self.stages_focused
-            && self.focused_field_kind() == FormField::LoadMode;
-        let block = Block::default()
-            .title(Span::styled(" LOAD MODEL ", theme.title_style()))
-            .borders(Borders::ALL)
-            .border_style(if focused {
-                theme.focused_border_style()
-            } else {
-                theme.border_style()
-            })
-            .style(Style::default().bg(theme.surface).fg(theme.text))
-            .padding(panel_pad);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.height == 0 || inner.width == 0 {
-            return;
-        }
-        fill_rect(frame, inner, Style::default().bg(theme.surface));
-
-        let is_rps = self.load_mode == "rps";
-        let avail = inner.width as usize;
-        let budget = inner.height as usize;
-        let mut lines: Vec<Line> = Vec::new();
-        let rows = [
-            (
-                "rps",
-                if is_rps { "(*)" } else { "( )" },
-                " RPS (Open-Loop)  ",
-                "Fixed rate, ignores latency.",
-                "no latency",
-            ),
-            (
-                "users",
-                if is_rps { "( )" } else { "(*)" },
-                " VUs (Closed-Loop) ",
-                "Fixed users with think time.",
-                "think time",
-            ),
-        ];
-        for (mode, radio, label, full, short) in rows {
-            let remaining = budget.saturating_sub(lines.len());
-            if remaining == 0 {
-                break;
-            }
-            let marker = format!("{radio}{label}");
-            let row_lines = radio_lines(avail, remaining, &marker, full, short);
-            let height = row_lines.len() as u16;
-            let style = if (mode == "rps") == is_rps {
-                Style::default()
-                    .fg(theme.secondary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                theme.subtle_style()
-            };
-            let y = inner.y + lines.len() as u16;
-            for text in row_lines {
-                lines.push(Line::from(Span::styled(text, style)));
-            }
-            self.radio_rects.push((
-                mode,
-                Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height,
-                },
-            ));
-        }
-        if lines.len() < budget {
-            lines.push(Line::from(Span::styled(
-                if focused {
-                    "Space toggles load mode"
-                } else {
-                    "Click a row or press Space"
-                },
-                theme.subtle_style(),
-            )));
-        }
-        frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(theme.surface)),
-            inner,
-        );
-        self.field_rects.push((FormField::LoadMode, inner));
-    }
-
     /// Right Traffic Schedule drawer: presets or the stage editor, fields,
     /// and the ASCII traffic profile.
     fn render_schedule(
@@ -2354,31 +2469,31 @@ impl RunnerView {
         panel_pad: ratatui::widgets::Padding,
     ) {
         let focused = self.active_pane() == FocusPane::Schedule;
-        let block = Block::default()
-            .title(Span::styled(
+        let inner = render_surface_panel(
+            frame,
+            area,
+            Span::styled(
                 if focused {
                     "▶ TRAFFIC SCHEDULE "
                 } else {
                     " TRAFFIC SCHEDULE "
                 },
-                theme.title_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_style(if focused {
+                theme.title_style().bg(theme.bg),
+            ),
+            ratatui::layout::Alignment::Left,
+            if focused {
                 theme.focused_border_style()
             } else {
                 theme.border_style()
-            })
-            .style(Style::default().bg(theme.surface).fg(theme.text))
-            .padding(panel_pad);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+            },
+            panel_pad,
+            theme,
+        );
         if inner.height == 0 || inner.width == 0 {
             return;
         }
 
         let surface = Style::default().bg(theme.surface).fg(theme.text);
-        fill_rect(frame, inner, surface);
         let is_rps = self.load_mode == "rps";
         let stages_active = self.stages_active();
         let mut y = inner.y;
@@ -2763,14 +2878,6 @@ impl RunnerView {
     }
 }
 
-/// Paint a rect with an opaque style before content, so no cell keeps a
-/// neighbouring widget's background.
-fn fill_rect(frame: &mut Frame<'_>, area: Rect, style: Style) {
-    if area.width > 0 && area.height > 0 {
-        frame.render_widget(Block::default().style(style), area);
-    }
-}
-
 /// Cut `text` at a word boundary, marking the cut with an ellipsis.
 /// Returns the text unchanged when it already fits.
 fn clip_words(text: &str, width: usize) -> String {
@@ -2797,37 +2904,6 @@ fn clip_words(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// Word-aware LOAD MODEL description: the full text, then the short text,
-/// then a wrapped description - never a mid-word clip like "think tim".
-fn radio_lines(avail: usize, budget: usize, marker: &str, full: &str, short: &str) -> Vec<String> {
-    let full_line = format!("{marker} {full}");
-    if full_line.chars().count() <= avail {
-        return vec![full_line];
-    }
-    let short_line = format!("{marker} {short}");
-    if short_line.chars().count() <= avail || budget < 2 {
-        return vec![short_line];
-    }
-    let mut lines = vec![marker.to_string()];
-    let mut current = String::new();
-    for word in full.split_whitespace() {
-        if current.is_empty() {
-            current.push_str(word);
-        } else if current.chars().count() + 1 + word.chars().count() <= avail {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            lines.push(current);
-            current = word.to_string();
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines.truncate(budget);
-    lines
 }
 
 fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
@@ -2999,16 +3075,27 @@ mod tests {
     }
 
     #[test]
-    fn closed_loop_hides_ramps_and_open_loop_hides_think_time() {
+    fn users_mode_exposes_ramps_and_schedule_chart_reflects_them() {
         let rps_fields = visible_fields("rps");
         assert!(rps_fields.contains(&FormField::RampUp));
         assert!(rps_fields.contains(&FormField::RampDown));
         assert!(!rps_fields.contains(&FormField::ThinkTime));
 
         let vu_fields = visible_fields("users");
-        assert!(!vu_fields.contains(&FormField::RampUp));
-        assert!(!vu_fields.contains(&FormField::RampDown));
+        assert!(vu_fields.contains(&FormField::RampUp));
+        assert!(vu_fields.contains(&FormField::RampDown));
         assert!(vu_fields.contains(&FormField::ThinkTime));
+
+        // Users-mode chart reflects ramp-up/down curve identically to RPS mode.
+        let vu_chart = schedule_chart_rows("users", 10, 20, 10, 4, 24);
+        let rps_chart = schedule_chart_rows("rps", 10, 20, 10, 4, 24);
+        assert_eq!(vu_chart, rps_chart);
+        // Flat curve would put '█' in column 0 of row 0; ramped curve starts low.
+        assert_ne!(
+            vu_chart[0].chars().next(),
+            Some('█'),
+            "ramped users curve must not be flat: {vu_chart:?}"
+        );
     }
 
     #[test]
@@ -3218,8 +3305,16 @@ mod tests {
             view.collections = CollectionsPane::new(None);
             let text = render_text(&mut view, width, height);
             assert!(
-                text.contains("think time"),
-                "{width}x{height}: the VUs description was clipped mid-word:\n{text}"
+                text.contains("(*) RPS") && text.contains("( ) VUs"),
+                "{width}x{height}: inline load model radios clipped:\n{text}"
+            );
+            assert!(
+                text.contains("Duration (s):") && text.contains("[▶ Run]"),
+                "{width}x{height}: inline Duration (s) or [▶ Run] clipped:\n{text}"
+            );
+            assert!(
+                text.contains("@file.json"),
+                "{width}x{height}: Body placeholder clipped mid-word:\n{text}"
             );
         }
     }

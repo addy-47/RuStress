@@ -5,7 +5,7 @@
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -72,6 +72,10 @@ pub struct DialogState {
     pub is_theme_picker: bool,
     /// True for the help dialog (browse-only: never executes).
     pub is_help: bool,
+    /// Quick Guide expandable Advanced playbook (collapsed by default).
+    pub show_advanced: bool,
+    /// Hit rect for the `[▸ Advanced: Templates & Scripts]` toggle in Quick Guide.
+    pub advanced_toggle_rect: Rect,
 }
 
 impl DialogState {
@@ -87,6 +91,8 @@ impl DialogState {
             is_palette: false,
             is_theme_picker: false,
             is_help: false,
+            show_advanced: false,
+            advanced_toggle_rect: Rect::default(),
         }
     }
 
@@ -241,7 +247,18 @@ impl DialogState {
                 }
                 DialogOutcome::None
             }
-            KeyCode::Enter => self.activate_selected(),
+            KeyCode::Enter => {
+                if self.is_help {
+                    self.show_advanced = !self.show_advanced;
+                    DialogOutcome::None
+                } else {
+                    self.activate_selected()
+                }
+            }
+            KeyCode::Char(' ') if self.is_help => {
+                self.show_advanced = !self.show_advanced;
+                DialogOutcome::None
+            }
             KeyCode::Backspace => {
                 self.query.pop();
                 self.selected = 0;
@@ -281,6 +298,10 @@ impl DialogState {
                 if !contains(self.area, mouse.column, mouse.row) {
                     return DialogOutcome::Close;
                 }
+                if self.is_help && contains(self.advanced_toggle_rect, mouse.column, mouse.row) {
+                    self.show_advanced = !self.show_advanced;
+                    return DialogOutcome::None;
+                }
                 for (row, rect) in self.row_rects.iter().enumerate() {
                     if contains(*rect, mouse.column, mouse.row) {
                         self.selected = self.scroll + row;
@@ -309,6 +330,7 @@ impl DialogState {
         self.clamp_selection();
         let popup = centered_rect(area, 70, 60);
         self.area = popup;
+        dim_backdrop(frame, area, popup, theme);
         frame.render_widget(Clear, popup);
         frame.render_widget(
             Block::default().style(Style::default().bg(theme.surface)),
@@ -425,6 +447,8 @@ impl DialogState {
         };
         self.area = popup;
         self.row_rects.clear();
+        self.advanced_toggle_rect = Rect::default();
+        dim_backdrop(frame, area, popup, theme);
         frame.render_widget(Clear, popup);
 
         let outer = Block::default()
@@ -435,7 +459,12 @@ impl DialogState {
         let inner = outer.inner(popup);
         frame.render_widget(outer, popup);
 
-        let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        let rows = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
 
         let quick_start = vec![
             Line::from(Span::styled("QUICK START", theme.title_style())),
@@ -512,7 +541,81 @@ impl DialogState {
         }
 
         let card_style = Style::default().bg(theme.surface).fg(theme.text);
-        if rows[0].width >= 90 {
+        let advanced_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    "{{ uuid() }}                ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Random UUID v4 per request"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "{{ random_int(1, 100) }}    ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Random integer in inclusive range"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "{{ random_choice(\"a\",\"b\") }}",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Pick one literal value per request"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "@path/to/file.json          ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Load request body from file"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "cURL paste                  ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Paste `curl ...` in Setup (outside Body)"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "--stage <dur>:<target>      ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Multi-stage RPS ramp profile"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "--command <shell>           ",
+                    Style::default().fg(theme.primary),
+                ),
+                Span::raw("Run a target shell command under load"),
+            ]),
+        ];
+
+        if self.show_advanced {
+            let mut adv = vec![
+                Line::from(Span::styled(
+                    "ADVANCED: TEMPLATES & SCRIPTS",
+                    theme.title_style(),
+                )),
+                Line::from(""),
+            ];
+            adv.extend(advanced_lines);
+            let visible = rows[0].height as usize;
+            let max_scroll = adv.len().saturating_sub(visible);
+            self.scroll = self.scroll.min(max_scroll);
+            let shown: Vec<Line> = adv.into_iter().skip(self.scroll).collect();
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.border_style())
+                .padding(ratatui::widgets::Padding::horizontal(1))
+                .style(card_style);
+            frame.render_widget(
+                Paragraph::new(shown).style(card_style).block(block),
+                rows[0],
+            );
+        } else if rows[0].width >= 90 {
             self.scroll = 0;
             let cols = Layout::horizontal([
                 Constraint::Percentage(32),
@@ -528,6 +631,7 @@ impl DialogState {
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .border_style(theme.border_style())
+                    .padding(ratatui::widgets::Padding::horizontal(1))
                     .style(card_style);
                 frame.render_widget(Paragraph::new(lines).style(card_style).block(block), rect);
             }
@@ -548,16 +652,35 @@ impl DialogState {
             frame.render_widget(Paragraph::new(shown).style(card_style), rows[0]);
         }
 
-        let footer = if rows[0].width >= 90 {
-            "Press Esc or click outside to close · Ctrl+C quits"
+        let adv_label = if self.show_advanced {
+            "[▾ Advanced: Templates & Scripts]"
         } else {
-            "Up/Down scroll · Esc close · Ctrl+C quits"
+            "[▸ Advanced: Templates & Scripts]"
+        };
+        self.advanced_toggle_rect = rows[1];
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                adv_label,
+                Style::default()
+                    .fg(theme.secondary)
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().bg(theme.surface)),
+            rows[1],
+        );
+
+        let footer = if rows[0].width >= 90 {
+            "Enter/Space/Click toggles Advanced · Esc closes · Ctrl+C quits"
+        } else {
+            "Up/Down scroll · Enter Advanced · Esc close · Ctrl+C quits"
         };
         frame.render_widget(
             Paragraph::new(footer)
                 .alignment(ratatui::layout::Alignment::Center)
                 .style(theme.subtle_style().bg(theme.surface)),
-            rows[1],
+            rows[2],
         );
     }
 }
@@ -617,6 +740,27 @@ fn contains(rect: Rect, column: u16, row: u16) -> bool {
         && column < rect.x.saturating_add(rect.width)
         && row >= rect.y
         && row < rect.y.saturating_add(rect.height)
+}
+
+/// Dim every rendered cell in `area` outside `exclude` using `Modifier::DIM`
+/// plus a ~50% RGB blend toward `theme.bg` on truecolor themes (TU-16).
+pub fn dim_backdrop(frame: &mut Frame<'_>, area: Rect, exclude: Rect, theme: &Theme) {
+    let buf = frame.buffer_mut();
+    let clamped = area.intersection(*buf.area());
+    for y in clamped.y..clamped.y.saturating_add(clamped.height) {
+        for x in clamped.x..clamped.x.saturating_add(clamped.width) {
+            if contains(exclude, x, y) {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                let fg = theme.dim_toward_bg(cell.fg);
+                let bg = theme.dim_toward_bg(cell.bg);
+                cell.set_fg(fg);
+                cell.set_bg(bg);
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
 }
 
 /// Centered rect at the given percent of `area` (Clear + popup pattern).
@@ -813,5 +957,61 @@ mod tests {
         };
         assert_eq!(dialog.handle_mouse(wheel), DialogOutcome::None);
         assert_eq!(dialog.selected, 1);
+    }
+
+    #[test]
+    fn dialog_dims_backdrop_and_help_includes_advanced_section() {
+        let mut dialog = DialogState::help();
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(
+                    Paragraph::new("BG").style(Style::default().fg(theme.text).bg(theme.surface)),
+                    area,
+                );
+                dialog.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let corner = buf.cell((0, 0)).expect("corner cell");
+        assert!(
+            corner.modifier.contains(Modifier::DIM),
+            "cells outside dialog.area must carry Modifier::DIM"
+        );
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("[▸ Advanced: Templates & Scripts]"),
+            "Quick Guide must show collapsed Advanced toggle: {text}"
+        );
+        assert!(
+            !text.contains("{{ uuid() }}"),
+            "Advanced playbook must be collapsed by default"
+        );
+
+        // Enter toggles Advanced open.
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert!(dialog.show_advanced);
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                dialog.render(frame, area, &theme);
+            })
+            .expect("draw expanded");
+        let expanded: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(expanded.contains("{{ uuid() }}"), "{expanded}");
+        assert!(expanded.contains("random_int(1, 100)"), "{expanded}");
+        assert!(expanded.contains("random_choice"), "{expanded}");
+        assert!(expanded.contains("@path/to/file.json"), "{expanded}");
+        assert!(expanded.contains("--stage"), "{expanded}");
+        assert!(expanded.contains("--command"), "{expanded}");
     }
 }

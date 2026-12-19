@@ -130,10 +130,13 @@ impl App {
         }
     }
 
-    /// True while a text field owns printable input (TU-15): the runner
-    /// form always focuses a field, and an open dialog owns its filter.
+    /// True while a text field owns printable input (TU-15): runner text
+    /// inputs (not Method/LoadMode/unprompted Collections), History filter,
+    /// and open dialogs.
     pub fn text_field_focused(&self) -> bool {
-        self.dialogs.is_open() || self.view == AppView::Runner
+        self.dialogs.is_open()
+            || (self.view == AppView::Runner && self.runner_view.text_field_focused())
+            || (self.view == AppView::History && self.history_view.filter_active)
     }
 
     fn expire_leader(&mut self) {
@@ -348,7 +351,11 @@ impl App {
             space_toggles: self.runner_view.space_toggles(),
             no_color: self.no_color_active(),
             text_field_focused: self.text_field_focused(),
-            inline_edit_open: self.runner_view.inline_edit_open(),
+            inline_edit_open: match self.view {
+                AppView::Runner => self.runner_view.inline_edit_open(),
+                AppView::History => self.history_view.has_overlay(),
+                AppView::Dashboard => false,
+            },
         }
     }
 
@@ -567,14 +574,80 @@ impl App {
         match self.view {
             AppView::Runner => {
                 self.runner_view.handle_mouse(mouse);
+                if self.runner_view.take_run_request() {
+                    self.try_start_run();
+                }
                 if let Some(message) = self.runner_view.take_toast() {
                     self.set_toast(message);
                 }
             }
-            AppView::Dashboard => self.dash_view.handle_mouse(mouse),
-            AppView::History => self.history_view.handle_mouse(mouse),
+            AppView::Dashboard => {
+                if mouse.kind
+                    == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    && self.dash_view.export_hit(mouse.column, mouse.row)
+                {
+                    let msg = self.export_dashboard_summary();
+                    self.set_toast(msg);
+                } else {
+                    self.dash_view.handle_mouse(mouse);
+                }
+            }
+            AppView::History => match self.history_view.handle_mouse(mouse) {
+                HistoryAction::ReloadConfig(id) => {
+                    if let Some(entry) = self
+                        .history_view
+                        .entries
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned()
+                    {
+                        let cfg = entry.to_config(&self.runner_view.base_config);
+                        self.runner_view.apply_config(cfg);
+                        self.view = AppView::Runner;
+                        self.status_msg = None;
+                    }
+                }
+                HistoryAction::Notice(msg) => {
+                    self.history_view.notice = Some(msg.clone());
+                    self.set_toast(msg);
+                }
+                HistoryAction::None => {}
+            },
         }
         false
+    }
+
+    /// Export the current/latest dashboard run summary JSON via `HistoryStore::export_entry`
+    /// (stripping embedded URL userinfo).
+    pub fn export_dashboard_summary(&self) -> String {
+        if !self.dash_view.has_exportable_data() {
+            return "no run data to export".to_string();
+        }
+        let cfg = self
+            .last_run_config
+            .as_ref()
+            .unwrap_or(&self.runner_view.base_config);
+        let entry = HistoryEntry::from_run(cfg, &self.dash_view.stats).with_sparklines(
+            &self.dash_view.latency_history.rps,
+            &self.dash_view.latency_history.p99,
+        );
+        let valid_id = match crate::history::validate_id(&entry.id) {
+            Ok(id) => id,
+            Err(err) => return format!("export refused: {err}"),
+        };
+        let filename = format!("rustress-{valid_id}-summary.json");
+        let dest = std::path::PathBuf::from(&filename);
+        let result = match &self.history_view.store {
+            Some(store) => store.export_entry(&entry, &dest),
+            None => {
+                let fallback = HistoryStore::new(std::env::temp_dir().join("rustress-export-tmp"));
+                fallback.export_entry(&entry, &dest)
+            }
+        };
+        match result {
+            Ok(()) => format!("Exported {filename}"),
+            Err(err) => format!("export failed: {err}"),
+        }
     }
 
     pub fn handle_stats(&mut self, snap: StatsSnapshot) {
@@ -626,7 +699,10 @@ impl App {
             if let (Some(cfg), Some(store)) = (&self.last_run_config, &self.history_view.store)
                 && self.dash_view.stats.requests > 0
             {
-                let entry = HistoryEntry::from_run(cfg, &self.dash_view.stats);
+                let entry = HistoryEntry::from_run(cfg, &self.dash_view.stats).with_sparklines(
+                    &self.dash_view.latency_history.rps,
+                    &self.dash_view.latency_history.p99,
+                );
                 if let Err(err) = store.save(&entry) {
                     tracing::error!("failed to save run history: {err}");
                     self.history_view.notice = Some(format!("history save failed: {err}"));

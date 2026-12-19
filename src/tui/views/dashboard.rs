@@ -2,10 +2,11 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
+use ratatui::widgets::{Gauge, Padding, Paragraph, Sparkline};
 
 use super::helpers::{
-    horizontal_chunks, render_kpi_card, render_metric_card, status_badge_text, vertical_chunks,
+    horizontal_chunks, render_kpi_card, render_metric_card, render_surface_panel,
+    status_badge_text, vertical_chunks,
 };
 use crate::core::config::{Config, Mode};
 use crate::core::snapshot::StatsSnapshot;
@@ -17,9 +18,9 @@ fn phase_label(elapsed: Duration, ramp_up: u64, steady: u64, ramp_down: u64) -> 
     let secs = elapsed.as_secs_f64();
     if secs < ramp_up as f64 {
         "Ramp Up"
-    } else if secs < (ramp_up + steady) as f64 {
+    } else if secs < ramp_up.saturating_add(steady) as f64 {
         "Steady"
-    } else if secs < (ramp_up + steady + ramp_down) as f64 {
+    } else if secs < ramp_up.saturating_add(steady).saturating_add(ramp_down) as f64 {
         "Ramp Down"
     } else {
         "Complete"
@@ -178,6 +179,8 @@ pub struct DashboardView {
     pub frozen_elapsed: Option<Duration>,
     /// Last computed max scroll offset for clamping ScrollDown.
     max_scroll: usize,
+    /// Clickable `[Export]` chip rect recorded during render.
+    pub export_rect: Rect,
 }
 
 impl DashboardView {
@@ -186,7 +189,7 @@ impl DashboardView {
             stats: StatsSnapshot::default(),
             start_time: Instant::now(),
             last_sample_time: Instant::now(),
-            duration: Duration::from_secs(ramp_up + steady + ramp_down),
+            duration: Duration::from_secs(ramp_up.saturating_add(steady).saturating_add(ramp_down)),
             ramp_up,
             steady,
             ramp_down,
@@ -201,7 +204,23 @@ impl DashboardView {
             scroll_offset: 0,
             frozen_elapsed: None,
             max_scroll: 0,
+            export_rect: Rect::default(),
         }
+    }
+
+    /// True once the dashboard holds recorded run data eligible for export.
+    pub fn has_exportable_data(&self) -> bool {
+        self.stats.requests > 0
+    }
+
+    /// True when a left-click hit the `[Export]` chip and it is enabled.
+    pub fn export_hit(&self, col: u16, row: u16) -> bool {
+        self.has_exportable_data()
+            && self.export_rect.width > 0
+            && col >= self.export_rect.x
+            && col < self.export_rect.x.saturating_add(self.export_rect.width)
+            && row >= self.export_rect.y
+            && row < self.export_rect.y.saturating_add(self.export_rect.height)
     }
 
     /// Effective elapsed duration: frozen when IDLE/FINISHED/FAILED.
@@ -280,20 +299,26 @@ impl DashboardView {
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        self.export_rect = Rect::default();
         if area.width < 60 || area.height < 16 {
-            let block = Block::default()
-                .title(" Dashboard ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border))
-                .style(Style::default().bg(theme.surface));
+            let inner = render_surface_panel(
+                frame,
+                area,
+                Span::styled(" Dashboard ", theme.title_style().bg(theme.bg)),
+                Alignment::Left,
+                Style::default().fg(theme.border),
+                Padding::horizontal(1),
+                theme,
+            );
             frame.render_widget(
                 Paragraph::new("Terminal too small — resize to at least 60x16")
-                    .style(Style::default().fg(theme.text).bg(theme.surface))
-                    .block(block),
-                area,
+                    .style(Style::default().fg(theme.text).bg(theme.surface)),
+                inner,
             );
             return;
         }
+
+        let spacious = area.width >= 120 && area.height >= 34;
 
         let elapsed = self.effective_elapsed();
         let pct = if self.status == "IDLE" {
@@ -331,6 +356,12 @@ impl DashboardView {
         let chunks = vertical_chunks(area, constraints);
 
         // ── Context strip ──
+        let export_label = "[Export]";
+        let export_w = export_label.chars().count() as u16;
+        let strip_split = horizontal_chunks(
+            chunks[0],
+            vec![Constraint::Min(1), Constraint::Length(export_w)],
+        );
         let (badge_text, badge_style) = status_badge_text(&self.status, theme);
         let mut strip_spans = vec![
             Span::styled(badge_text, badge_style),
@@ -360,8 +391,22 @@ impl DashboardView {
         frame.render_widget(
             Paragraph::new(Line::from(strip_spans))
                 .style(Style::default().bg(theme.surface).fg(theme.text)),
-            chunks[0],
+            strip_split[0],
         );
+        let export_style = if self.has_exportable_data() {
+            Style::default()
+                .fg(theme.secondary)
+                .bg(theme.highlight)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.subtle).bg(theme.surface)
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(export_label, export_style))
+                .style(Style::default().bg(theme.surface)),
+            strip_split[1],
+        );
+        self.export_rect = strip_split[1];
 
         // ── KPI Row 1 ──
         let row1 = horizontal_chunks(
@@ -444,15 +489,29 @@ impl DashboardView {
             vec![Constraint::Percentage(50), Constraint::Percentage(50)],
         );
         let is_idle_empty = self.status == "IDLE" && self.latency_history.p99.is_empty();
+        let chart_pad = if spacious {
+            Padding::new(2, 2, 1, 1)
+        } else {
+            Padding::horizontal(1)
+        };
         render_service_sparkline(
             frame,
             chart_chunks[0],
             &self.latency_history,
             s,
             is_idle_empty,
+            chart_pad,
             theme,
         );
-        render_rps_sparkline(frame, chart_chunks[1], self, live_rps, is_idle_empty, theme);
+        render_rps_sparkline(
+            frame,
+            chart_chunks[1],
+            self,
+            live_rps,
+            is_idle_empty,
+            chart_pad,
+            theme,
+        );
 
         // ── Bottom row: progress gauge + status codes & errors ──
         let bottom_chunks = horizontal_chunks(
@@ -524,16 +583,19 @@ fn render_service_sparkline(
     history: &LatencyHistory,
     s: &StatsSnapshot,
     is_idle_empty: bool,
+    padding: Padding,
     theme: &Theme,
 ) {
     let surface_style = Style::default().bg(theme.surface).fg(theme.text);
-    let block = Block::default()
-        .title(Span::styled(" Service Time (P99 ms) ", theme.title_style()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(surface_style);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = render_surface_panel(
+        frame,
+        area,
+        Span::styled(" Service Time (P99 ms) ", theme.title_style().bg(theme.bg)),
+        Alignment::Left,
+        Style::default().fg(theme.border),
+        padding,
+        theme,
+    );
     if inner.height == 0 || inner.width < 10 {
         return;
     }
@@ -606,19 +668,22 @@ fn render_rps_sparkline(
     view: &DashboardView,
     live_rps: f64,
     is_idle_empty: bool,
+    padding: Padding,
     theme: &Theme,
 ) {
     let history = &view.latency_history;
     let target = view.target_value as u64;
     let bytes = view.stats.bytes;
     let surface_style = Style::default().bg(theme.surface).fg(theme.text);
-    let block = Block::default()
-        .title(Span::styled(" Throughput (live RPS) ", theme.title_style()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(surface_style);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = render_surface_panel(
+        frame,
+        area,
+        Span::styled(" Throughput (live RPS) ", theme.title_style().bg(theme.bg)),
+        Alignment::Left,
+        Style::default().fg(theme.border),
+        padding,
+        theme,
+    );
     if inner.height == 0 || inner.width < 10 {
         return;
     }
@@ -700,14 +765,20 @@ fn render_progress_gauge(
         " Progress ".to_string()
     };
     let surface_style = Style::default().bg(theme.surface).fg(theme.text);
-    let block = Block::default()
-        .title(Span::styled(title, theme.title_style()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(surface_style);
+    let inner = render_surface_panel(
+        frame,
+        area,
+        Span::styled(title, theme.title_style().bg(theme.bg)),
+        Alignment::Left,
+        Style::default().fg(theme.border),
+        Padding::horizontal(1),
+        theme,
+    );
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
 
     let gauge = Gauge::default()
-        .block(block)
         .style(surface_style)
         .gauge_style(Style::default().fg(theme.progress_bar).bg(theme.highlight))
         .percent(pct as u16)
@@ -718,7 +789,7 @@ fn render_progress_gauge(
             format_duration(*total),
         ));
 
-    frame.render_widget(gauge, area);
+    frame.render_widget(gauge, inner);
 }
 
 fn render_status_codes(
@@ -729,16 +800,18 @@ fn render_status_codes(
     scroll_offset: usize,
 ) -> usize {
     let surface_style = Style::default().bg(theme.surface).fg(theme.text);
-    let block = Block::default()
-        .title(Span::styled(
+    let inner = render_surface_panel(
+        frame,
+        area,
+        Span::styled(
             " Response Codes / Errors ",
-            theme.title_style(),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(surface_style);
-
-    let inner = block.inner(area);
+            theme.title_style().bg(theme.bg),
+        ),
+        Alignment::Left,
+        Style::default().fg(theme.border),
+        Padding::horizontal(1),
+        theme,
+    );
     let total = s.requests.max(1);
     let mut lines = vec![];
     let mut codes: Vec<_> = s.status_codes.iter().collect();
@@ -795,12 +868,7 @@ fn render_status_codes(
     let max_offset = lines.len().saturating_sub(inner_height.max(1));
     let effective = scroll_offset.min(max_offset);
     let visible_lines: Vec<Line> = lines.into_iter().skip(effective).collect();
-    frame.render_widget(
-        Paragraph::new(visible_lines)
-            .style(surface_style)
-            .block(block),
-        area,
-    );
+    frame.render_widget(Paragraph::new(visible_lines).style(surface_style), inner);
     max_offset
 }
 

@@ -521,6 +521,20 @@ impl Theme {
         }
     }
 
+    /// Blend `color` ~50% toward `self.bg` when both are truecolor RGB.
+    /// Non-RGB themes fall back to leaving the color unchanged (callers also
+    /// apply `Modifier::DIM`).
+    pub fn dim_toward_bg(&self, color: Color) -> Color {
+        match (Self::rgb_triplet(color), Self::rgb_triplet(self.bg)) {
+            (Some((r1, g1, b1)), Some((r2, g2, b2))) => Color::Rgb(
+                ((u16::from(r1) + u16::from(r2)) / 2) as u8,
+                ((u16::from(g1) + u16::from(g2)) / 2) as u8,
+                ((u16::from(b1) + u16::from(b2)) / 2) as u8,
+            ),
+            _ => color,
+        }
+    }
+
     /// Text and style for a run-status badge.
     pub fn status_badge(&self, status: &str) -> (String, Style) {
         match status {
@@ -796,42 +810,124 @@ pub fn load_persisted_theme() -> Option<String> {
     load_key("persisted_theme")
 }
 
-/// Insert or replace one `[tui]` key, preserving every other line (and
-/// comment) of the document.
+/// Insert or replace one `[tui]` key, preserving table scope, inline
+/// comments on table headers, CRLF vs LF line endings, and comments.
 fn upsert_tui_key(text: &str, key: &str, assignment: &str) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let dotted_key = format!("tui.{key}");
     let mut lines: Vec<String> = Vec::new();
+    let mut in_root = true;
     let mut in_tui = false;
-    let mut inserted = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_tui = trimmed == "[tui]";
-            lines.push(line.to_string());
-            if in_tui && !inserted {
-                lines.push(assignment.to_string());
-                inserted = true;
+    let mut replaced = false;
+    let mut tui_header_idx: Option<usize> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(table) = parse_table_header(trimmed) {
+            in_root = false;
+            in_tui = table == "tui";
+            if in_tui && tui_header_idx.is_none() {
+                tui_header_idx = Some(lines.len());
             }
+            lines.push(raw_line.to_string());
             continue;
         }
         if in_tui && is_assignment(trimmed, key) {
+            if !replaced {
+                let trailing_comment = split_inline_comment(raw_line);
+                if let Some(comment) = trailing_comment {
+                    lines.push(format!("{assignment}{comment}"));
+                } else {
+                    lines.push(assignment.to_string());
+                }
+                replaced = true;
+            }
             continue;
         }
-        if !in_tui && is_assignment(trimmed, &dotted_key) {
+        if in_root && is_assignment(trimmed, &dotted_key) {
+            if !replaced {
+                let trailing_comment = split_inline_comment(raw_line);
+                if let Some(comment) = trailing_comment {
+                    lines.push(format!("tui.{assignment}{comment}"));
+                } else {
+                    lines.push(format!("tui.{assignment}"));
+                }
+                replaced = true;
+            }
             continue;
         }
-        lines.push(line.to_string());
+        lines.push(raw_line.to_string());
     }
-    if !inserted {
-        if lines.iter().any(|line| !line.trim().is_empty()) {
-            lines.push(String::new());
+
+    if !replaced {
+        if let Some(idx) = tui_header_idx {
+            lines.insert(idx + 1, assignment.to_string());
+        } else {
+            if lines.iter().any(|line| !line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[tui]".to_string());
+            lines.push(assignment.to_string());
         }
-        lines.push("[tui]".to_string());
-        lines.push(assignment.to_string());
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+
+    let mut out = lines.join(eol);
+    out.push_str(eol);
     out
+}
+
+/// Extract the bare table name from `[name]` or `[name] # comment`.
+fn parse_table_header(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('[')?;
+    // Ignore array-of-tables `[[foo]]`.
+    if rest.starts_with('[') {
+        return None;
+    }
+    let close = rest.find(']')?;
+    let after = rest[close + 1..].trim_start();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some(rest[..close].trim())
+}
+
+/// Preserve an inline TOML comment (and its preceding whitespace) outside quotes.
+fn split_inline_comment(line: &str) -> Option<&str> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => {
+                    let prefix_ws_start = line[..idx]
+                        .rfind(|c: char| !c.is_whitespace())
+                        .map_or(idx, |pos| {
+                            pos + line[pos..].chars().next().map_or(1, char::len_utf8)
+                        });
+                    return Some(&line[prefix_ws_start..]);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn is_assignment(line: &str, key: &str) -> bool {
@@ -1242,5 +1338,23 @@ mod tests {
             "/home/u/.config/rustress/tui.toml"
         );
         assert_eq!(tui_config_path_from(Some(""), None), None);
+    }
+
+    #[test]
+    fn upsert_tui_key_respects_table_scope_comments_and_crlf() {
+        let updated = super::upsert_tui_key(
+            "[headers]\r\ntui.persisted_theme = \"keep\"\r\n\r\n[tui] # theme settings\r\npersisted_theme = \"nord\" # favorite\r\n",
+            "persisted_theme",
+            "persisted_theme = \"dracula\"",
+        );
+        assert!(updated.contains("\r\n"), "must preserve CRLF: {updated:?}");
+        assert!(
+            updated.contains("[headers]\r\ntui.persisted_theme = \"keep\""),
+            "must not strip tui.<key> inside unrelated table: {updated:?}"
+        );
+        assert!(
+            updated.contains("[tui] # theme settings\r\npersisted_theme = \"dracula\" # favorite"),
+            "must handle [tui] # comment and replace in place keeping inline comment: {updated:?}"
+        );
     }
 }

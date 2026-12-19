@@ -7,15 +7,32 @@
 //! the saved name only, and credential warnings name no value.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
+use super::helpers::render_surface_panel;
 use crate::collections::{Collection, CollectionStore, url_has_embedded_credentials};
+use crate::tui::dialogs::{centered_rect, dim_backdrop};
 use crate::tui::theme::Theme;
+
+/// ATAC-inspired choice / confirm modals (MIT, adapted from
+/// `atac/src/tui/ui/popups/{creating_element,deleting_collection,deleting_request}.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionModal {
+    /// Choice modal behind `[New]`: 0 = New Folder, 1 = New Request.
+    NewChoice { selected: usize },
+    /// Confirmation modal defaulting to `confirm_yes = false` (`No`).
+    ConfirmDelete {
+        target_name: String,
+        is_folder: bool,
+        member_count: usize,
+        confirm_yes: bool,
+    },
+}
 
 /// Inline naming prompt kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +61,10 @@ pub enum CollHit {
     Action(CollAction),
     PromptCommit,
     PromptCancel,
+    ModalNewFolder,
+    ModalNewRequest,
+    ModalConfirmNo,
+    ModalConfirmYes,
 }
 
 /// Sidebar action ids for the chip row.
@@ -93,6 +114,10 @@ pub struct CollectionsPane {
     pub selected: usize,
     pub scroll: usize,
     pub prompt: Option<CollectionPrompt>,
+    /// Active choice/confirmation modal (blocks immediate delete / ambiguous New).
+    pub modal: Option<CollectionModal>,
+    /// Last rendered modal rect (for click-outside dismissal).
+    pub modal_area: Rect,
     /// `(message, is_warning)` on the sidebar status line.
     pub notice: Option<(String, bool)>,
     pub rows: Vec<CollRow>,
@@ -119,6 +144,8 @@ impl CollectionsPane {
             selected: 0,
             scroll: 0,
             prompt: None,
+            modal: None,
+            modal_area: Rect::default(),
             notice: None,
             rows: Vec::new(),
             hits: Vec::new(),
@@ -283,27 +310,32 @@ impl CollectionsPane {
         });
     }
 
-    fn delete_selected(&mut self) {
-        let Some(store) = self.store.clone() else {
+    /// True when an inline prompt or modal owns focus inside Collections.
+    pub fn has_overlay(&self) -> bool {
+        self.prompt.is_some() || self.modal.is_some()
+    }
+
+    fn open_new_choice(&mut self) {
+        self.modal = Some(CollectionModal::NewChoice { selected: 0 });
+    }
+
+    fn request_delete_selected(&mut self) {
+        if self.store.is_none() {
             self.notice = Some(("collections store unavailable".to_string(), true));
             return;
-        };
+        }
         match self.selected_row() {
             Some(CollRow::Request { entry }) => {
                 if let Some(collection) = self.entries.get(entry) {
-                    let id = collection.id.clone();
-                    match store.delete(&id) {
-                        Ok(()) => {
-                            self.notice = Some((format!("Deleted {id}"), false));
-                        }
-                        Err(_) => {
-                            self.notice = Some(("delete failed".to_string(), true));
-                        }
-                    }
-                    self.refresh();
+                    self.modal = Some(CollectionModal::ConfirmDelete {
+                        target_name: collection.id.clone(),
+                        is_folder: false,
+                        member_count: 1,
+                        confirm_yes: false,
+                    });
                 }
             }
-            Some(CollRow::Folder { name, .. }) => {
+            Some(CollRow::Folder { name, count, .. }) => {
                 if name == "Unfiled" {
                     self.notice = Some((
                         "Unfiled is synthetic; delete its requests individually".to_string(),
@@ -311,24 +343,49 @@ impl CollectionsPane {
                     ));
                     return;
                 }
-                let members: Vec<String> = self
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.folder.as_deref() == Some(name.as_str()))
-                    .map(|entry| entry.id.clone())
-                    .collect();
-                let mut removed = 0;
-                for id in &members {
-                    if store.delete(id).is_ok() {
-                        removed += 1;
-                    }
-                }
-                self.known_folders.retain(|folder| folder != &name);
-                self.expanded.remove(&name);
-                self.notice = Some((format!("Deleted folder {name} ({removed})"), false));
-                self.refresh();
+                self.modal = Some(CollectionModal::ConfirmDelete {
+                    target_name: name,
+                    is_folder: true,
+                    member_count: count,
+                    confirm_yes: false,
+                });
             }
             None => {}
+        }
+    }
+
+    fn execute_delete(&mut self, target_name: &str, is_folder: bool) {
+        let Some(store) = self.store.clone() else {
+            self.notice = Some(("collections store unavailable".to_string(), true));
+            return;
+        };
+        if !is_folder {
+            match store.delete(target_name) {
+                Ok(()) => {
+                    self.notice = Some((format!("Deleted {target_name}"), false));
+                }
+                Err(_) => {
+                    self.notice = Some(("delete failed".to_string(), true));
+                }
+            }
+            self.refresh();
+        } else {
+            let members: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|entry| entry.folder.as_deref() == Some(target_name))
+                .map(|entry| entry.id.clone())
+                .collect();
+            let mut removed = 0;
+            for id in &members {
+                if store.delete(id).is_ok() {
+                    removed += 1;
+                }
+            }
+            self.known_folders.retain(|folder| folder != target_name);
+            self.expanded.remove(target_name);
+            self.notice = Some((format!("Deleted folder {target_name} ({removed})"), false));
+            self.refresh();
         }
     }
 
@@ -508,6 +565,68 @@ impl CollectionsPane {
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> CollectionsOutcome {
         use crossterm::event::KeyCode;
 
+        if let Some(modal) = self.modal.clone() {
+            match modal {
+                CollectionModal::NewChoice { selected } => match key.code {
+                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Tab
+                    | KeyCode::Char('h')
+                    | KeyCode::Char('l') => {
+                        self.modal = Some(CollectionModal::NewChoice {
+                            selected: usize::from(selected == 0),
+                        });
+                    }
+                    KeyCode::Enter => {
+                        self.modal = None;
+                        if selected == 0 {
+                            self.open_prompt(PromptKind::NewFolder, "", None, true);
+                        } else {
+                            self.open_prompt(PromptKind::SaveName, "", None, false);
+                        }
+                    }
+                    _ => {}
+                },
+                CollectionModal::ConfirmDelete {
+                    target_name,
+                    is_folder,
+                    member_count,
+                    confirm_yes,
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.modal = None;
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.modal = None;
+                        self.execute_delete(&target_name, is_folder);
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Tab
+                    | KeyCode::Char('h')
+                    | KeyCode::Char('l') => {
+                        self.modal = Some(CollectionModal::ConfirmDelete {
+                            target_name,
+                            is_folder,
+                            member_count,
+                            confirm_yes: !confirm_yes,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        self.modal = None;
+                        if confirm_yes {
+                            self.execute_delete(&target_name, is_folder);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            return CollectionsOutcome::None;
+        }
+
         if self.prompt.is_some() {
             match key.code {
                 KeyCode::Enter => return self.commit_prompt(),
@@ -563,8 +682,8 @@ impl CollectionsPane {
                 None => {}
             },
             KeyCode::Char('s') => self.open_prompt(PromptKind::SaveName, "", None, false),
-            KeyCode::Char('n') => self.open_prompt(PromptKind::NewFolder, "", None, true),
-            KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(),
+            KeyCode::Char('n') => self.open_new_choice(),
+            KeyCode::Char('d') | KeyCode::Delete => self.request_delete_selected(),
             KeyCode::Char('r') => self.open_rename_prompt(),
             _ => {}
         }
@@ -578,6 +697,46 @@ impl CollectionsPane {
             return CollectionsOutcome::None;
         }
         let hits = self.hits.clone();
+        if let Some(modal) = self.modal.clone() {
+            for (hit, rect) in hits {
+                if !contains(rect, mouse.column, mouse.row) {
+                    continue;
+                }
+                match (modal.clone(), hit) {
+                    (CollectionModal::NewChoice { .. }, CollHit::ModalNewFolder) => {
+                        self.modal = None;
+                        self.open_prompt(PromptKind::NewFolder, "", None, true);
+                        return CollectionsOutcome::None;
+                    }
+                    (CollectionModal::NewChoice { .. }, CollHit::ModalNewRequest) => {
+                        self.modal = None;
+                        self.open_prompt(PromptKind::SaveName, "", None, false);
+                        return CollectionsOutcome::None;
+                    }
+                    (CollectionModal::ConfirmDelete { .. }, CollHit::ModalConfirmNo) => {
+                        self.modal = None;
+                        return CollectionsOutcome::None;
+                    }
+                    (
+                        CollectionModal::ConfirmDelete {
+                            target_name,
+                            is_folder,
+                            ..
+                        },
+                        CollHit::ModalConfirmYes,
+                    ) => {
+                        self.modal = None;
+                        self.execute_delete(&target_name, is_folder);
+                        return CollectionsOutcome::None;
+                    }
+                    _ => {}
+                }
+            }
+            if !contains(self.modal_area, mouse.column, mouse.row) {
+                self.modal = None;
+            }
+            return CollectionsOutcome::None;
+        }
         for (hit, rect) in hits {
             if !contains(rect, mouse.column, mouse.row) {
                 continue;
@@ -593,15 +752,17 @@ impl CollectionsPane {
                 }
                 CollHit::Action(action) => match action {
                     CollAction::Save => self.open_prompt(PromptKind::SaveName, "", None, false),
-                    CollAction::NewFolder => {
-                        self.open_prompt(PromptKind::NewFolder, "", None, true)
-                    }
-                    CollAction::Delete => self.delete_selected(),
+                    CollAction::NewFolder => self.open_new_choice(),
+                    CollAction::Delete => self.request_delete_selected(),
                     CollAction::Rename => self.open_rename_prompt(),
                     CollAction::Load => return self.load_selected(),
                 },
                 CollHit::PromptCommit => return self.commit_prompt(),
                 CollHit::PromptCancel => self.prompt = None,
+                CollHit::ModalNewFolder
+                | CollHit::ModalNewRequest
+                | CollHit::ModalConfirmNo
+                | CollHit::ModalConfirmYes => {}
             }
             return CollectionsOutcome::None;
         }
@@ -612,35 +773,44 @@ impl CollectionsPane {
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme, focused: bool) {
         self.hits.clear();
         self.area = area;
+        self.modal_area = Rect::default();
         let surface = Style::default().bg(theme.surface).fg(theme.text);
         let title = if focused {
             "▶ COLLECTIONS "
         } else {
             " COLLECTIONS "
         };
-        let block = Block::default()
-            .title(Span::styled(title, theme.title_style()))
-            .borders(Borders::ALL)
-            .border_style(if focused {
+        let frame_area = frame.area();
+        let spacious = frame_area.width >= 120 && frame_area.height >= 34;
+        let pad = if spacious {
+            Padding::new(1, 1, 1, 1)
+        } else {
+            Padding::horizontal(1)
+        };
+        let inner = render_surface_panel(
+            frame,
+            area,
+            Span::styled(title, theme.title_style().bg(theme.bg)),
+            Alignment::Left,
+            if focused {
                 theme.focused_border_style()
             } else {
                 theme.border_style()
-            })
-            .style(surface);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+            },
+            pad,
+            theme,
+        );
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme.surface)),
-            inner,
-        );
 
         let prompt_h = u16::from(self.prompt.is_some());
+        let path_hint_h = u16::from(self.selected_request().is_some());
         let notice_h = u16::from(self.notice.is_some());
         let action_h = 1;
-        let list_h = inner.height.saturating_sub(prompt_h + notice_h + action_h);
+        let list_h = inner
+            .height
+            .saturating_sub(prompt_h + path_hint_h + notice_h + action_h);
 
         // Keep selection visible.
         let list_h_usize = list_h as usize;
@@ -750,6 +920,28 @@ impl CollectionsPane {
         );
 
         let mut y = inner.y + list_h;
+        if let Some(req) = self.selected_request() {
+            let path = redacted_url_path(&req.url);
+            let hint = if path.is_empty() {
+                "path: /".to_string()
+            } else {
+                format!("path: {path}")
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    clip(&hint, inner.width as usize),
+                    theme.subtle_style(),
+                )))
+                .style(surface),
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+            y += 1;
+        }
         if let Some((message, warning)) = &self.notice {
             let style = if *warning {
                 theme.warning_style()
@@ -868,7 +1060,143 @@ impl CollectionsPane {
                 height: 1,
             },
         );
+
+        if let Some(modal) = self.modal.clone() {
+            self.render_modal(frame, theme, &modal);
+        }
     }
+
+    fn render_modal(&mut self, frame: &mut Frame<'_>, theme: &Theme, modal: &CollectionModal) {
+        let frame_area = frame.area();
+        let popup_w = match modal {
+            CollectionModal::NewChoice { .. } => 38u16.min(frame_area.width.saturating_sub(2)),
+            CollectionModal::ConfirmDelete { .. } => 48u16.min(frame_area.width.saturating_sub(2)),
+        };
+        let popup_h = match modal {
+            CollectionModal::NewChoice { .. } => 5u16.min(frame_area.height.saturating_sub(2)),
+            CollectionModal::ConfirmDelete { .. } => 6u16.min(frame_area.height.saturating_sub(2)),
+        };
+        let popup = centered_rect(frame_area, 60, 30);
+        let popup = Rect {
+            x: frame_area.x + frame_area.width.saturating_sub(popup_w) / 2,
+            y: frame_area.y + frame_area.height.saturating_sub(popup_h) / 2,
+            width: popup_w.max(popup.width.min(popup_w)),
+            height: popup_h.max(popup.height.min(popup_h)),
+        };
+        self.modal_area = popup;
+        dim_backdrop(frame, frame_area, popup, theme);
+        frame.render_widget(Clear, popup);
+
+        let surface = Style::default().bg(theme.surface).fg(theme.text);
+        let (title, prompt_line, left_lbl, right_lbl, left_sel, left_hit, right_hit) = match modal {
+            CollectionModal::NewChoice { selected } => (
+                " Create new ",
+                "Choose what to create:".to_string(),
+                "[New Folder]",
+                "[New Request]",
+                *selected == 0,
+                CollHit::ModalNewFolder,
+                CollHit::ModalNewRequest,
+            ),
+            CollectionModal::ConfirmDelete {
+                target_name,
+                is_folder,
+                member_count,
+                confirm_yes,
+            } => {
+                let text = if *is_folder {
+                    let noun = if *member_count == 1 {
+                        "request"
+                    } else {
+                        "requests"
+                    };
+                    format!("Delete folder \"{target_name}\" ({member_count} {noun})?")
+                } else {
+                    format!("Delete request \"{target_name}\"?")
+                };
+                (
+                    " Confirm delete ",
+                    text,
+                    "[No]",
+                    "[Yes]",
+                    !*confirm_yes,
+                    CollHit::ModalConfirmNo,
+                    CollHit::ModalConfirmYes,
+                )
+            }
+        };
+
+        let block = Block::default()
+            .title(Span::styled(title, theme.title_style()))
+            .borders(Borders::ALL)
+            .border_style(theme.focused_border_style())
+            .padding(Padding::horizontal(1))
+            .style(surface);
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.height < 2 || inner.width < 12 {
+            return;
+        }
+        let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                clip(&prompt_line, inner.width as usize),
+                surface,
+            )))
+            .alignment(Alignment::Center)
+            .style(surface),
+            rows[0],
+        );
+        let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[1]);
+        let active_style = theme.tab_active_style();
+        let inactive_style = Style::default().fg(theme.subtle).bg(theme.highlight);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                left_lbl,
+                if left_sel {
+                    active_style
+                } else {
+                    inactive_style
+                },
+            ))
+            .alignment(Alignment::Center)
+            .style(surface),
+            cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                right_lbl,
+                if left_sel {
+                    inactive_style
+                } else {
+                    active_style
+                },
+            ))
+            .alignment(Alignment::Center)
+            .style(surface),
+            cols[1],
+        );
+        self.hits.push((left_hit, cols[0]));
+        self.hits.push((right_hit, cols[1]));
+    }
+}
+
+/// Extract a redacted path hint (never exposes scheme, host, userinfo, or query).
+fn redacted_url_path(url: &str) -> String {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let after_slash = without_scheme
+        .find('/')
+        .map(|idx| &without_scheme[idx..])
+        .unwrap_or("");
+    after_slash
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Keep a saved name id-safe: `[A-Za-z0-9_-]`, non-empty, bounded.
@@ -1074,6 +1402,52 @@ mod tests {
         assert!(
             !message.contains("user") && !message.contains("pass"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn destructive_delete_requires_confirmation_and_esc_cancels() {
+        let (_dir, store) = temp_store();
+        let mut req1 = Collection::new("login");
+        req1.folder = Some("auth".into());
+        req1.url = "http://user:pass@127.0.0.1:9/v1/login".into();
+        let mut req2 = Collection::new("logout");
+        req2.folder = Some("auth".into());
+        store.save(&req1).expect("save 1");
+        store.save(&req2).expect("save 2");
+
+        let mut pane = CollectionsPane::new(Some(store));
+        pane.refresh();
+        // Row 0 is folder "auth" with 2 requests.
+        pane.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            pane.modal,
+            Some(CollectionModal::ConfirmDelete {
+                target_name: "auth".to_string(),
+                is_folder: true,
+                member_count: 2,
+                confirm_yes: false,
+            })
+        );
+        // Esc cancels leaving disk untouched.
+        pane.handle_key(key(KeyCode::Esc));
+        assert!(pane.modal.is_none());
+        assert_eq!(pane.entries.len(), 2);
+
+        // `d` then `Enter` on default `No` leaves disk untouched.
+        pane.handle_key(key(KeyCode::Char('d')));
+        pane.handle_key(key(KeyCode::Enter));
+        assert_eq!(pane.entries.len(), 2);
+
+        // `d` then `y` deletes the folder and its requests.
+        pane.handle_key(key(KeyCode::Char('d')));
+        pane.handle_key(key(KeyCode::Char('y')));
+        assert!(pane.entries.is_empty());
+
+        // Redacted URL path hint never exposes embedded credentials.
+        assert_eq!(
+            redacted_url_path("http://user:pass@127.0.0.1:9/v1/login?token=secret"),
+            "/v1/login"
         );
     }
 }

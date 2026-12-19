@@ -336,3 +336,125 @@ fn test_dashboard_overscroll_never_blank() {
         "an over-scrolled empty dashboard must not blank its panel: {text}"
     );
 }
+
+#[test]
+fn test_all_views_paint_surface_and_padding_without_bg_bleed() {
+    use rustress::tui::Theme;
+    for name in [ThemeName::Rustress, ThemeName::RustressLight] {
+        let theme = Theme::from_name(name);
+        for view in [AppView::Runner, AppView::Dashboard, AppView::History] {
+            for (w, h) in [(80, 24), (120, 34), (200, 50)] {
+                let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+                app.no_color = false;
+                app.set_theme(name, false);
+                app.view = view;
+                let buffer = render(&mut app, w, h);
+
+                // No cell may remain transparent (Color::Reset).
+                for (index, cell) in buffer.content().iter().enumerate() {
+                    assert_ne!(
+                        cell.bg,
+                        Color::Reset,
+                        "theme {} view {view:?} {w}x{h} cell ({},{}) {:?} is transparent",
+                        name.as_str(),
+                        index as u16 % w,
+                        index as u16 / w,
+                        cell.symbol()
+                    );
+                }
+
+                // Vertical box-drawing border glyphs (`│`) sit on theme.bg (no surface bleed).
+                for y in 2..h.saturating_sub(3) {
+                    for x in 0..w {
+                        let cell = buffer.cell((x, y)).expect("cell");
+                        if cell.symbol() == "│" {
+                            assert_eq!(
+                                cell.bg,
+                                theme.bg,
+                                "theme {} view {view:?} {w}x{h} border cell ({x},{y}) bled bg {:?}",
+                                name.as_str(),
+                                cell.bg
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn setup_shows_body_template_hint_and_clickable_run_button() {
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    let buffer = render(&mut app, 120, 34);
+    let text: String = (0..34)
+        .map(|y| row_text(&buffer, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(text.contains(" REQUEST "), "title must be REQUEST: {text}");
+    assert!(
+        !text.contains("REQUEST SPEC"),
+        "must not contain REQUEST SPEC: {text}"
+    );
+    assert!(
+        !text.contains("Steady (s)"),
+        "must not contain Steady (s): {text}"
+    );
+    assert!(
+        text.contains("Duration (s)"),
+        "must show Duration (s): {text}"
+    );
+    assert!(
+        text.contains("[▶ Run]"),
+        "must show clickable [▶ Run] button: {text}"
+    );
+    assert!(
+        text.contains("{{ uuid() }}") && text.contains("@file.json"),
+        "empty Body must show faint template placeholder: {text}"
+    );
+    // Placeholder must NOT leak into get_config().
+    let cfg = app.runner_view.get_config().expect("valid config");
+    assert!(
+        cfg.body.is_none(),
+        "placeholder must never leak into config.body: {:?}",
+        cfg.body
+    );
+
+    // Clickable Run hit rect exists.
+    assert!(
+        app.runner_view
+            .toolbar_rects
+            .iter()
+            .any(|(hit, _)| *hit == rustress::tui::views::runner::ToolbarHit::Run),
+        "ToolbarHit::Run must be registered during render"
+    );
+}
+
+#[test]
+fn dashboard_export_chip_enabled_with_data() {
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    app.view = AppView::Dashboard;
+    let buf = render(&mut app, 120, 34);
+    let text: String = (0..34)
+        .map(|y| row_text(&buf, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("[Export]"),
+        "Dashboard must show [Export] chip: {text}"
+    );
+    assert!(!app.dash_view.has_exportable_data());
+    assert!(
+        !app.dash_view
+            .export_hit(app.dash_view.export_rect.x, app.dash_view.export_rect.y)
+    );
+
+    app.dash_view.stats.requests = 42;
+    app.dash_view.stats.success = 42;
+    assert!(app.dash_view.has_exportable_data());
+    assert!(
+        app.dash_view
+            .export_hit(app.dash_view.export_rect.x, app.dash_view.export_rect.y)
+    );
+}

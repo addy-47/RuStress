@@ -386,8 +386,8 @@ pub fn dispatch_key(key: KeyEvent, ctx: &KeyCtx) -> Option<Dispatch> {
     if !in_dialog
         && !ctrl
         && key.code == KeyCode::Char('?')
-        && ctx.view != HintContext::Config
         && !ctx.text_field_focused
+        && !ctx.inline_edit_open
     {
         return Some(Dispatch::Command(CommandId::OpenHelp));
     }
@@ -608,5 +608,36 @@ mod tests {
         assert!(line.contains("q quit"), "{line}");
         assert!(line.contains("r run"), "{line}");
         assert!(line.contains("Esc cancel"), "{line}");
+    }
+
+    #[test]
+    fn question_mark_opens_help_on_non_text_setup_controls_only() {
+        let qmark = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+        // Non-text Setup control (e.g. Method pill, LoadMode radio, Collections).
+        let mut setup_non_text = ctx(HintContext::Config);
+        setup_non_text.text_field_focused = false;
+        setup_non_text.inline_edit_open = false;
+        assert_eq!(
+            dispatch_key(qmark, &setup_non_text),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
+        // Text input inside Setup keeps `?` literal.
+        let mut setup_text = ctx(HintContext::Config);
+        setup_text.text_field_focused = true;
+        assert_eq!(dispatch_key(qmark, &setup_text), None);
+        // Inline edit / modal suppresses `?`.
+        let mut setup_inline = ctx(HintContext::Config);
+        setup_inline.text_field_focused = false;
+        setup_inline.inline_edit_open = true;
+        assert_eq!(dispatch_key(qmark, &setup_inline), None);
+        // Dashboard and History open Quick Guide on `?`.
+        assert_eq!(
+            dispatch_key(qmark, &ctx(HintContext::Dashboard)),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
+        assert_eq!(
+            dispatch_key(qmark, &ctx(HintContext::History)),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
     }
 }
