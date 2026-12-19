@@ -19,3 +19,10 @@
 - (+) Credentials-at-rest gets one enforced standard (0600 + atomic + bounded) instead of three ad-hoc paths.
 - (−) Global-only discovery means no team-shared collections in-repo; accepted deliberately (leak risk outranks convenience).
 - (−) TOML-only excludes Bruno/Postman-native formats; import/export converters are out of scope unless spec'd later.
+
+## Amendment (2026-12-20 — Bruno OpenCollection YAML import)
+
+- **Internal storage stays TOML-only** (atomic `0o600`, global XDG only, no project-local auto-discovery).
+- **Explicit Bruno OpenCollection v1.0.0 YAML import** is added as an explicit user action (`Ctrl+P → Import Bruno Collection` / Collections `[Import]` button): reads `opencollection.yml`, `folder.yml`, and `<request>.yml` from a user-supplied directory (bounded by `MAX_COLLECTION_ENTRIES` / `MAX_COLLECTION_ENTRY_BYTES` / `MAX_COLLECTION_TOTAL_BYTES`), importing folders, method, URL, headers, query params, and body into the `0o600` XDG TOML store.
+- **Parser:** use a maintained serde YAML crate (`serde_yaml_ng`), budget-checked under `safe-cargo.sh` 6 GB cap. No hand-rolled YAML parser.
+- **No JS/Python scripting:** `PRODUCT.md` §6 excludes k6/Locust-style scripting. Only declarative `Vars` (`key = value` substitution for `{{var}}` placeholders like `{{local_url}}`) are supported in the Setup `Vars` tab.
