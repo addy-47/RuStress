@@ -57,7 +57,7 @@ The TUI is the terminal observation and run-management surface over `RunControll
 #### Bounded History Store (ADR-0009)
 
 - **TU-23 (MUST)** Local run history lives under `$XDG_DATA_HOME/rustress/runs/` (fallback `~/.local/share/rustress/runs/`), bounded by named constants in `core/constants.rs`: `MAX_HISTORY_ENTRIES = 500` and `MAX_HISTORY_TOTAL_BYTES = 52_428_800` (50 MiB). Oldest entries are pruned automatically on write.
-- **TU-24 (MUST)** Every stored run summary persists metadata: `url`, `method`, `mode`, `target`, `duration`, `timestamp`, `measurement_valid`. Operators can also import/inspect external `--out` files in View `[3]`.
+- **TU-24 (MUST)** Every stored run summary persists metadata: `url`, `method`, `mode`, `target`, `duration`, `timestamp`, `measurement_valid`, plus optional bounded replay samples (`sparkline_rps`, `sparkline_p99_ms`, each capped at `MAX_HISTORY_SPARKLINE_POINTS = 60` with `#[serde(default)]`). View `[3]` provides always-visible clickable `[Load] [Export] [Delete]` chips, URL/method filter, cross-run endpoint trend sparkline, side-by-side two-run compare, and replay charts (plus Distribution & Status bars). View `[2]` provides a clickable `[Export]` chip once a run has data. Operators can also import/inspect external `--out` files in View `[3]`.
 
 #### Command Registry, Overlays, Mouse & Themes
 

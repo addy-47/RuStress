@@ -31,3 +31,7 @@
 
 - **Footer lock (0.3.0):** the status footer is fixed — bottom-left: run state + `Shift+←/→` view navigation; bottom-right: `?` Help. No additional always-on footer widgets without an ADR note (the 0.2.0 churn loop, retro S10).
 - **Non-blocking history loading (0.3.0):** `[3] History` must not synchronously parse the full store directory on the event-loop thread (0.2.0 `list()` cost is O(all files on disk), run at startup and on every view switch). Loading moves off-loop (`spawn_blocking` or incremental) behind the existing 500-entry/50 MiB bounds; correctness of bounds is unchanged.
+- **History replay, cross-run trends, compare, filter & clickable Export (0.3.0):**
+  - `HistoryEntry` carries an optional bounded replay array (`#[serde(default)]` for backward compatibility): `sparkline_rps: Vec<u64>` and `sparkline_p99_ms: Vec<u64>`, each capped at `MAX_HISTORY_SPARKLINE_POINTS = 60` in `core/constants.rs` (`2 × 60 × 8 B ≈ 960 B` raw; worst case `500 × ~1 KiB ≈ 500 KiB` across the store, well within `MAX_HISTORY_TOTAL_BYTES = 50 MiB`).
+  - `[3] History` adds always-visible clickable `[Load] [Export] [Delete]` chips (disabled when empty), URL/method filter, side-by-side compare (`c` / `[Compare]`), cross-run endpoint trend sparkline, and single-run replay charts when sparkline points are present.
+  - `[2] Live Dashboard` adds a clickable `[Export]` chip (enabled once a run has data) that writes the run summary JSON to the current directory immediately without requiring `--out` at launch.

@@ -157,6 +157,7 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 | `HISTOGRAM_SHARDS` | 16 | Histogram shards merged at snapshot |
 | `MAX_HISTORY_ENTRIES` | 500 | Local TUI history store entry cap (ADR-0009) |
 | `MAX_HISTORY_TOTAL_BYTES` | 50 MiB | Local TUI history store aggregate byte cap (ADR-0009) |
+| `MAX_HISTORY_SPARKLINE_POINTS` | 60 | Bounded replay points per `HistoryEntry` series (`rps`, `p99_ms`; ADR-0009) |
 
 ### Errors
 
