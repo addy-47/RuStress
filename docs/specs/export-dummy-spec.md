@@ -14,12 +14,16 @@ Exports turn a run into durable evidence: per-request CSV/JSON from the bounded 
 
 ### Summary export
 
-- **EX-1 (MUST)** `_summary.json` carries `schema_version: 1` and every authoritative field: totals (requests, success, failures, bytes), `mean_service_ms`, `avg_queue_wait_ms`, percentiles, `status_codes`, `error_counts`, `dropped_scheduled`, `results_evicted_from_ring` (retained-window size is reported, never used as a total), and `measurement_valid` read from the snapshot.
+- **EX-1 (MUST)** 0.1.3 baseline `_summary.json` carries `schema_version: 1` and authoritative fields: totals (requests, success, failures, bytes), `mean_service_ms`, `avg_queue_wait_ms`, percentiles, `status_codes`, `error_counts`, `dropped_scheduled`, `results_evicted_from_ring` (retained-window size is reported, never used as a total), and `measurement_valid` read from the snapshot.
+- **EX-1a (MUST) [0.2.0 planned]** `_summary.json` bumps to **`schema_version: 2`**:
+  - Explicit, consistent units (`_ms` or `_us`) on every timing field, clearly separating **`_service_`** (target) from **`_latency_`** (end-to-end: `queue_wait + service_time`).
+  - Exposes `min` and `p99.9` alongside `p50`/`p90`/`p95`/`p99`/`max`/`mean`.
+  - Includes run metadata: `url`, `method`, `load_model`, `target`, `duration`, `timestamp`, and `thresholds` evaluation results.
 - **EX-2 (MUST)** Adding summary fields is compatible; renaming or removing is breaking and requires a schema version bump.
 
 ### CSV / JSON export
 
-- **EX-3 (MUST)** CSV columns are exactly: `timeStamp, elapsed, label, responseCode, responseMessage, threadName, success, failureMessage, bytes, Latency`. `elapsed` is service time; `Latency` is scheduled-to-complete latency. Every column carries a real per-row value; no placeholder columns exist.
+- **EX-3 (MUST)** 0.1.3 baseline CSV columns are: `timeStamp, elapsed, label, responseCode, responseMessage, threadName, success, failureMessage, bytes, Latency`. `elapsed` is service time; `Latency` is scheduled-to-complete latency. Every column carries a real per-row value; no placeholder columns exist. **[0.2.0 planned]** CSV v2 column hygiene normalizes casing/units and pairs with the `ExperimentResult.query` → `ExperimentResult.origin` rename (`core-config-spec.md` CC-17), while `report` continues to accept prior layouts by header name.
 - **EX-4 (MUST)** The `report` subcommand reads CSV columns **by header name** and accepts both the current 10-column layout and the legacy 17-column layout. A missing required column is an error, never a silent misread.
 - **EX-5 (MUST)** Per-request exports draw only from the bounded retention ring (50,000 entries). A longer run exports its most recent window and says so via the eviction count in the summary. Totals never derive from the ring.
 - **EX-6 (MUST)** File naming is `<prefix>_<timestamp>.csv`, `.json`, `_summary.json`, decided by the CLI caller; exporters take explicit paths.

@@ -52,7 +52,7 @@ Out of scope: sandbox resource ceilings, flag renames, thresholds, and machine-r
 - **Measurement validity is architectural.** Any design that can emit latency numbers not describing the target is defective even if the code is correct.
 - **Facade over modules.** Reason: embedders get validated entry points; internals stay refactorable. Rejected: exposing every subsystem type.
 
-Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0003-bounded-memory.md`, `0004-measurement-validity.md`, `0005-single-crate-domain-modules.md`, `0006-terminal-guard-raii.md`, `0007-zero-mock-testing.md`.
+Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0003-bounded-memory.md`, `0004-measurement-validity.md`, `0005-single-crate-domain-modules.md`, `0006-terminal-guard-raii.md`, `0007-zero-mock-testing.md`, `0008-bounded-permit-wait.md`, `0009-tui-views-and-history-store.md`.
 
 ## Verification
 
@@ -62,5 +62,5 @@ Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-termin
 
 ## Open questions
 
-- Sandbox enforcement mechanism and semantics (ADR-0001, Phase 2).
+- Sandbox enforcement implementation (ADR-0001, locked for 0.1.5–0.1.9 → 0.2.0 in `docs/cli-and-sandbox-spec.md`).
 - Real-time steering of a running load from the TUI (currently observation only).

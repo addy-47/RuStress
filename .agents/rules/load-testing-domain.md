@@ -4,60 +4,62 @@ description: Domain glossary and flag conventions for a load-testing tool, mappe
 
 # RuStress — Load-Testing Domain
 
-RuStress speaks the industry vocabulary below. Where a RuStress name differs from the standard name, the table in §4 is the migration map for 0.1.3 (see ADR-0002). Never invent a third synonym.
+RuStress speaks the industry vocabulary below. The canonical 0.2.0 contract follows ADR-0002; never invent a third synonym.
 
-## 1. Load models (the core distinction)
+## 1. Ubiquitous Language (Load Models & Timing)
 
 | Term | Meaning | RuStress |
 |---|---|---|
-| **Open model / arrival rate** | Iterations start on a wall-clock schedule, independent of completions. Decouples offered load from target response time. | RPS mode (`--rate`, `Config::target_rps`, `Mode::Rps`) |
-| **Closed model / virtual users (VUs)** | A fixed pool of workers; next iteration starts only after the previous finishes (+ think time). Offered load falls as the target slows. | Users mode (`--users`/`-n`, `num_users`, `Mode::Users`) |
-| **Iteration** | One execution of the script/request by a VU (k6). | One HTTP request execution |
-| **Think time** | Pause between a VU's iterations. | `think_time_ms`, default `0`, cap `MAX_THINK_TIME_MS` (300 000), exposed as `--think-time` (Phase 1 closes the CLI gap) |
-| **Coordinated omission** | Closed-model bias: when the target stalls, scheduled work is never sent and its long latencies never sampled, so percentiles look healthy while users queue. Named by Gil Tene. | Open mode must drop-and-count on saturation, never queue (§3) |
-| **Dropped iterations** | Open-model iterations that could not start (k6). | `dropped_scheduled` — must be surfaced in TUI and headless summary |
+| **Open-loop / arrival rate** | Iterations start on a wall-clock schedule, independent of completions. Decouples offered load from target response time. | RPS mode (`--arrival-rate`, alias `--rate`/`-r`, `Config::target_rps`, `Mode::Rps`) |
+| **Closed-loop / virtual users (VUs)** | A fixed pool of workers; next iteration starts only after the previous finishes (+ think time). Offered load falls as the target slows. | Users mode (`--vus`, alias `--users`/`-n`, `Config::num_users`, `Mode::Users`) |
+| **Iteration** | One execution of the configured request or script command by a VU or arrival slot. | One HTTP request or script execution |
+| **Think time** | Pause between consecutive iterations of a closed-loop VU. | `think_time_ms` (default `0`, cap `MAX_THINK_TIME_MS = 300_000`, CLI `--think-time`) |
+| **Coordinated omission** | Closed-model bias: when the target stalls, scheduled work is never sent and its long latencies go unsampled, making percentiles look artificially healthy. Named by Gil Tene. | Open mode drops-and-counts on saturation, never queues unboundedly (§3) |
+| **Dropped iterations** | Open-model iterations that could not start within the bounded permit wait. | `dropped_scheduled` — surfaced in TUI and headless summary |
+| **`service_time`** | Request start → response complete. Describes the target alone. | `service_time` HDR histogram (`*_service_ms`) |
+| **`queue_wait`** | Scheduled instant → request start (permit wait / dispatch delay). Describes generator backlog. | `queue_wait` (`avg_queue_wait_ms`; component of `latency`) |
+| **`latency` (end-to-end)** | Scheduled instant → response complete (`queue_wait + service_time` from a single clock read). Describes target *plus* generator delay. | `latency` HDR histogram (`*_latency_ms`, planned 0.1.5+ / 0.2.0) |
 
-k6 reference semantics: arrival-rate executors are open; VU executors are closed and subject to coordinated omission. State the model in every report — a number without its model is not interpretable.
+State the load model in every report — a latency number without its model is not interpretable.
 
-## 2. Test types (intent, not just shape)
+## 2. Test Types (Intent, Not a Flag)
 
 | Type | Intent | Typical RuStress shape |
 |---|---|---|
-| Smoke | Minimal load; does it run at all? | Dummy target, 10 RPS, 30s |
+| Smoke | Minimal load; does it run at all? | Dummy target, 10 RPS, `30s` |
 | Load | Expected peak production traffic | Steady rate/VUs at expected peak |
-| Stress | Beyond expected peak to find the breaking point | Ramp past peak until errors/saturation |
+| Stress | Beyond peak to find the breaking point | Ramp/stages past peak until errors or saturation |
 | Spike | Sudden step change | Ramp-up ≈ 0 to peak |
 | Soak / endurance | Sustained load; leaks, drift, exhaustion | Long steady phase, small bodies |
-| Breakpoint | Ramp until failure to find max capacity | Slow indefinite ramp, abort on error budget |
+| Breakpoint | Ramp until failure to find max capacity | Slow ramp, abort/fail via thresholds |
 
-RuStress has no test-type flag today and does not need one — type is intent expressed through rate/VU + ramp + duration (§3). Do not add a `--type` enum that duplicates those knobs.
+Do not add a `--type` enum — intent is expressed through rate/VUs + ramp/stages + duration.
 
-## 3. Ramp, stages, and thresholds
+## 3. Ramps, Stages, and Thresholds
 
-- **Stages:** ramp-up → steady → ramp-down. RuStress models one linear ramp each way (`runner/ramp.rs`, pure functions of elapsed time). Multi-stage profiles (k6 `stages[]`) are a 0.1.3+ candidate — pure-function shape must be preserved.
-- **Thresholds (k6):** pass/fail assertions on metrics (e.g. `p(95) < 500ms`, `errors < 1%`) driving the exit code. RuStress has none today. **0.1.3 candidate, spec required** (`docs/cli-and-sandbox-spec.md`): thresholds are additive, evaluated from `StatsSnapshot`, and a breached threshold exits `1` with the breach named on stderr.
-- **Saturation honesty:** open mode drops and counts; closed mode is bounded by `num_users` alone (no second hidden concurrency control — see `Config::max_concurrency` docs).
-- **End-time bound (0.1.3 retro):** every wait is clamped to `start + total_duration()` (`end_time`). Dispatch stops at `end_time`; `sleep_until` deadlines are `min(next_deadline, end_time)`, never the raw next slot. A ramped natural expiry must end the run within one sleep slice of the deadline — ending seconds late means the sleep outlived the schedule.
-- **Ramp sleep slicing (0.1.3 retro):** during ramp-up/ramp-down the scheduler re-evaluates `current_rps` at least every 50 ms (sleep slices ≤50 ms); during steady state a single deadline-bounded sleep to the next slot is correct. A long un-sliced sleep during a ramp silently applies a stale rate for the whole sleep.
-- **O(1) missed-slot drop (0.1.3 retro):** when the schedule falls behind, missed slots are dropped by arithmetic (skipped count from elapsed ÷ period, counted once via `record_scheduled_drops`), never by iterating slot-by-slot. A per-slot loop after a stall is ~1M synchronous iterations at high RPS and freezes the scheduler it is meant to resync.
+- **Single ramp & multi-stage profiles:** `runner/ramp.rs` models ramp-up → steady → ramp-down as pure functions of elapsed time. Multi-stage profiles (`--stages`, planned 0.1.8) extend this while preserving pure-function shape.
+- **Thresholds (k6-style):** repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) evaluated purely on post-drain `StatsSnapshot`. Breach exits `1` naming each breach on stderr; malformed exits `2` before workers spawn.
+- **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode).
+- **End-time bound:** every wait clamps to `start + total_duration()` (`end_time`). `sleep_until` deadlines are `min(next_deadline, end_time)`.
+- **Ramp sleep slicing:** during ramps the scheduler re-evaluates `current_rps` at least every 50 ms (sleep slices ≤50 ms); steady state uses a single deadline-bounded sleep.
+- **O(1) missed-slot drop:** missed slots are dropped by arithmetic (`record_scheduled_drops`), never by iterating slot-by-slot.
 
-## 4. Flag conventions and the 0.1.3 rename map
+## 4. Flag Conventions (ADR-0002)
 
-Industry norms researched for this calibration: k6 (`--vus`, arrival-rate executors, Go-style durations `30s/2m`), wrk (`-t` threads, `-c` connections, `-d` duration), hey (`-n` total requests, `-c` concurrency, `-q` rate), vegeta (`-rate`, `-duration`, `-workers/-max-workers`, `-timeout`). Cross-tool norm: **durations are Go-style (`30s`, `2m`, `1h`)**, not bare seconds.
+Cross-tool norm (k6, wrk, hey, vegeta): **Go-style durations (`30s`, `2m`, `1h30m`, `500ms`)**, bare-number seconds accepted for back-compat.
 
-Decision (your call, ADR-0002): 0.1.3 **may rename**. Rules for the rename:
+1. **Canonical names & aliases:** `--vus` (alias `--users`/`-n`), `--arrival-rate` (alias `--rate`/`-r`), `--think-time` (duration-parsed). Deprecated aliases remain visible in `--help` for at least one minor release with deprecation notes; config keys keep `#[serde(alias)]`.
+2. **Conflict rule:** passing both a canonical flag and its alias, or mixing open and closed model flags, exits `2` naming both. Last-one-wins is banned.
+3. **Full CLI exposure:** every `Config` field is CLI-exposed. `-H` without `:` exits `2`. Bound flags state default, maximum, and memory consequence in `--help`.
+4. **Precedence (0.2.0):** `CLI > env > file > defaults`.
+5. **TLS & protocol (0.2.0):** verify TLS by default; opt-in `--insecure`, `--cacert <PATH>`, `--http2`.
 
-1. New canonical names use industry terms (`--vus` alongside/then replacing `--users`; `--arrival-rate` documented as the open-model name for `--rate`; duration flags accept `30s`/`2m`).
-2. Old names keep working as visible aliases for one minor release with a deprecation note; config-file keys keep serde aliases. Removal happens in a later minor with a changelog entry — never silently.
-3. Every flag that exists in `Config` is exposed on the CLI (`think_time_ms` via `--think-time` and script mode via `--command` land in Phase 1). `--rate` and `--users` conflict (clap `conflicts_with`); `--rate` forces `Mode::Rps` exactly as `--users` forces `Mode::Users`. `-H` without `:` exits `2`, never silently drops the header.
-4. A flag whose value is a bound (concurrency, pool, timeout, sandbox ceilings) must state its default, its maximum, and its memory consequence in `--help` (see `DEFAULT_MAX_CONCURRENCY` docs).
-5. Units in names where ambiguity is possible (`--timeout` seconds today → duration parsing must keep seconds valid).
+## 5. Measurement Vocabulary (Never Conflate)
 
-## 5. Measurement vocabulary (never conflate)
-
-- `service_time`: request start → response complete. Describes the target.
-- `latency` (scheduled → response): includes generator queue wait. Describes the system under test *plus* the generator.
-- `dropped_scheduled > 0` ⇒ latency figures are invalid as target measurements. Visible in TUI + summary, not only in report files.
-- Bytes are counted from the response stream, never from `content_length()` (absent on chunked responses).
+- `service_time`: request start → response complete (target).
+- `queue_wait`: scheduled → request start (generator wait).
+- `latency`: scheduled → response complete (`queue_wait + service_time`).
+- `dropped_scheduled > 0` ⇒ `measurement_valid = false`; latency figures describe the generator, not the target, and MUST be flagged in TUI and summary.
+- Bytes are counted from the response stream, never from `content_length()`.
 
 Full rules: `telemetry-seams.md`.

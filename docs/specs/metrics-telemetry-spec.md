@@ -27,7 +27,8 @@
 
 ## Snapshot fields (contract)
 
-Totals: requests, success, failures, inflight, dropped_scheduled, dropped_results (ring evictions), bytes. Percentiles over service time: p50/p90/p95/p99/max/mean (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid`.
+- **0.1.3 baseline:** Totals: `requests`, `success`, `failures`, `inflight`, `dropped_scheduled`, `dropped_results` (ring evictions), `bytes`. Percentiles over service time: `p50`/`p90`/`p95`/`p99`/`max`/`mean` (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid` (single-owner on `StatsSnapshot`).
+- **[0.2.0 planned]:** Add a dedicated sharded end-to-end **`latency` histogram** (`queue_wait + service_time`) alongside the `service_time` histogram. Expose **`p99.9`** and **`min`** on both distributions in `StatsSnapshot` with consistent explicit unit suffixes (`_service_ms` vs `_latency_ms`, or `_us` where specified). `measurement_valid` remains single-owner on `StatsSnapshot`.
 
 ## Vocabulary
 
@@ -46,6 +47,6 @@ Totals: requests, success, failures, inflight, dropped_scheduled, dropped_result
 - Success-plus-error, error-key budget, sample-marker, and validity unit tests at the collector seam (the only seam that can inject `success=true` with an error).
 - Release aggregation bench with construction-baseline-subtracted allocation deltas.
 
-## Open questions
+## Open questions / 0.2.0 planned work
 
-- A dedicated `latency` histogram (vs derived queue wait) is Phase 2 evaluation material; today percentiles cover service time and queue wait is reported as an average.
+- Dedicated `latency` histogram (`queue_wait + service_time`) alongside `service_time` histogram, plus `p99.9` and `min`, is locked for 0.1.5–0.1.9 → 0.2.0.

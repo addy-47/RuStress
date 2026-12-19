@@ -1,42 +1,50 @@
-# Spec — Phase 2: CLI terminology, sandbox ceiling, thresholds
+# Spec — 0.2.0 Contract: CLI Terminology, Sandbox Ceiling, Thresholds & TLS
 
-> **Phase split (2026-12-12).** Version 0.1.3 is Phase 1 hardening only (specs in `docs/specs/`, tickets in `.scratch/phase1-hardening/`). Everything in this document is Phase 2 (post-0.1.3). The `RLIMIT_AS` sandbox row in §2 is superseded by the ADR-0001 amendment: cgroup v2 primary, RSS watchdog fallback. `NO_COLOR` stripping moves into Phase 1; `--json` and thresholds stay Phase 2.
+> **Release status (2026-12-19).** Locks the 0.2.0 target contracts implemented across 0.1.5–0.1.9. Active 0.1.3 baseline behaviour lives in `docs/specs/`. Never use `RLIMIT_AS` or `RLIMIT_RSS` as an RSS ceiling (ADR-0001).
 
-- **Status:** Draft for Phase 2 implementation (calibrated 2026-12-12; amended 2026-12-12). Decisions: ADR-0001 as amended (sandbox), ADR-0002 (renames).
-- **Tier:** Production (`PRODUCT.md`). Every behaviour below lands with tests per `testing-governance.md`; sandbox + rename paths are `create-test` → `qa` → `mutate` mandatory.
+- **Status:** Locked contract for 0.1.5–0.1.9 → 0.2.0. Decisions: ADR-0001 (native sandbox), ADR-0002 (terminology & flags), ADR-0009 (TUI views & history).
+- **Tier:** Production (`PRODUCT.md`). Every behaviour below lands with tests per `testing-governance.md`.
 
-## 1. Terminology and flags (ADR-0002)
-
-| Behaviour | Requirement |
-|---|---|
-| Durations | All duration flags/timeouts accept `30s`, `2m`, `1h30m` **and** bare seconds (back-compat). Invalid unit ⇒ exit `2`, message names the flag and expected forms. Parsing lives in `core` (leaf) or `cli`? — decide in plan; must be unit-tested pure. |
-| `--vus` | Canonical closed-model flag, writes `num_users`. `--users`/`-n` remain visible aliases with deprecation note. |
-| `--arrival-rate` | Canonical open-model flag, writes `target_rps`. `--rate`/`-r` remain visible aliases. |
-| `--think-time` | New CLI flag for `think_time_ms` (duration-parsed; config key unchanged). |
-| Help text | Every flag states model (open/closed), default, and bound consequence where applicable. Domain terms defined inline (`load-testing-domain.md`). |
-
-Conflict rule: passing both a flag and its alias — last one wins is **banned** (ambiguous). Prefer: error exit `2` naming both. Decide explicitly in plan; either way, test it.
-
-## 2. Sandbox ceiling (ADR-0001)
+## 1. Terminology, Flags & Precedence (ADR-0002)
 
 | Behaviour | Requirement |
 |---|---|
-| Flags | `--max-rss-mb <N>` (0 = off), `--max-cpu-secs <N>` (0 = off). Validate: bounds named in `constants.rs`, `validate()` rules, maxima documented. |
-| Binary path | Supervisor re-execs worker child under cgroup v2 `memory.max`/`cpu.max` (`systemd-run --user --scope`); `RLIMIT_CPU` on the child. `RLIMIT_AS` is **not** used as an RSS proxy (ADR-0001 amendment). Supervisor forwards SIGINT/SIGTERM, waits, restores terminal, maps child death to exit `1` with stderr message naming the ceiling hit. |
-| Library path | Watchdog samples RSS each stats tick; past ceiling ⇒ cancel token ⇒ drain ⇒ partial summary flagged invalid; `LoadEngine::run` returns normally so embedders decide exit codes. |
-| Tests | Real dummy target + `/big`: run with ceiling below steady RSS ⇒ run aborts before host pressure, terminal-guard structural test still green, exit code asserted. Positive control: same run with ceiling off completes. `#[ignore]` the heavy variant per hazard rule. Non-Unix: watchdog-only test path. |
+| Precedence | `CLI > env > file > defaults`. Unset CLI/env values never overwrite lower tiers. Explicit missing `--config` exits `2`. |
+| Durations | All duration flags/timeouts accept Go-style durations (`30s`, `2m`, `1h30m`, `500ms`) **and** bare-number seconds for back-compat. Invalid unit ⇒ exit `2` naming flag and expected forms. Parsing is pure and unit-tested. |
+| `--vus` | Canonical closed-model flag, writes `num_users`. `--users`/`-n` remain visible deprecated aliases. |
+| `--arrival-rate` | Canonical open-model flag, writes `target_rps`. `--rate`/`-r` remain visible deprecated aliases. |
+| `--think-time` | Duration-parsed CLI flag for `think_time_ms` (default `0`, max `300_000 ms`). |
+| `--stages` | Multi-stage ramp profile (planned 0.1.8). Implemented as pure functions of elapsed time (`runner/ramp.rs`); mutually exclusive with conflicting single-stage flags (exit `2`). |
+| Conflicts | Passing both a canonical flag and its deprecated alias (e.g. `--vus` and `--users`), or both open- and closed-model flags (`--arrival-rate`/`--rate` with `--vus`/`--users`), exits `2` naming both. Last-one-wins is banned. |
+| TLS & HTTP/2 | Default client verifies TLS certificates (unconditional `danger_accept_invalid_certs(true)` removed from default contract). Opt-in flags: `--insecure`, `--cacert <PATH>`, `--http2`. |
+| Help text | Every flag states load model (open/closed), default, maximum, and memory consequence where applicable. Domain terms defined inline (`load-testing-domain.md`). |
 
-## 3. Thresholds (k6-style pass/fail gates)
+## 2. Native OS Sandbox Ceiling (ADR-0001)
 
-- Flags/config: repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) on `StatsSnapshot` after drain. Breach ⇒ exit `1`, each breach named on stderr. Malformed threshold ⇒ exit `2` at startup, before workers spawn.
-- Evaluation is pure and unit-tested; no threshold may read the retention ring.
+Always-on native OS isolation — **not Docker** (avoids daemon requirement, NAT latency distortion, and `cargo install rustress` friction).
 
-## 4. Output hygiene
+| Behaviour | Requirement |
+|---|---|
+| Flags | `--max-rss-mb <N>` (0 = off), `--max-cpu-secs <N>` (0 = off), `--cpus <N>` (0 = auto/unpinned), `--sandbox=auto|strict|off` (default `auto`). Bounds named in `core/constants.rs` and validated before launch. |
+| `--sandbox=auto` | Best-effort native isolation. Linux with cgroup v2 user scope: supervisor re-execs worker child under `systemd-run --user --scope` with `MemoryMax`, `CPUQuota`/cpuset, and `RLIMIT_CPU`. macOS/Windows/fallback: in-process RSS watchdog + Tokio worker cap (`--cpus`) with a stderr warning. |
+| `--sandbox=strict` | Requires hard OS isolation; fails fast (exit `2` if unavailable at preflight, exit `1` if scope setup fails) rather than degrading to watchdog fallback. |
+| `--sandbox=off` | Disables supervisor sandbox; `Config` bounds and caps remain active. |
+| Banned mechanisms | `RLIMIT_RSS` (unenforced on Linux since 2.6.24) and `RLIMIT_AS` (caps virtual arenas, not RSS) MUST NOT be used. |
+| Breach handling | Supervisor forwards SIGINT/SIGTERM, waits, restores terminal, prints actionable stderr message naming the ceiling hit, marks partial export invalid, and exits `1`. |
+| Library path | Watchdog samples RSS at stats cadence (`/proc/self/statm` Linux, `mach_task_basic_info` macOS), cancels via `CancellationToken`, drains, flags partial summary invalid, and returns normally. |
 
-- `--json`: final summary as one JSON document on stdout (schema = `_summary.json` fields + `thresholds` results); banner/progress stay stderr/TTY-only. `--quiet` with `--json` prints only the JSON.
-- `NO_COLOR`: honoured everywhere ANSI is emitted, including `--help` banner (clap colour control) and TUI theme fallbacks. Non-TTY stdout disables colour/spinners (verify existing auto-suppression; close gaps).
-- Exit codes per `cli-and-tui.md` §2 table; sandbox abort and threshold breach both `1` but with distinct stderr headlines tests can match.
+## 3. Thresholds (Pass/Fail Gates)
 
-## 5. Out of scope for 0.1.3
+- Repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) evaluated purely against post-drain `StatsSnapshot` (never the retention ring).
+- Breach ⇒ exit `1`, each breach named on stderr.
+- Malformed threshold ⇒ exit `2` at startup, before workers spawn.
 
-Multi-stage ramps, `--type` test-type enum, distributed generation, Windows supervisor parity beyond watchdog fallback.
+## 4. Output Hygiene
+
+- `--json`: prints final summary as one JSON document on stdout (`schema_version: 2` fields + `thresholds` results). Banner/progress stay stderr/TTY-only. `--quiet` with `--json` prints only the JSON.
+- `NO_COLOR`: honoured everywhere ANSI is emitted (clap `--help`, banners, TUI fallback to `mono`). Empty `NO_COLOR=""` is treated as unset.
+- Exit codes: `0` success & thresholds passed, `1` runtime failure / panic / measurement invalid / sandbox breach / threshold breach (distinct stderr headlines), `2` invalid flags / conflict / malformed config or threshold / unavailable `--sandbox=strict`, `130` SIGINT/SIGTERM after drain.
+
+## 5. Out of Scope for 0.2.0
+
+`--type` test-type enum, distributed load generation, Docker-based sandboxing, Windows supervisor parity beyond watchdog + Tokio worker cap.

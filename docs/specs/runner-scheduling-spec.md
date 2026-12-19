@@ -36,19 +36,20 @@
 
 - **RN-10 (MUST)** One clock read per request: `latency == queue_wait + service_time` exactly, from a single finished instant.
 - **RN-11 (MUST)** Response bodies are streamed and counted from the stream, never `content_length()`. Draining stops past 8 MiB: reading stops, a drain-cap failure is recorded, and the response (and its dirty keep-alive socket) is dropped. Clean responses keep socket reuse.
-- **RN-12 (MUST)** Captured body text is materialised and retained only for `status >= 400` or a stream/drain error, capped at 2,048 bytes with one truncation marker. Clean responses retain nothing regardless of size.
+- **RN-12 (MUST)** Captured body text is materialised and retained only for `status >= 400` or a stream/drain error, capped at 2,048 bytes with one truncation marker. Clean responses retain nothing regardless of size. **[0.2.0 planned]** Lazy error-body capture avoids allocating/buffering capture buffers until an error status or stream failure is actually observed.
 - **RN-13 (MUST)** The script path contains no `expect()`: missing piped stdio and stdout-task failures propagate as `io::Error`. Capture is truncated exactly once, byte-capped and UTF-8-boundary-safe, marker preserved.
 - **RN-14 (MUST)** Script commands compile once at construction; a bad script template fails startup. Per-iteration work renders the stored handle only.
 
 ### Client
 
 - **RN-15 (MUST)** Pool settings come from config independently: `pool_max_idle_per_host` (default 64, max 2,000) bounds retained sockets; `pool_idle_timeout_secs` (default 15 s, max 300) bounds idle lifetime. Neither derives from `max_concurrency`.
+- **RN-15a (MUST) [0.2.0 planned]** TLS certificate verification is enabled by default (unconditional `danger_accept_invalid_certs(true)` removed from default contract). Opt-in controls: `--insecure`, `--cacert <PATH>`, and `--http2`.
 
 ### Prepared requests
 
 - **RN-16 (MUST)** All decidable work happens in `PreparedRequest::new`: method and header validation (pre-parsed `HeaderName`/`HeaderValue`), content-type detection, `@file` loading, eager template compilation. An empty `@file` body maps to no body and no Content-Type, identically to an empty inline body.
 - **RN-17 (MUST)** The engine holds one `Arc<PreparedRequest>`; spawn paths clone the `Arc`. Static bodies are `bytes::Bytes`. Static requests allocate no template context or UUID.
-- **RN-18 (MUST)** Ramp functions are pure functions of elapsed time (linear up, steady, linear down).
+- **RN-18 (MUST)** Ramp functions are pure functions of elapsed time (linear up, steady, linear down). **[0.2.0 planned]** Multi-stage ramp profiles (`--stages`, 0.1.8) extend `runner/ramp.rs` while preserving the pure-function shape (`target_at(elapsed) -> f64`).
 
 ### Retention and stats entry points
 
@@ -57,7 +58,7 @@
 
 ## Lifecycle
 
-- **RN-21 (MUST)** `RunController` owns start/stop/shutdown. `stop()` cancels scheduling; admitted work drains via the inflight barrier. A finished controller reports its recorded failure to the TUI (FAILED, not completion).
+- **RN-21 (MUST)** `RunController` owns start/stop/shutdown. `stop()` cancels scheduling; admitted work drains via the inflight barrier. A finished controller reports its recorded failure to the TUI (FAILED, not completion). **[0.2.0 planned]** Replace polling drain wait with a `tokio::sync::Notify` drain barrier so completion wakes immediately without timer latency.
 - **RN-22 (MUST)** Process signals are translated to cancellation by the shared `ShutdownSignals` helper (registered eagerly before terminal takeover and before engine spawn). First signal drains; second signal force-quits.
 
 ## Verification
