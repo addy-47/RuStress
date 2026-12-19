@@ -19,6 +19,7 @@ RuStress drives open-loop (arrival-rate) and closed-loop (virtual-user) HTTP loa
 ## Contents
 
 - [Installation](#installation)
+- [Screenshots](#screenshots)
 - [Quick start](#quick-start)
 - [Load models](#load-models)
 - [Command-line reference](#command-line-reference)
@@ -45,6 +46,18 @@ cd RuStress
 cargo build --release
 ./target/release/rustress --help
 ```
+
+## Screenshots
+
+| Setup (Open-Loop, Charcoal Dark) | Setup (Closed-Loop, Cream Light) |
+|---|---|
+| ![Setup Open-Loop Dark](public/screenshots/setup-dark.png) | ![Setup Closed-Loop Light](public/screenshots/setup-light.png) |
+
+| Live Dashboard (Real `/fast` Run) | History & Reports (Real `/error` Run) |
+|---|---|
+| ![Live Dashboard](public/screenshots/live-dashboard.png) | ![History & Reports](public/screenshots/history.png) |
+
+![Tokyo Night Theme](public/screenshots/theme-tokyo-night.png)
 
 ## Quick start
 
