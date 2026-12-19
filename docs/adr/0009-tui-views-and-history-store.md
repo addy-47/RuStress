@@ -24,3 +24,8 @@
 - (+) Clear 3-view mental model; no modal spam on first launch; bounded disk footprint.
 - (+) Re-running or comparing historical runs requires no shell archaeology.
 - (−) History pruning drops the oldest runs past 500 entries or 50 MiB. Explicit `--out` exports remain untouched because they are user-owned files outside the store.
+
+## Amendment (2026-12-19, doc-hardening retro)
+
+- **Footer lock (0.3.0):** the status footer is fixed — bottom-left: run state + `Shift+←/→` view navigation; bottom-right: `?` Help. No additional always-on footer widgets without an ADR note (the 0.2.0 churn loop, retro S10).
+- **Non-blocking history loading (0.3.0):** `[3] History` must not synchronously parse the full store directory on the event-loop thread (0.2.0 `list()` cost is O(all files on disk), run at startup and on every view switch). Loading moves off-loop (`spawn_blocking` or incremental) behind the existing 500-entry/50 MiB bounds; correctness of bounds is unchanged.

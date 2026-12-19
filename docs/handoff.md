@@ -1,5 +1,7 @@
 # RuStress Handoff — `0.2.0` Local State (2026-12-19)
 
+> **Update 2026-12-19 (architect takeover):** items decided/corrected since this handoff are removed or pointer-replaced below — unified config format + constants boundary (**ADR-0010**), collections/cURL (**ADR-0011**), eval parity (**ADR-0012**), footer lock (ADR-0009 amendment), bracketed-paste scope (ADR-0006 amendment), `??`-in-URL mechanism (`.scratch/report.md` Q1), VU spawn ramping already exists when `ramp_up_secs > 0` (`.scratch/report.md` Q12). Still-open items live in `docs/backlog.md`; still-pending implementations from §3 are tracked there as D8. `docs/cli-and-sandbox-spec.md` no longer exists (folded into `cli-spec.md`).
+
 > Clean handoff for the next agent. **Local commits only** — nothing has been pushed to GitHub or published to crates.io. Do **not** execute `src/` changes from this file without owner alignment first.
 
 ---
@@ -38,7 +40,7 @@ On a fresh install (`cargo install rustress` or copying the binary):
 | Binary | `$CARGO_HOME/bin/rustress` (or chosen path) | **8.7 MB** | On install |
 | TUI theme config | `$XDG_CONFIG_HOME/rustress/tui.toml` (fallback `~/.config/rustress/tui.toml`; override `RUSTRESS_TUI_CONFIG_DIR`) | < 1 KB | Only when picking a theme in TUI |
 | Run history store | `$XDG_DATA_HOME/rustress/runs/*.json` (fallback `~/.local/share/rustress/runs/`; override `RUSTRESS_DATA_DIR`) | Bounded: max **500** entries / **50 MiB** total / **1 MiB** per file (`src/core/constants.rs`) | After a completed TUI run with `requests > 0` |
-| Explicit exports | `<prefix>_<ts>.csv`, `.json`, `_summary.json` | Bounded by `RESULT_LOG_CAPACITY` (50k ring) for CSV/JSON; ~1 KB for summary | Only when `--out <prefix>` is passed |
+| Explicit exports | `<prefix>_<ts>.csv`, `.json`, `_summary.json` | Bounded by `RESULT_RING_CAPACITY` (50k ring) for CSV/JSON; ~1 KB for summary | Only when `--out <prefix>` is passed |
 
 **Zero hidden files, zero daemons, zero background services, zero `.rustress/` directory.** Note: 11 old test files from before `tests/tui_test.rs` isolation still sit in `~/.local/share/rustress/runs/` (owner can clear with `rm -f ~/.local/share/rustress/runs/*.json`).
 
@@ -48,17 +50,13 @@ On a fresh install (`cargo install rustress` or copying the binary):
 
 From the owner's latest live screenshot (`120+` col terminal, `target/release/rustress` `0.2.0`):
 
-1. **Bottom footer bar is far too cluttered (`src/tui/app.rs`, `src/tui/commands.rs`):**
-   - Currently prints 9 cyan pill keycaps (`Esc/Ctrl+C/Ctrl+Q Quit`, `Ctrl+R Run`, `Ctrl+B 2 Dash`, `Ctrl+B 3 Hist`, `Shift+Right Next`, `Shift+Left Prev`, `Tab Field`, `Shift+Tab PrevF`, `Ctrl+P Palette`, `Ctrl+T Theme`).
-   - Owner wants a **minimal, calm footer**: 1–2 essential hints on the left (e.g., how to run + navigate with arrows) and a simple **`?` Help** hint on the right.
-2. **`LOAD MODEL` is not mouse-clickable (`src/tui/views/runner.rs`):**
+1. **Bottom footer bar clutter (`src/tui/app.rs`, `src/tui/commands.rs`):** *decision locked* — minimal footer (bottom-left Run + `Shift+←/→` nav; bottom-right `?` Help) per ADR-0009 amendment 2026-12-19. Implementation tracked in `docs/backlog.md` D8.
+2. **`LOAD MODEL` radio rows focus-only on click (`src/tui/views/runner.rs`):** *implementation pending, backlog D8* (mechanism in `.scratch/report.md` Q2). Original note:
    - Clicking the `(*) RPS` or `( ) VUs` radio rows does not toggle/select them; currently only `Space` works when the box is focused.
    - Make both radio rows clickable directly via mouse AND clearly indicate `Click / Space`.
-3. **Hardcoded constants vs user-configurable settings (`src/core/constants.rs`):**
-   - Owner questioned why all limits/defaults are hardcoded constants instead of user-configurable (e.g., in a `config.yaml` / unified config file).
-   - **Clarification needed:** Currently TOML is used for `--config <path>` (`src/core/config.rs`) and `tui.toml` (`src/tui/theme.rs`). Decide whether to unify into one `~/.config/rustress/config.toml` (or `config.yaml`, requiring a YAML dep) exposing user-overridable defaults/limits while retaining hard safety ceilings to protect host stability.
+3. **Hardcoded constants vs user-configurable settings:** *decided* — ADR-0010 locks all-TOML unified `~/.config/rustress/config.toml` absorbing `tui.toml`, precedence, and the tunable-vs-structural constants boundary (full table in ADR-0010 §5 / `.scratch/report.md` Q7). Implementation is 0.3.0 work.
 4. **Setup visual nit from latest screenshot:**
-   - Default `URL:` value in owner's screenshot showed `??` (likely typed keys or terminal input quirk — verify initial buffer value on fresh launch).
+   - Default `URL:` value showed `??` — *answered* (`.scratch/report.md` Q1): `?` help is disabled in text fields, so `?` presses type into the focused URL. No startup input synthesis exists; zero-keypress `??` remains UNKNOWN.
    - Flat horizontal lines in `TRAFFIC SCHEDULE` preview at `Ramp Up=0, Ramp Down=0` look slightly noisy with horizontal gaps between every row on tall terminals — consider a cleaner solid block or thinner outline curve.
 5. **History `README` / UX review:** Owner still finds the overall TUI unintuitive/hassle to use; next agent should do a real UX simplification pass **with the owner** before changing more code.
 
@@ -68,20 +66,17 @@ From the owner's latest live screenshot (`120+` col terminal, `target/release/ru
 
 ### Pending Technical Items
 - **Install competitor tools & run full eval campaign:** `k6`, `oha`, `vegeta`, and `wrk2` are **not installed** locally. (Do **not** ask for or store passwords in docs.) Run `benches/eval` comparing `0.2.0` vs `/home/addy/.local/bin/rustress` (`0.1.3`) vs installed competitors and regenerate `docs/eval/report.md` from real JSONL outputs.
-- **Fix eval `S17` root cause (`benches/eval/target.rs`):** `route_noop` never drains 5 MiB POST bodies, causing hyper keep-alive broken-pipe failures on both baseline and current.
+- **Fix eval `S17` (`benches/eval/target.rs`):** root cause + decision recorded (ADR-0012 §3, `.scratch/report2.md` Q6); implementation in `docs/backlog.md` D3.
 - **Chaos & breaking-point testing (cloud/VM recommended):**
   - Not yet run: 1M RPS sweeps, multi-hour soak tests, `tc netem` latency/packet-loss/TCP-reset chaos, live cgroup OOM-kill recovery.
   - Recommended setup: two isolated cloud VMs/containers (generator separated from target), container `--memory`/`--cpus` caps + RuStress `--sandbox=strict --max-rss-mb <N> --cpus <N>`.
-- **Closed-loop VU ramping:** `run_users()` spawns all VUs immediately without ramping. Decide whether to add VU ramp support or keep ramps open-loop only.
 - **`pin-project-lite v0.2.17` yanked warning** in `Cargo.lock` (reported during `cargo publish --dry-run`).
 - **Remove 11 stale test runs** from `~/.local/share/rustress/runs/` (optional owner cleanup).
 
 ### Owner Questions Still Open for Next Agent
-1. Unified config file format and path: keep TOML (`~/.config/rustress/config.toml`) or add YAML (`config.yaml`), and which constants should be user-overridable vs hard safety ceilings?
-2. Exact minimal footer copy and navigation model preferred for `[1] Setup`, `[2] Live Dashboard`, and `[3] History`.
-3. Whether to add Closed-Loop VU ramping (`run_users()`) in a future release.
-4. Where and how to run the breaking-point/chaos tests (local cgroup vs cloud VM) and whether to install `k6`/`oha`/`vegeta`/`wrk2` locally for the eval comparison.
-5. Approval gate before pushing `master` to GitHub or publishing `0.2.0` to crates.io.
+1. Where and how to run the breaking-point/chaos tests (local cgroup vs cloud VM) and whether to install `k6`/`oha`/`vegeta`/`wrk2` locally for the eval comparison. (Parity/regression rules for that campaign are locked in ADR-0012.)
+2. Approval gate before pushing `master` to GitHub or publishing `0.2.0` to crates.io. (Tracked as `docs/backlog.md` A1.)
+~~Closed 2026-12-19: unified-config format/constants boundary → ADR-0010; minimal footer → ADR-0009 amendment; VU ramping → already implemented for spawn (`ramp_up_secs/num_users`, `.scratch/report.md` Q12), ramp-down thinning remains open in backlog via RN-23.~~
 
 ---
 
@@ -92,7 +87,7 @@ Updated and aligned with current code as of this handoff:
 - `PRODUCT.md` — version `0.2.0` (local only).
 - `DESIGN.md` — charcoal dark (`#1C1C1B` / `#262624`), cream light (`#F5F2EB` / `#ECE7DD`), `RuStress` dual-tone wordmark, AA-safe `#F8723E` / `#F57478`, 11 themes.
 - `CHANGELOG.md` — `[0.2.0]` section complete.
-- `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0009-tui-views-and-history-store.md` — aligned.
-- `docs/specs/*.md` & `docs/cli-and-sandbox-spec.md` — aligned with `0.2.0` local implementation.
+- `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0009-tui-views-and-history-store.md` — aligned (+ dated amendments 2026-12-19); `0010`/`0011`/`0012` added 2026-12-19 (accepted, implementation 0.3.0).
+- `docs/specs/*.md` — aligned with `0.2.0` local implementation (`cli-and-sandbox-spec.md` folded into `cli-spec.md` 2026-12-19).
 - `docs/work_log.md` — ledger updated through `2026-12-19`.
 - **Stale doc note:** `docs/eval/report.md` still reflects the pre-`0.1.9` campaign until the next agent runs a fresh `benches/eval` campaign.

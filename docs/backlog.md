@@ -37,19 +37,20 @@ Last gathered: 2026-12-19 (architect takeover doc-sync). Sources: spec "Open que
 
 | # | Item | Source |
 |---|---|---|
-| D1 | Retro gates 18–20 + TUI render/key tests: opaque-cell paint (root `theme.bg`, cards `theme.surface`), both-direction navigation from every view, history-inspect-stays-in-place; sizes 80×24, 120×34, 200×50. Super-session `b2a4314e` S1/S2 deterministic follow-up. | retro S1/S2; `cli-and-tui.md` §7 |
+| D1 | Retro gates 18–22 + tests (brief step 3, red-on-defect/green-on-fix proof each): 18–20 opaque-cell paint, both-direction navigation, history-inspect-in-place (sizes 80×24/120×34/200×50); 21 ban sync `std::fs` on Tokio workers/event loop outside construction/`spawn_blocking`; 22 ban raw `fs::write` in persistence modules (shared atomic temp+rename helper, 0600 for credential stores). Plus PTY SIGKILL supervisor-restore test (ADR-0001 amendment). | retro S1/S2; 0.3.0 hardening brief; `cli-and-tui.md` §7; `testing-governance.md` §7 |
 | D2 | Live competitor eval campaign for 0.2.0 (requires `k6`/`oha`/`vegeta`/`wrk2` installed). Current `docs/eval/report.md` is a dated 0.1.3 campaign record. | work_log 2026-12-19; eval-card |
-| D3 | Eval `S17 route_noop` body-drain fix (deferred eval follow-up). | work_log 2026-12-19 |
+| D3 | Eval `S17` body-drain **implementation** (decision locked: ADR-0012 §3 oracle hygiene — every route drains request body to EOF). | ADR-0012; `.scratch/report2.md` Q6 |
 | D4 | Eval slope margin is thin (one-sided bound, allocator-variance-dominated medians). | work_log 2026-12-13 |
-| D5 | `S18` HTTPS ceiling scenario has no TLS oracle in the harness; permanently `skipped-unverified`. | eval report Unverified sections |
+| D5 | `S18` TLS oracle **implementation** (decision locked: ADR-0012 §5 self-signed local oracle + `--insecure/--cacert` plumbing; ship-gate skip outcome pinned by test meanwhile). | ADR-0012; `.scratch/report2.md` Q11/Q12 |
 | D6 | Leader-key timeout refreshes only on next event (reported 2026-12-13; re-verify current behaviour before ticketing). | work_log 2026-12-13 |
 | D7 | Residual review yellows reported 2026-12-13: `dispatch_key` bind literals duplicated from the command registry; dashboard `scroll_offset` state unclamped. Re-verify before ticketing. | work_log 2026-12-13 |
+| D8 | 0.3.0 TUI implementation tickets (decisions locked, code pending): minimal footer per ADR-0009 amendment; LOAD MODEL radio-row mouse toggle; bracketed paste in `TerminalGuard` + multi-line `Event::Paste` handling (ADR-0006 amendment); `--stage` form lock/banner + executed-Config export (`cli-and-tui.md` §5). | ADR-0006/0009 amendments; `.scratch/report.md` Q1/Q2/Q4 |
 
 ## E. Hygiene
 
 | # | Item | Source |
 |---|---|---|
-| E1 | ADR-0006 still says the sandbox supervisor "remains future work". Sandbox shipped in 0.2.0 (ADR-0001). Amend ADR-0006 with a dated note (ADRs are otherwise immutable). | `docs/adr/0006` Consequences |
+| — | (E1 closed 2026-12-19: ADR-0006 amendment records sandbox shipped and closes the stale "future work" text.) | `docs/adr/0006` Amendment |
 
 ## F. Unverified claims
 

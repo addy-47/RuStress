@@ -22,7 +22,7 @@ Calibration of the upstream `cli-and-tui` rule against this repo. Check `PRODUCT
 | `2` | Invalid flags, missing required arguments, malformed or unreadable config |
 | `130` | SIGINT/SIGTERM after drain |
 
-Phase 1 wires this table in code. A shed run exiting `0` is a P1 defect (F-12). `Cli::into_config` returns `Result<_, CliError>`; the parser layer never calls `process::exit` deep inside itself.
+A shed run exiting `0` is a P1 defect (F-12). `Cli::build_config` returns `Result<_, CliError>`; the parser layer never calls `process::exit` deep inside itself.
 
 ## 3. Config precedence
 
@@ -47,6 +47,7 @@ Canonical order: **CLI flags > environment > config file > built-in defaults.**
 - TUI controls speak truth (spec TU-5/TU-6 win over this summary): no global digit keys while a text field is focused (digits `1`–`3` type into fields); `Ctrl+B 1/2/3` leader jumps and `Shift+Left/Right` cycle views; `Esc` closes the top dialog first, then quits from a root view; `Ctrl+R` starts/restarts and refreshes dashboard config from the new run; `get_config()` preserves CLI timeout/concurrency/pool values.
 - `panic = "abort"` is banned in every profile (skips `Drop`). Headless mode never touches the terminal. The render/input loop must never block on network or worker tasks.
 - A process-level kill (sandbox/`rlimit`, ADR-0001) must never be able to skip the guard: enforced limits apply to a child worker, never to the terminal-owning supervisor in the same process.
+- **Hidden-field honesty (0.3.0 retro S2):** an active `Config` field that overrides visible form fields (e.g. launch-time `--stage` profiles overriding the ramp/duration inputs) must either be editable in the form or visibly lock/banner the overridden controls — dead controls that silently do nothing are a defect. Post-TUI summary/export must use the *executed* `Config` (post-form-edit), never the launch clone.
 
 ## 6. CI / non-interactive compatibility
 

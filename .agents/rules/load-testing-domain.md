@@ -39,7 +39,7 @@ Do not add a `--type` enum — intent is expressed through rate/VUs + ramp/stage
 
 - **Single ramp & multi-stage profiles:** `runner/ramp.rs` models ramp-up → steady → ramp-down as pure functions of elapsed time. Multi-stage profiles (repeatable `--stage <dur>:<target>`, open-loop only) extend this while preserving pure-function shape; `--stage` conflicts with `--duration`/`--ramp-up`/`--ramp-down` (exit `2`).
 - **Thresholds (k6-style):** repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) evaluated purely on post-drain `StatsSnapshot`. Breach exits `1` naming each breach on stderr; malformed exits `2` before workers spawn.
-- **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode).
+- **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode — validated but inert, no warning today; 0.3.0 work must warn or enforce consistently, never silently ignore). Users-mode shutdown awaits VU handles with **no** drain-grace backstop (runner spec RN-23); RPS mode has the 30 s `DRAIN_GRACE_SECS` backstop.
 - **End-time bound:** every wait clamps to `start + total_duration()` (`end_time`). `sleep_until` deadlines are `min(next_deadline, end_time)`.
 - **Ramp sleep slicing:** during ramps the scheduler re-evaluates `current_rps` at least every 50 ms (sleep slices ≤50 ms); steady state uses a single deadline-bounded sleep.
 - **O(1) missed-slot drop:** missed slots are dropped by arithmetic (`record_scheduled_drops`), never by iterating slot-by-slot.

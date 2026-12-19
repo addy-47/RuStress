@@ -53,7 +53,7 @@ Sandbox resource ceilings, flag renames, thresholds, and machine-readable summar
 - **Measurement validity is architectural.** Any design that can emit latency numbers not describing the target is defective even if the code is correct.
 - **Facade over modules.** Reason: embedders get validated entry points; internals stay refactorable. Rejected: exposing every subsystem type.
 
-Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-terminology.md`, `0003-bounded-memory.md`, `0004-measurement-validity.md`, `0005-single-crate-domain-modules.md`, `0006-terminal-guard-raii.md`, `0007-zero-mock-testing.md`, `0008-bounded-permit-wait.md`, `0009-tui-views-and-history-store.md`.
+Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants boundary, 0011 collections/cURL/credentials, 0012 eval parity/regression gates — accepted 2026-12-19, implementation 0.3.0).
 
 ## Verification
 

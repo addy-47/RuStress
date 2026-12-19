@@ -20,6 +20,7 @@ RuStress drives open-loop (arrival-rate) and closed-loop (virtual-user) HTTP loa
 
 - [Installation](#installation)
 - [Quick start](#quick-start)
+- [Examples](EXAMPLES.md) — headless CLI scenarios (smoke, breaking point, CI gate, …)
 - [Load models](#load-models)
 - [Command-line reference](#command-line-reference)
 - [Templating](#templating)

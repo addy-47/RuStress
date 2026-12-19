@@ -60,6 +60,7 @@
 
 - **RN-21 (MUST)** `RunController` owns start/stop/shutdown. `stop()` cancels scheduling; admitted work drains via the inflight barrier. A finished controller reports its recorded failure to the TUI (FAILED, not completion). Drain wait uses a `tokio::sync::Notify` drain barrier so completion wakes immediately without timer latency.
 - **RN-22 (MUST)** Process signals are translated to cancellation by the shared `ShutdownSignals` helper (registered eagerly before terminal takeover and before engine spawn). First signal drains; second signal force-quits.
+- **RN-23 (MUST)** Drain asymmetry is contractual, not accidental: `run_rps` ends through the inflight barrier with the `DRAIN_GRACE_SECS` (30 s) backstop (`await_drain`); `run_users` has **no** grace timeout — it awaits each VU join handle, relying on cancellation-awareness of VU/executor paths. A non-cancellable VU path therefore hangs shutdown indefinitely; adding one requires a grace bound or a spec amendment first. (`max_concurrency` remains inert in Users mode — see `load-testing-domain.md` §3.)
 
 ## Verification
 

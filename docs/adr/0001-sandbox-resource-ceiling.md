@@ -34,3 +34,8 @@ Enforce ceilings with **always-on native OS limits** applied to a **child worker
 - (+) Hard native OS ceiling on Linux cgroup v2; zero Docker dependency; terminal safety preserved under kill; portable fallback elsewhere.
 - (−) Process supervision complexity: signal forwarding, child stdio/report hand-off, platform divergence. Mitigated by keeping the supervisor thin (spawn, limits, wait, forward exit).
 - Existing design bounds remain the primary defence. The sandbox is the backstop, never a substitute. Host protection (this ADR) stays separate from target protection (error/latency circuit breaker).
+
+## Amendment (2026-12-19, doc-hardening retro)
+
+- **Correction:** Decision §5 names `/proc/self/statm`; shipped code samples `VmRSS` from `/proc/self/status` (`src/runner/engine.rs`). The shipped source wins; this note corrects the record.
+- **Terminal-safety enforcement:** `TerminalGuard` must stay in the parent supervisor process, never in the sandboxed child. Known 0.2.0 gap: `run_tui` executes inside the worker, so a cgroup SIGKILL skips `Drop` and leaves the terminal in raw mode (watchdog path restores correctly). Closing this (supervisor-owned tty or supervisor-side restore on child kill) is required 0.3.0 work with a PTY SIGKILL test (`testing-governance.md` §7); until then this ADR's terminal-safety consequence "(+) terminal safety preserved under kill" holds only for the watchdog path, not cgroup kills.

@@ -20,4 +20,4 @@ Each spec states the active **0.2.0** contract. Items marked **[future]** are lo
 ## Supporting Contracts & Decisions
 
 - [`../../DESIGN.md`](../../DESIGN.md) — TUI theme token contract (all 11 built-in themes), WCAG AA >= 4.5:1 checks, branding, typography.
-- [`../adr/`](../adr/) — Architecture Decision Records (`0001`–`0009`).
+- [`../adr/`](../adr/) — Architecture Decision Records (`0001`–`0012`).

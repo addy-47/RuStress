@@ -16,3 +16,8 @@ All terminal takeover (raw mode, alternate screen, mouse capture) lives behind o
 ## Consequences
 
 Quit paths must cancel the run and await drain *before* the guard drops. External SIGINT/SIGTERM originally had no handler, so `Drop` could be skipped (audit F-01). Phase 1 hardening closes this with a shared signal-shutdown path that drains before the guard drops; the sandbox supervisor pattern (ADR-0001, Phase 2) remains future work.
+
+## Amendment (2026-12-19, doc-hardening retro)
+
+- **Backlog E1 closed:** the sandbox supervisor pattern shipped in 0.2.0 (ADR-0001); the "remains future work" sentence above is superseded. See the ADR-0001 amendment for the residual SIGKILL-restore gap.
+- **Bracketed paste joins the RAII scope:** `EnableBracketedPaste`/`DisableBracketedPaste` belong to `TerminalGuard` alongside raw mode, alternate screen, and mouse capture (0.2.0 has none — multi-line pastes arrive as keystrokes and shift field focus). Paste delivery to form fields is 0.3.0 work (`cli-and-tui.md` §5), gated by a structural test (paste calls only in `guard.rs`) and a multi-line `Event::Paste` focus test.

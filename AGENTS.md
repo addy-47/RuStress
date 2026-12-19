@@ -1,12 +1,15 @@
 # AGENTS.md — RuStress Workspace Rules
 
-> **Context Router:** Keep this file under 100 lines. It loads every turn; detail lives in `PRODUCT.md`, `.agents/rules/`, `docs/adr/`, `docs/specs/`.
+> **Context Router:** Keep this file under 90 lines. It loads every turn; detail lives in `PRODUCT.md`, `.agents/rules/`, `docs/adr/`, `docs/specs/`.
+
+## 0. Mandatory Pre-Flight Read Gate
+
+Before editing code, drafting tickets, or proposing design changes, **MUST** read: (1) `PRODUCT.md`, (2) the matching `.agents/rules/*.md` from §4, (3) the owning `docs/specs/*.md`, (4) any referenced `docs/adr/*.md`. State the exact files read at the top of your plan/brief. If a required doc was not read, stop.
 
 ## 1. Grounding & Session Continuity
 
 - **Read `PRODUCT.md` first.** Maturity Tier `Production`, Codebase Mode `Existing Codebase`, CUJs 1–4, non-goals. This file replaces the pre-calibration 151-line changelog version (2026-12-12); history lives in `docs/work_log.md` — several older entries there are stale, verify against source.
-- **Post-task hook:** after any implementation/test batch, append one entry to `docs/work_log.md` (what changed, exact verification command + result). Open items, decisions, and unverified claims go in `docs/backlog.md` — never in the work log. Do not re-grow a changelog in this file.
-- **Retro hook (session `b2a4314e`):** every BLOCKER or user-reported defect becomes a new failing test, a new `lint-gates.sh` gate, or an explicit waiver line in `docs/work_log.md` — no silent fixes (incl. visual defects; see `cli-and-tui.md` §7). **Question ledger:** user questions are logged in `docs/work_log.md` and answered one line each before action when the user says "answer first"; never act past an unanswered explicit question.
+- **Post-task + retro hook:** after any implementation/test batch, append one entry to `docs/work_log.md` (what changed, exact verification command + result); open items go in `docs/backlog.md`, never the log; every BLOCKER/user-reported defect becomes a failing test, a `lint-gates.sh` gate, or a waiver line — no silent fixes (incl. visual defects; `cli-and-tui.md` §7). User questions are logged and answered one line each before action when the user says "answer first".
 
 ## 2. Key Paths & Boundaries
 
@@ -30,8 +33,6 @@
 | `src/dummy/` | Production axum target. Tests stand it up for real; never mock. |
 | `src/cli/` | Thin clap shell over the library. |
 | `scripts/safe-cargo.sh` | **Mandatory** for every cargo call (cgroup `MemoryMax` 6G; jobs pinned 2). |
-
-Single crate: one `Cargo.toml` publishes lib `rustress` + bin `rustress`. No workspace.
 
 ## 3. Canonical Verification Gates
 
@@ -67,17 +68,11 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 | Review / debug | Matching rule above | `review`, `rca` |
 | Running the tool itself | — | `rustress` skill |
 
-## 5. Project-Specific Invariants & Gotchas
+## 5. Project-Specific Invariants & Gotchas (detail owned by `.agents/rules/` — pointers only)
 
-- **P0 bounded memory:** no state grows with request count. Every bound: named constant in `core/constants.rs` + `validate()` rule + crash-safety test. State worst-case RSS at 1M requests before adding per-request state.
-- **P0 terminal safety:** takeover only in `tui/guard.rs`; teardown in `Drop`; `panic = "abort"` banned in all profiles.
-- **Measurement validity:** open mode drops-and-counts, never queues — past the ADR-0008 bounded permit wait (≤100 ms park, charged to `queue_wait`). `dropped_scheduled > 0` invalidates latency and must be visible in TUI + summary. `service_time` ≠ `latency`. Bytes from the stream, never `content_length()`.
-- **Sandbox (ADR-0001, Phase 2):** OS limits apply to a child worker under a supervisor — never `rlimit` the terminal-owning process; `RLIMIT_RSS` is unenforced on Linux.
-- **Host quirk:** local crates.io cache `matchit-0.7.3` uses `:name` route syntax; axum `{param}` routes 404 here. `/sized` uses a query param. Re-verify cache before debugging routes.
-- **Zero mocks.** Real `DummyServer`, real sockets, real tempfiles (`testing-governance.md`).
-- **Ticket workflow:** test-first per ticket. Test Engineer → Backend Engineer → Reviewer → Architect gate. One incremental commit per ticket. Parallel subagents only with disjoint files; briefs list every struct-literal consumer before a field is added and name forbidden files (retro S7). Gate ownership: Reviewer = per-ticket, Architect = direction, QA = release. After a version bump, palette/behaviour changes need an ADR note first — no same-commit DESIGN drift (retro S10).
-- **Specs are source of truth.** A spec/code mismatch is a code defect until an ADR changes the spec. Never edit a spec to mirror a defect.
-- **Mechanical gates catch rule drift:** grep for `expect(`, `let _ =`, dead constants, and `pub mod cli` in review. See `.agents/rules/stack-conventions.md` §5.
+- **P0s:** bounded memory (constant + `validate()` + crash test; state worst-case RSS at 1M requests) → `architecture-invariants.md` §3/§6, ADR-0003 · terminal safety (guard-only takeover, `Drop` teardown, no `panic = "abort"`) → `cli-and-tui.md` §5, ADR-0006 · measurement validity (drop-never-queue past ADR-0008's 100 ms park; `service_time` ≠ `latency`; stream-counted bytes) → `telemetry-seams.md`, ADR-0004/0008.
+- **Sandbox/host/testing:** sandbox shipped 0.2.0 (child worker only, never the terminal process; no `RLIMIT_RSS`/`RLIMIT_AS`) → ADR-0001 · host quirk: local `matchit-0.7.3` uses `:name` routes, axum `{param}` 404s — re-verify cache before debugging routes · zero mocks, real sockets/tempfiles → `testing-governance.md`.
+- **Workflow:** test-first per ticket (Test → Backend → Reviewer → Architect; QA = release gate); one commit per ticket; parallel subagents disjoint files only, briefs list struct-literal consumers + forbidden files; post-bump palette/behaviour changes need an ADR note first. Specs are source of truth (mismatch = code defect until an ADR changes the spec). Mechanical gates → `stack-conventions.md` §5 (`scripts/lint-gates.sh`).
 
 ## 6. Spec Alignment
 
@@ -89,7 +84,6 @@ Exit 137/143 from the wrapper = memory failsafe firing, not a bug. Lower jobs, n
 
 The `rustress` skill (`docs/skills/rustress/SKILL.md`) teaches agents in **other** codebases to load-test with this tool. It is not used to develop RuStress itself, so it lives outside `.agents/`; consumers install it into their harness global skills dir (symlink or copy).
 
-- **Sync trigger:** a version **publishes to crates.io** — never a local `Cargo.toml` bump. The skill describes the *released* binary only, because consumers install that binary (`cargo install rustress`) on machines without this source tree. Update the skill in the release change: version string, flags (from the published binary's `--help`, never from memory or an in-tree build), exit codes, theme/view facts. Unreleased in-tree flags must not appear in the skill.
-- **No source-build instructions:** no local paths, no repo wrappers, no "build from source" fallback. If a flag is not in the released binary, it is not in the skill.
+- **Sync trigger:** a version **publishes to crates.io** — never a local `Cargo.toml` bump. The skill describes the *released* binary only (`cargo install rustress` on machines without this tree): update version, flags (from the published binary's `--help`, never memory/in-tree build), exit codes, theme/view facts in the release change. No source-build instructions, local paths, or repo wrappers; unreleased flags never appear.
 - **One source:** `docs/skills/rustress/SKILL.md` in this repo is canonical. `~/projects/ai-duct-tape/skills/verification/rustress`, `~/.config/opencode/skills/rustress`, `~/.gemini/config/skills/rustress`, and `~/.agents/skills/rustress` are symlinks to it on this machine — never independent copies (the stale 0.1.2 ai-duct-tape copy silently shadowed the repo copy; retro finding).
 - **Completion criterion:** the *published* binary's `--version` matches SKILL.md, every flag named in SKILL.md appears in that binary's `--help`, and all four symlink paths resolve to the canonical file.
