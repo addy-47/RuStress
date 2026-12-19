@@ -14,7 +14,7 @@
 
 use super::{LoadToolAdapter, RunCtx, TrialResult, tool_version};
 use crate::metrics;
-use std::{path::Path, process::Command};
+use std::{path::Path, time::Duration};
 
 pub struct VegetaAdapter;
 
@@ -32,6 +32,7 @@ impl LoadToolAdapter for VegetaAdapter {
     }
     fn run(&self, ctx: &RunCtx) -> TrialResult {
         let mut result = TrialResult::new(ctx);
+        result.bytes_definition = Some("body".to_string());
         let targets = ctx
             .out_dir
             .join(format!("vegeta_{}_targets.txt", ctx.trial_label));
@@ -65,7 +66,7 @@ impl LoadToolAdapter for VegetaAdapter {
                     args.push(format!("-max-workers={c}"));
                 } else {
                     result.notes.push(
-                        "vegeta rate mode uses default dynamic worker pool (-workers/-max-workers only pinned in users or capped scenarios)"
+                        "vegeta rate mode uses its tool-default dynamic worker pool (scenario sets no explicit max_concurrency)"
                             .to_string(),
                     );
                 }
@@ -104,28 +105,37 @@ impl LoadToolAdapter for VegetaAdapter {
         result.apply_monitored(&run);
         result.artifacts.push(gob.display().to_string());
 
-        // Report generation is not a measured trial; plain blocking call.
-        let report = Command::new(&ctx.binary)
-            .args(["report", "-type=json", &gob.display().to_string()])
-            .output();
-        match report {
-            Ok(out) if out.status.success() => {
+        // The report step is not part of the measured attack, but it is
+        // still monitored (D14): a hung or crashing `vegeta report` must
+        // surface its own exit/timeout, not hang the harness or be
+        // mistaken for an attack result.
+        let report_args: Vec<String> = vec![
+            "report".to_string(),
+            "-type=json".to_string(),
+            gob.display().to_string(),
+        ];
+        let report = metrics::run_monitored(
+            &ctx.binary.display().to_string(),
+            &report_args,
+            Duration::from_secs(60),
+            None,
+            None,
+        );
+        result.notes.push(format!(
+            "vegeta report step: exit={:?} wall={:.2}s cpu={:?}s timed_out={}",
+            report.exit_code, report.wall_secs, report.cpu_seconds, report.timed_out
+        ));
+        match report.exit_code {
+            Some(0) => {
                 result.report_consistent = Some(true);
-                parse(&mut result, &String::from_utf8_lossy(&out.stdout));
+                parse(&mut result, &report.stdout);
             }
-            Ok(out) => {
+            code => {
                 result.status = "parse-failed".to_string();
                 result.notes.push(format!(
-                    "vegeta report exited {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "vegeta report exited {code:?}: {}",
+                    report.stderr.trim()
                 ));
-            }
-            Err(e) => {
-                result.status = "parse-failed".to_string();
-                result
-                    .notes
-                    .push(format!("vegeta report spawn failed: {e}"));
             }
         }
         result
@@ -150,6 +160,7 @@ fn parse(r: &mut TrialResult, text: &str) {
     r.p50_ms = lat.and_then(|l| l.get("50th")).and_then(ns_ms);
     r.p95_ms = lat.and_then(|l| l.get("95th")).and_then(ns_ms);
     r.p99_ms = lat.and_then(|l| l.get("99th")).and_then(ns_ms);
+    r.latency_source = Some("end-to-end".to_string());
     r.bytes = v
         .get("bytes_in")
         .and_then(|b| b.get("total"))

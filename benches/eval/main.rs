@@ -4,12 +4,14 @@
 //!             [--baseline PATH] [--current PATH]
 //!             [--competitors oha,vegeta,wrk2,k6]
 //!             [--trials N] [--out-dir PATH]
+//!             [--waiver CHECK-PREFIX]... [--insecure-tls]
 //!
-//! Defaults: baseline `/tmp/opencode/r012/bin/rustress` when it exists
-//! (otherwise the baseline side is skipped with a note), current
-//! `target/release/rustress`. Sequential runs only, alternating side
-//! order per trial, one discarded warmup per scenario/side, every trial
-//! bounded by a timeout. Amplification guard: refuses to run under
+//! Defaults: baseline is the published 0.1.3 binary
+//! (`$RUSTRESS_EVAL_BASELINE`, else `$HOME/.cargo/bin/rustress`) when it
+//! exists; otherwise the baseline side is skipped with a note. Current is
+//! `target/release/rustress`. Sequential runs only, alternating side order
+//! per trial, one discarded warmup per scenario/side, every trial bounded
+//! by a timeout. Amplification guard: refuses to run under
 //! debug_assertions (meaningless timings) like the other benches.
 
 mod adapters;
@@ -31,9 +33,20 @@ use std::{
     time::Duration,
 };
 
-const DEFAULT_BASELINE: &str = "/tmp/opencode/r012/bin/rustress";
 const DEFAULT_CURRENT: &str = "target/release/rustress";
 const DEFAULT_COMPETITORS: &[&str] = &["oha", "vegeta", "wrk2", "k6"];
+
+/// Baseline defaults to the published 0.1.3 binary, not the stale 0.1.2
+/// tree install. `RUSTRESS_EVAL_BASELINE` overrides; a missing path skips
+/// the baseline side with a note, never silently.
+fn default_baseline() -> PathBuf {
+    if let Some(p) = std::env::var_os("RUSTRESS_EVAL_BASELINE") {
+        return PathBuf::from(p);
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cargo/bin/rustress"))
+        .unwrap_or_else(|| PathBuf::from("rustress"))
+}
 
 #[derive(Debug, Clone)]
 enum SideKind {
@@ -56,18 +69,24 @@ struct Cli {
     competitors: Vec<&'static str>,
     trials: usize,
     out_dir: Option<PathBuf>,
+    /// Check-name prefixes whose FAIL does not block the ship gate.
+    waivers: Vec<String>,
+    /// Pass `--insecure` instead of `--cacert` for the HTTPS oracle.
+    insecure_tls: bool,
 }
 
 fn parse_cli() -> anyhow::Result<Cli> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut tier = Tier::Smoke;
     let mut split: Option<Split> = None;
-    let mut baseline = PathBuf::from(DEFAULT_BASELINE);
+    let mut baseline = default_baseline();
     let mut baseline_explicit = false;
     let mut current = PathBuf::from(DEFAULT_CURRENT);
     let mut competitors: Vec<&'static str> = Vec::new();
     let mut trials: Option<usize> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut waivers: Vec<String> = Vec::new();
+    let mut insecure_tls = false;
     let mut i = 0;
     while i < args.len() {
         let next = |i: &mut usize| -> anyhow::Result<String> {
@@ -116,6 +135,12 @@ fn parse_cli() -> anyhow::Result<Cli> {
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(next(&mut i)?));
             }
+            "--waiver" => {
+                waivers.push(next(&mut i)?);
+            }
+            "--insecure-tls" => {
+                insecure_tls = true;
+            }
             // cargo injects `--bench` after our args when run via cargo.
             "--bench" | "--test" => {}
             other => anyhow::bail!("unexpected argument '{other}'"),
@@ -134,7 +159,33 @@ fn parse_cli() -> anyhow::Result<Cli> {
         competitors,
         trials: trials.unwrap_or_else(|| tier.default_trials()),
         out_dir,
+        waivers,
+        insecure_tls,
     })
+}
+
+/// Workload parity is a registry invariant, not a per-adapter hope:
+/// every Compare scenario must name an explicit concurrency cap and
+/// request timeout (eval RULES §7.2).
+fn check_compare_parity() -> anyhow::Result<()> {
+    for sc in scenarios::SCENARIOS
+        .iter()
+        .filter(|s| s.in_tier(Tier::Compare))
+    {
+        anyhow::ensure!(
+            sc.max_concurrency.is_some(),
+            "Compare scenario {} {} has no explicit concurrency cap",
+            sc.id,
+            sc.name
+        );
+        anyhow::ensure!(
+            sc.request_timeout_secs.is_some(),
+            "Compare scenario {} {} has no explicit request timeout",
+            sc.id,
+            sc.name
+        );
+    }
+    Ok(())
 }
 
 fn adapter_for(kind: &SideKind) -> Box<dyn LoadToolAdapter + Send> {
@@ -188,6 +239,7 @@ async fn run_one(
     trial_label: &str,
     pin: Option<usize>,
     oracle_pin: Option<usize>,
+    insecure_tls: bool,
 ) -> TrialRecord {
     let server = match target::OracleServer::start(oracle_pin).await {
         Ok(s) => s,
@@ -218,7 +270,61 @@ async fn run_one(
             };
         }
     };
-    let full_url = format!("{}{}", server.base_url, scenario.path);
+    // HTTPS scenarios run against a local dev TLS terminator in front of
+    // the same oracle. Missing host tools are a named skip, never a pass.
+    let mut extras = adapters::AdapterExtras {
+        http2: scenario.http2,
+        ..Default::default()
+    };
+    let tls = if scenario.https {
+        match target::TlsFront::start(server.addr()) {
+            Ok(front) => {
+                extras.ca_cert = Some(front.ca_cert.clone());
+                extras.insecure = insecure_tls;
+                Some(front)
+            }
+            Err(e) => {
+                let ctx = make_ctx(
+                    scenario,
+                    side,
+                    binary,
+                    version,
+                    String::new(),
+                    body_file,
+                    out_dir,
+                    trial_label,
+                    pin,
+                );
+                let mut result = adapters::TrialResult::skipped(
+                    &ctx,
+                    "skipped-unverified",
+                    &format!("no TLS oracle: {e}"),
+                );
+                result.status = "skipped-unverified".to_string();
+                let oracle = Default::default();
+                let grades = grader::grade(scenario, &result, &oracle);
+                server.shutdown();
+                return TrialRecord {
+                    result,
+                    oracle,
+                    grades,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    // The TLS terminator lives until this trial function returns (Drop
+    // kills socat); only its URL is needed here.
+    let base_url = match &tls {
+        Some(front) => front.base_url.clone(),
+        None => server.base_url.clone(),
+    };
+    let full_url = format!("{base_url}{}", scenario.path);
+    // RunCtx cannot carry these (pinned by the grader test's exhaustive
+    // literal), so they go through the adapter extras store, reset per
+    // trial so a prior HTTPS trial cannot leak trust into this one.
+    adapters::set_adapter_extras(extras);
     let ctx = make_ctx(
         scenario,
         side,
@@ -326,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let cli = parse_cli()?;
+    check_compare_parity()?;
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let out_root = cli
@@ -336,6 +443,12 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&out_dir)?;
     let jsonl_path = out_dir.join("trials.jsonl");
     let (pin, oracle_pin) = pin_plan();
+    // D13: the harness main thread must not share the oracle's CPU.
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let harness_cpu = metrics::harness_pin(cpu_count, oracle_pin);
+    let harness_pinned_cpu = harness_cpu.filter(|cpu| metrics::pin_current_thread(*cpu));
 
     let mut notes: Vec<String> = Vec::new();
     let mut sides: Vec<Side> = Vec::new();
@@ -391,7 +504,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // PTY and TLS scenarios are rustress-only / unverified respectively.
+    // PTY scenarios are rustress-only; HTTPS scenarios run against the
+    // local dev TLS oracle when socat+openssl exist (named skip otherwise).
     let scenarios: Vec<&'static Scenario> = scenarios::SCENARIOS
         .iter()
         .filter(|s| s.in_tier(cli.tier) && s.split.matches(cli.split))
@@ -433,6 +547,7 @@ async fn main() -> anyhow::Result<()> {
                 &format!("{}_warmup_{}", scenario.id, side.label),
                 pin,
                 oracle_pin,
+                cli.insecure_tls,
             )
             .await;
             println!(
@@ -450,22 +565,6 @@ async fn main() -> anyhow::Result<()> {
             }
             for (side, binary, version) in order {
                 let label = format!("{}_{}_t{}", scenario.id, side.label, trial);
-                if scenario.https {
-                    let record = skipped_record(
-                        scenario,
-                        side,
-                        "skipped-unverified",
-                        "no TLS oracle in harness (S18 https ceiling unverified)",
-                        binary.clone(),
-                        version.clone(),
-                        &out_dir,
-                        &label,
-                        pin,
-                    );
-                    report::append_jsonl(&jsonl_path, &record)?;
-                    records.push(record);
-                    continue;
-                }
                 if !applicable(scenario, side) {
                     let record = skipped_record(
                         scenario,
@@ -509,6 +608,7 @@ async fn main() -> anyhow::Result<()> {
                     &label,
                     pin,
                     oracle_pin,
+                    cli.insecure_tls,
                 )
                 .await;
                 println!(
@@ -538,9 +638,12 @@ async fn main() -> anyhow::Result<()> {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let cpu_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    if !cli.waivers.is_empty() {
+        notes.push(format!(
+            "ship-gate waivers recorded: {}",
+            cli.waivers.join(", ")
+        ));
+    }
     let meta = ReportMeta {
         tier: cli.tier.name().to_string(),
         split: match cli.split {
@@ -554,6 +657,8 @@ async fn main() -> anyhow::Result<()> {
         generator_pinned: pin.is_some(),
         generator_cpu: pin,
         oracle_cpu: oracle_pin,
+        harness_cpu,
+        harness_pinned_cpu,
         baseline_path: baseline_path_used,
         baseline_version,
         current_path: current_abs.display().to_string(),
@@ -561,17 +666,30 @@ async fn main() -> anyhow::Result<()> {
         competitor_versions,
         notes,
         jsonl_path: jsonl_path.display().to_string(),
+        waivers: cli.waivers.clone(),
     };
     let report_path = manifest.join("docs/eval/report.md");
     report::write_report(&records, &scenarios, &meta, &report_path)?;
     println!("wrote {} ({} trials)", report_path.display(), records.len());
     println!("raw JSONL: {}", jsonl_path.display());
     // Ship gate enforcement (eval card): smoke/full runs exit nonzero
-    // when a current-side contract fails. The report above is already
-    // written; compare runs stay exploratory and always exit 0 here.
-    let (_lines, blocked) = report::ship_gate_verdict(&records, &scenarios);
+    // when a current-side contract fails OR the campaign has no evidence
+    // (UNVERIFIED: zero timed current trials / zero evaluable baseline
+    // regressions). The report above is already written; compare runs stay
+    // exploratory and always exit 0 here.
+    let scope = report::GateScope {
+        blocking: cli.tier != Tier::Compare,
+    };
+    let (lines, blocked) = if cli.waivers.is_empty() {
+        report::ship_gate_verdict_scoped(&records, &scenarios, scope)
+    } else {
+        report::ship_gate_verdict_scoped_with_waivers(&records, &scenarios, scope, &cli.waivers)
+    };
     if blocked && cli.tier != Tier::Compare {
-        eprintln!("ship gate BLOCKED for current side (see report.md Ship gate section)");
+        eprintln!(
+            "ship gate {} for current side (see report.md Ship gate section)",
+            report::ship_verdict_label(&lines, blocked)
+        );
         std::process::exit(1);
     }
     Ok(())

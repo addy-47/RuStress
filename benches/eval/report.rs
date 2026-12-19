@@ -32,6 +32,10 @@ pub struct ReportMeta {
     /// Requested oracle pin; the actual pin is per-trial on the oracle
     /// snapshot (`pinned_cpu`) and echoed in the report header.
     pub oracle_cpu: Option<usize>,
+    /// Requested and confirmed pin for the harness main thread, kept
+    /// distinct from the oracle's CPU (D13).
+    pub harness_cpu: Option<usize>,
+    pub harness_pinned_cpu: Option<usize>,
     pub baseline_path: Option<String>,
     pub baseline_version: Option<String>,
     pub current_path: String,
@@ -39,6 +43,8 @@ pub struct ReportMeta {
     pub competitor_versions: BTreeMap<String, Option<String>>,
     pub notes: Vec<String>,
     pub jsonl_path: String,
+    /// Explicit ship-gate waivers (check-name prefixes) from the CLI.
+    pub waivers: Vec<String>,
 }
 
 pub fn append_jsonl(path: &Path, record: &TrialRecord) -> anyhow::Result<()> {
@@ -166,7 +172,15 @@ pub struct GateLine {
     /// None = not evaluated in this tier (never counted as a pass).
     pub pass: Option<bool>,
     pub detail: String,
+    /// Explicit waiver text when this FAIL was waived by the operator.
+    /// The underlying `pass` stays false; only blocking is suppressed.
+    pub waived: Option<String>,
 }
+
+/// Baseline-relative regression bound for CPU µs/success and peak RSS:
+/// current median above baseline median by more than this fails, unless an
+/// explicit waiver names the check (eval RULES §7.4).
+pub const BASELINE_REGRESSION_MAX_PCT: f64 = 15.0;
 
 fn timed_current<'a>(records: &'a [TrialRecord], scenario_id: &str) -> Vec<&'a TrialRecord> {
     records
@@ -179,53 +193,95 @@ fn timed_current<'a>(records: &'a [TrialRecord], scenario_id: &str) -> Vec<&'a T
         .collect()
 }
 
+/// What a gate computation is allowed to demand.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GateScope {
+    /// A blocking tier (smoke/full) must produce positive evidence:
+    /// at least one timed current trial and at least one evaluable
+    /// baseline regression line. Compare is exploratory, so false.
+    pub blocking: bool,
+}
+
 /// Enforced ship thresholds (eval card) computed from recorded trials.
 /// Returns the gate lines and whether the ship is BLOCKED (any FAIL).
-/// Not-evaluated lines (tier does not include the scenario) never block
-/// and never pass: smoke cannot claim full-tier evidence.
+/// Not-evaluated lines (tier does not include the scenario, or every trial
+/// was skipped) never block and never pass: smoke cannot claim full-tier
+/// evidence, and a skip cannot silently break or silently pass a campaign.
+/// Non-blocking, waiver-free form. It is the grader-test seam
+/// (`tests/eval_grader_test.rs` calls this exact signature), so it stays even
+/// when the bench binary itself only uses the scoped form.
+#[allow(dead_code)]
 pub fn ship_gate_verdict(
     records: &[TrialRecord],
     scenarios: &[&Scenario],
 ) -> (Vec<GateLine>, bool) {
+    ship_gate_verdict_scoped(records, scenarios, GateScope::default())
+}
+
+pub fn ship_gate_verdict_scoped(
+    records: &[TrialRecord],
+    scenarios: &[&Scenario],
+    scope: GateScope,
+) -> (Vec<GateLine>, bool) {
+    ship_gate_verdict_scoped_with_waivers(records, scenarios, scope, &[])
+}
+
+/// `waivers` are check-name prefixes (e.g. "regression-cpu S01"): a FAIL
+/// whose check starts with a waiver is recorded with `waived` set and does
+/// not block the campaign. The underlying `pass` stays false.
+pub fn ship_gate_verdict_scoped_with_waivers(
+    records: &[TrialRecord],
+    scenarios: &[&Scenario],
+    scope: GateScope,
+    waivers: &[String],
+) -> (Vec<GateLine>, bool) {
     let mut lines: Vec<GateLine> = Vec::new();
     let mut blocked = false;
-    let push = |check: &str,
+    let mut evaluable_regressions = 0usize;
+    let push = |check: String,
                 pass: Option<bool>,
                 detail: String,
                 lines: &mut Vec<GateLine>,
                 blocked: &mut bool| {
-        if pass == Some(false) {
+        let waived = if pass == Some(false) {
+            waivers
+                .iter()
+                .find(|w| check.starts_with(w.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        if pass == Some(false) && waived.is_none() {
             *blocked = true;
         }
         lines.push(GateLine {
-            check: check.to_string(),
+            check,
             pass,
             detail,
+            waived,
         });
     };
     for sc in scenarios {
         let cur = timed_current(records, sc.id);
-        let passes = cur
+        let skipped: Vec<&str> = records
             .iter()
-            .filter(|r| grader::overall_pass(&r.grades))
-            .count();
-        let (lo, hi) = wilson_interval(passes, cur.len());
-        let rate = format!(
-            "pass^k {passes}/{} (95% CI [{:.0}%, {:.0}%])",
-            cur.len(),
-            lo * 100.0,
-            hi * 100.0
-        );
+            .filter(|r| {
+                r.result.scenario_id == sc.id
+                    && r.result.side == "current"
+                    && r.result.status.starts_with("skipped")
+            })
+            .map(|r| r.result.status.as_str())
+            .collect();
+        let (verdict, rate) = current_rate(&cur, &skipped);
         match &sc.grade {
             GradeKind::SaturationHonesty
             | GradeKind::InfiniteAbort
             | GradeKind::PtySignal
             | GradeKind::SignalCancel
             | GradeKind::ReportRoundTrip => {
-                let ok = !cur.is_empty() && passes == cur.len();
                 push(
-                    &format!("safety/report {} {}", sc.id, sc.name),
-                    Some(ok),
+                    format!("safety/report {} {}", sc.id, sc.name),
+                    verdict,
                     format!("{rate}; contract requires every current trial to pass"),
                     &mut lines,
                     &mut blocked,
@@ -237,10 +293,9 @@ pub fn ship_gate_verdict(
             | GradeKind::ChunkedBytesExact { .. }
             | GradeKind::ErrorMix
             | GradeKind::TemplatedUsers => {
-                let ok = !cur.is_empty() && passes == cur.len();
                 push(
-                    &format!("accuracy {} {}", sc.id, sc.name),
-                    Some(ok),
+                    format!("accuracy {} {}", sc.id, sc.name),
+                    verdict,
                     format!(
                         "{rate}; accuracy requires exact counts/bytes and in-tolerance percentiles"
                     ),
@@ -249,20 +304,18 @@ pub fn ship_gate_verdict(
                 );
             }
             GradeKind::FdBound { .. } | GradeKind::MemoryRun { .. } => {
-                let ok = !cur.is_empty() && passes == cur.len();
                 push(
-                    &format!("host-bound {} {}", sc.id, sc.name),
-                    Some(ok),
-                    rate.to_string(),
+                    format!("host-bound {} {}", sc.id, sc.name),
+                    verdict,
+                    rate,
                     &mut lines,
                     &mut blocked,
                 );
             }
             GradeKind::NoiseFloor { .. } => {
-                let ok = !cur.is_empty() && passes == cur.len();
                 push(
-                    &format!("noise-floor {} {}", sc.id, sc.name),
-                    Some(ok),
+                    format!("noise-floor {} {}", sc.id, sc.name),
+                    verdict,
                     format!("{rate}; a shedding run cannot pass the noise floor"),
                     &mut lines,
                     &mut blocked,
@@ -271,11 +324,12 @@ pub fn ship_gate_verdict(
             GradeKind::CeilingValid => {
                 // Every current ceiling trial must pass overall_pass
                 // (zero failures, zero shed, valid measurement, count
-                // exactness, p99 bound, queue-wait bound).
-                let ok_contract = !cur.is_empty() && passes == cur.len();
+                // exactness, p99 bound, queue-wait bound). An all-skipped
+                // scenario is NOT-EVALUATED (S18 without a TLS oracle),
+                // never a block from an empty denominator and never a pass.
                 push(
-                    &format!("ceiling-contract {} {}", sc.id, sc.name),
-                    Some(ok_contract),
+                    format!("ceiling-contract {} {}", sc.id, sc.name),
+                    verdict,
                     format!(
                         "{rate}; ceiling requires every current trial to pass overall_pass (zero failures/shed, valid, p99, queue wait)"
                     ),
@@ -297,7 +351,7 @@ pub fn ship_gate_verdict(
                     (Some(c), Some(b)) if b > 0.0 => {
                         let ok = c >= b * 0.99;
                         push(
-                            &format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
+                            format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
                             Some(ok),
                             format!(
                                 "median completed current {c:.0} vs baseline {b:.0} (within-noise floor 99%)"
@@ -307,7 +361,7 @@ pub fn ship_gate_verdict(
                         );
                     }
                     _ => push(
-                        &format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
+                        format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
                         None,
                         "not evaluated (no baseline+current pair in this tier)".to_string(),
                         &mut lines,
@@ -316,6 +370,78 @@ pub fn ship_gate_verdict(
                 }
             }
         }
+        // Baseline-relative regression guards (eval RULES §7.4): CPU
+        // µs/success and peak RSS may not grow past +15% of the baseline
+        // median. The lines are always emitted: a missing baseline side is
+        // NOT-EVALUATED, never silently omitted, and a waiver must be
+        // explicit.
+        let base = timed_side(records, sc.id, "baseline");
+        let regression = |name: &str, pick: &dyn Fn(&TrialRecord) -> Option<f64>| {
+            let b = med(&base, pick);
+            let c = med(&cur, pick);
+            match (b, c) {
+                (Some(b), Some(c)) if b > 0.0 => (
+                    format!("regression-{name} {} {}", sc.id, sc.name),
+                    Some(c <= b * (1.0 + BASELINE_REGRESSION_MAX_PCT / 100.0)),
+                    format!(
+                        "median current {c:.1} vs baseline {b:.1} ({:+.1}%; bound +{BASELINE_REGRESSION_MAX_PCT}%)",
+                        (c - b) / b * 100.0
+                    ),
+                ),
+                (None, _) if base.is_empty() => (
+                    format!("regression-{name} {} {}", sc.id, sc.name),
+                    None,
+                    "not evaluated: no baseline side in this tier".to_string(),
+                ),
+                _ => (
+                    format!("regression-{name} {} {}", sc.id, sc.name),
+                    None,
+                    format!("not evaluated: baseline median {b:?}, current median {c:?}"),
+                ),
+            }
+        };
+        let (check, pass, detail) = regression("cpu", &|r| r.result.cpu_micros_per_request());
+        if pass.is_some() {
+            evaluable_regressions += 1;
+        }
+        push(check, pass, detail, &mut lines, &mut blocked);
+        let (check, pass, detail) = regression("rss", &|r| r.result.peak_rss_kb.map(|x| x as f64));
+        if pass.is_some() {
+            evaluable_regressions += 1;
+        }
+        push(check, pass, detail, &mut lines, &mut blocked);
+    }
+    if scope.blocking {
+        // Positive evidence is required in a blocking tier: a campaign with
+        // no timed current trial (current binary missing) or no evaluable
+        // baseline regression is UNVERIFIED, not a pass.
+        let any_current = records
+            .iter()
+            .any(|r| r.result.side == "current" && !r.result.status.starts_with("skipped"));
+        push(
+            "current-evidence".to_string(),
+            Some(any_current),
+            if any_current {
+                "timed current trials present".to_string()
+            } else {
+                "UNVERIFIED: zero timed current trials across all scenarios (current binary missing or unusable)"
+                    .to_string()
+            },
+            &mut lines,
+            &mut blocked,
+        );
+        push(
+            "regression-evidence".to_string(),
+            Some(evaluable_regressions > 0),
+            if evaluable_regressions > 0 {
+                format!("{evaluable_regressions} evaluable baseline regression line(s)")
+            } else {
+                "not shippable: zero evaluable baseline regression lines (no baseline side or no paired metrics)"
+                    .to_string()
+            },
+            &mut lines,
+            &mut blocked,
+        );
     }
     // No fake cancelled errors on natural completion (card threshold).
     let fake: Vec<String> = records
@@ -326,7 +452,7 @@ pub fn ship_gate_verdict(
         .map(|g| g.check.clone())
         .collect();
     push(
-        "no-fake-cancelled",
+        "no-fake-cancelled".to_string(),
         Some(fake.is_empty()),
         if fake.is_empty() {
             "no current trial carries cancelled-on-natural-end".to_string()
@@ -345,20 +471,97 @@ pub fn ship_gate_verdict(
     if has_pair {
         let low = timed_current(records, "S19");
         let high = timed_current(records, "S20");
-        let verdict = grader::memory_pair_verdict(
-            "current",
-            med(&low, |r| r.result.peak_rss_kb.map(|x| x as f64)),
-            med(&high, |r| r.result.peak_rss_kb.map(|x| x as f64)),
-        );
-        push(
-            "rss-slope",
-            Some(verdict.pass),
-            verdict.detail.clone(),
-            &mut lines,
-            &mut blocked,
-        );
+        if low.is_empty() || high.is_empty() {
+            push(
+                "rss-slope".to_string(),
+                None,
+                format!(
+                    "not evaluated: S19 timed {} / S20 timed {} (need both legs)",
+                    low.len(),
+                    high.len()
+                ),
+                &mut lines,
+                &mut blocked,
+            );
+        } else {
+            let verdict = grader::memory_pair_verdict(
+                "current",
+                med(&low, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+                med(&high, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+            );
+            push(
+                "rss-slope".to_string(),
+                Some(verdict.pass),
+                verdict.detail.clone(),
+                &mut lines,
+                &mut blocked,
+            );
+        }
     }
     (lines, blocked)
+}
+
+/// One-word verdict for a computed gate. UNVERIFIED is distinct from BLOCK:
+/// the campaign is missing evidence (no timed current trials), not failing a
+/// measured contract.
+pub fn ship_verdict_label(lines: &[GateLine], blocked: bool) -> &'static str {
+    if !blocked {
+        return "PASS";
+    }
+    if lines
+        .iter()
+        .any(|l| l.check == "current-evidence" && l.pass == Some(false))
+    {
+        "UNVERIFIED"
+    } else {
+        "BLOCK"
+    }
+}
+
+fn timed_side<'a>(
+    records: &'a [TrialRecord],
+    scenario_id: &str,
+    side: &str,
+) -> Vec<&'a TrialRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.result.scenario_id == scenario_id
+                && r.result.side == side
+                && !r.result.status.starts_with("skipped")
+        })
+        .collect()
+}
+
+/// Current-side pass ratio. An all-skipped scenario is NOT-EVALUATED:
+/// its skip statuses are named, so an empty denominator can neither block
+/// nor silently pass. A scenario with timed trials requires all to pass.
+fn current_rate(cur: &[&TrialRecord], skipped: &[&str]) -> (Option<bool>, String) {
+    if cur.is_empty() {
+        let reason = if skipped.is_empty() {
+            "no current trials recorded".to_string()
+        } else {
+            let mut statuses: Vec<&str> = skipped.to_vec();
+            statuses.sort_unstable();
+            statuses.dedup();
+            format!("all current trials skipped ({})", statuses.join(", "))
+        };
+        return (None, format!("not evaluated: {reason}"));
+    }
+    let passes = cur
+        .iter()
+        .filter(|r| grader::overall_pass(&r.grades))
+        .count();
+    let (lo, hi) = wilson_interval(passes, cur.len());
+    (
+        Some(passes == cur.len()),
+        format!(
+            "pass^k {passes}/{} (95% CI [{:.0}%, {:.0}%])",
+            cur.len(),
+            lo * 100.0,
+            hi * 100.0
+        ),
+    )
 }
 
 /// Actual oracle pin confirmed by a serving thread, if any trial
@@ -419,6 +622,20 @@ pub fn write_report(
         "- Oracle pinning: {}; per-trial actual pin is recorded on each oracle snapshot in the raw JSONL\n",
         oracle_pin_status(records, meta)
     ));
+    out.push_str(&format!(
+        "- Harness main thread: {}\n",
+        match (meta.harness_pinned_cpu, meta.harness_cpu) {
+            (Some(actual), _) => format!(
+                "pinned to CPU {actual} via sched_setaffinity (distinct from the oracle pin)"
+            ),
+            (None, Some(requested)) =>
+                format!("pin to CPU {requested} requested but NOT confirmed (ran unpinned)"),
+            (None, None) => "unpinned (no CPU available)".to_string(),
+        }
+    ));
+    out.push_str(
+        "- Oracle timing: handler-side percentiles from an HDR histogram over every request (after the request body is drained; excludes socket write/network), not client-observed wire latency.\n",
+    );
     match (&meta.baseline_path, &meta.baseline_version) {
         (Some(p), v) => out.push_str(&format!(
             "- Baseline: `{p}` ({})\n",
@@ -447,8 +664,8 @@ pub fn write_report(
             continue;
         }
         out.push_str(&format!("## Pillar {pillar}\n\n"));
-        out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med peers | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med peers | med p50 e2e ms | med p95 e2e ms | med p99 e2e ms | med p50 svc ms | med p99 svc ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in &pillar_groups {
             let timed: Vec<&TrialRecord> = gr
                 .records
@@ -489,7 +706,7 @@ pub fn write_report(
                 .collect();
             let p99s: Vec<f64> = timed.iter().filter_map(|r| r.result.p99_ms).collect();
             out.push_str(&format!(
-                "| {} {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.scenario.name,
                 gr.scenario.cuj,
@@ -500,9 +717,11 @@ pub fn write_report(
                 ci,
                 fmt_opt(med(&timed, |r| r.result.requests.map(|x| x as f64)), 0),
                 fmt_opt(med(&timed, |r| Some(r.oracle.distinct_peers_proxy as f64)), 0),
-                fmt_opt(med(&timed, |r| r.result.p50_ms), 1),
-                fmt_opt(med(&timed, |r| r.result.p95_ms), 1),
-                fmt_opt(med(&timed, |r| r.result.p99_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p50_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p95_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p99_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.service_p50_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.service_p99_ms), 1),
                 minmax(&p99s),
                 fmt_opt(med(&timed, |r| r.result.peak_rss_kb.map(|x| x as f64)), 0),
                 fmt_opt(med(&timed, |r| r.result.cpu_micros_per_request()), 1),
@@ -608,20 +827,39 @@ pub fn write_report(
         out.push('\n');
     }
 
-    // Enforced ship gate (eval SPEC thresholds, current side).
-    let (gate_lines, blocked) = ship_gate_verdict(records, scenarios);
+    // Enforced ship gate (eval SPEC thresholds, current side). Compare is
+    // exploratory; smoke/full are blocking tiers that must show evidence.
+    let scope = GateScope {
+        blocking: meta.tier != "compare",
+    };
+    let (gate_lines, blocked) =
+        ship_gate_verdict_scoped_with_waivers(records, scenarios, scope, &meta.waivers);
+    let waived = gate_lines.iter().filter(|l| l.waived.is_some()).count();
     out.push_str("## Ship gate (enforced)\n\n");
     for line in &gate_lines {
-        let verdict = match line.pass {
-            Some(true) => "PASS",
-            Some(false) => "FAIL",
-            None => "NOT-EVALUATED",
+        let verdict = match (line.pass, &line.waived) {
+            (Some(true), _) => "PASS",
+            (Some(false), Some(_)) => "FAIL-WAIVED",
+            (Some(false), None) => "FAIL",
+            (None, _) => "NOT-EVALUATED",
         };
-        out.push_str(&format!("- {verdict}: {} — {}\n", line.check, line.detail));
+        let waiver = match &line.waived {
+            Some(w) => format!(" (waiver: {w})"),
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "- {verdict}: {} — {}{waiver}\n",
+            line.check, line.detail
+        ));
     }
+    let label = ship_verdict_label(&gate_lines, blocked);
     out.push_str(&format!(
         "- Ship verdict (current side): {}\n\n",
-        if blocked { "BLOCK" } else { "PASS" }
+        if label == "PASS" && waived > 0 {
+            format!("PASS ({waived} waived failure(s))")
+        } else {
+            label.to_string()
+        }
     ));
 
     // Competitor section.
@@ -637,9 +875,9 @@ pub fn write_report(
         }
         out.push('\n');
         out.push_str(
-            "| Scenario | Tool | n | pass^k | pass@k | med req | med p50 ms | med p95 ms | med p99 ms | med peak RSS KiB | med CPU µs/succ | taxonomies |\n",
+            "| Scenario | Tool | n | pass^k | pass@k | med req | med p50 e2e ms | med p95 e2e ms | med p99 e2e ms | med p50 svc ms | med p99 svc ms | med peak RSS KiB | med CPU µs/succ | taxonomies |\n",
         );
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in groups(records, scenarios)
             .iter()
             .filter(|gr| !["baseline", "current"].contains(&gr.side))
@@ -676,16 +914,18 @@ pub fn write_report(
                 format!("{:.2}", pass_at_k(passes, n, meta.trials.max(1)))
             };
             out.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.side,
                 n,
                 passk,
                 pass_at,
                 fmt_opt(med(&timed, |r| r.result.requests.map(|x| x as f64)), 0),
-                fmt_opt(med(&timed, |r| r.result.p50_ms), 1),
-                fmt_opt(med(&timed, |r| r.result.p95_ms), 1),
-                fmt_opt(med(&timed, |r| r.result.p99_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p50_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p95_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.e2e_p99_ms()), 1),
+                fmt_opt(med(&timed, |r| r.result.service_p50_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.service_p99_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.peak_rss_kb.map(|x| x as f64)), 0),
                 fmt_opt(med(&timed, |r| r.result.cpu_micros_per_request()), 1),
                 if tax.is_empty() {
@@ -697,6 +937,68 @@ pub fn write_report(
         }
     }
     out.push('\n');
+
+    // Compare-tier metric parity: what each side's number means.
+    if meta.tier == "compare" {
+        out.push_str("## Compare metric parity\n\n");
+        out.push_str(
+            "- Pairing rule: competitor end-to-end latency is compared only against RuStress end-to-end latency. Service time has its own columns and is never slotted as latency.\n",
+        );
+        out.push_str(
+            "- Byte definitions: body-only tools are graded against the oracle's body counter; header-including tools (k6, wrk2) are exempt, never failed for the definition mismatch.\n\n",
+        );
+        out.push_str("| Side | latency definition | service time | byte definition |\n");
+        out.push_str("|---|---|---|---|\n");
+        let mut seen_sides = std::collections::BTreeSet::new();
+        for gr in groups(records, scenarios) {
+            if !seen_sides.insert(gr.side.to_string()) {
+                continue;
+            }
+            let Some(first) = gr
+                .records
+                .iter()
+                .find(|r| !r.result.status.starts_with("skipped"))
+            else {
+                continue;
+            };
+            let r = &first.result;
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                gr.side,
+                if r.e2e_p50_ms().is_some() {
+                    "end-to-end"
+                } else {
+                    "not reported (service only)"
+                },
+                if r.service_p50_ms.is_some() {
+                    "reported"
+                } else {
+                    "not reported"
+                },
+                r.bytes_definition.as_deref().unwrap_or("unreported"),
+            ));
+        }
+        out.push('\n');
+    }
+
+    // Framing: what a number does and does not mean.
+    let framing: Vec<&Scenario> = scenarios
+        .iter()
+        .copied()
+        .filter(|s| s.framing().is_some())
+        .collect();
+    if !framing.is_empty() {
+        out.push_str("## Framing\n\n");
+        for sc in framing {
+            out.push_str(&format!(
+                "- {} {}: {}\n",
+                sc.id,
+                sc.name,
+                sc.framing().unwrap_or("")
+            ));
+        }
+        out.push('\n');
+    }
 
     // Unverified / skipped.
     out.push_str("## Unverified / skipped\n\n");
@@ -753,8 +1055,10 @@ pub fn write_report(
         ));
     }
     unverified.push(
-        "S18 ceiling-https has no TLS oracle in this harness; recorded skipped-unverified when run."
-            .to_string(),
+        "S18 ceiling-https uses a local dev TLS oracle (socat + an openssl-generated CA passed via --cacert) when both host tools exist; without them it is recorded skipped-unverified with the missing tool named.".to_string(),
+    );
+    unverified.push(
+        "Oracle duration percentiles are handler-side HDR-histogram values over every request (no 20k FIFO truncation), and exclude socket write/network time.".to_string(),
     );
     unverified.push(
         "Oracle /infinite, /infinite-fast, and /chunked stream bytes are not counted server-side (handler returns first)."

@@ -10,7 +10,19 @@
 //! - Bytes sent counts response body bytes only (not headers).
 //! - `/infinite`, `/infinite-fast`, and `/chunked` stream after the handler returns, so
 //!   their bytes are not counted here; graders do not check them.
-//! - Arrival and duration rings are bounded; evictions are counted.
+//! - Every route drains the request body to EOF before it responds. A
+//!   handler that responds without reading the body leaves unread bytes on
+//!   the keep-alive connection and poisons the next request on it (the S17
+//!   broken-pipe defect).
+//! - Duration percentiles come from an HDR histogram (3 significant
+//!   figures), so they are exact over every request instead of being
+//!   truncated by a 20k FIFO. The arrival ring stays bounded at 20k
+//!   entries because it only feeds the observed-rate window; its
+//!   evictions are counted.
+//! - Timing basis is handler-side: it starts when the handler runs (after
+//!   the request body is drained) and stops when the response is built. It
+//!   excludes socket write and network time, and is labelled as such in
+//!   the report.
 
 use axum::{
     Router,
@@ -19,10 +31,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -37,21 +53,42 @@ pub const HEADER_VALUE_CAP: usize = 100_000;
 pub const BIG_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SIZED_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Default)]
 struct Inner {
     requests: u64,
     bytes_sent_body: u64,
     statuses: BTreeMap<u16, u64>,
     arrivals_ms: VecDeque<f64>,
     arrival_evictions: u64,
-    durations_ms: VecDeque<f64>,
-    duration_evictions: u64,
+    /// Handler durations in microseconds. HDR keeps a bounded summary of
+    /// the full distribution: unlike the old 20k FIFO, late requests do
+    /// not evict early ones from the percentile.
+    durations_us: Histogram<u64>,
+    duration_samples: u64,
     peers: HashSet<SocketAddr>,
     peer_overflow: bool,
     /// Distinct `x-eval-user` header values (templated-header proof).
     header_values: HashSet<String>,
     header_overflow: bool,
     header_requests: u64,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            bytes_sent_body: 0,
+            statuses: BTreeMap::new(),
+            arrivals_ms: VecDeque::new(),
+            arrival_evictions: 0,
+            durations_us: Histogram::new(3).expect("HDR histogram init"),
+            duration_samples: 0,
+            peers: HashSet::new(),
+            peer_overflow: false,
+            header_values: HashSet::new(),
+            header_overflow: false,
+            header_requests: 0,
+        }
+    }
 }
 
 fn eval_user_header(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -106,12 +143,12 @@ impl OracleState {
         let mut inner = self.inner.lock().await;
         inner.bytes_sent_body += body_bytes;
         *inner.statuses.entry(status).or_insert(0) += 1;
-        let dur = started.elapsed().as_secs_f64() * 1000.0;
-        if inner.durations_ms.len() >= RING_CAP {
-            inner.durations_ms.pop_front();
-            inner.duration_evictions += 1;
-        }
-        inner.durations_ms.push_back(dur);
+        let micros = started.elapsed().as_micros().max(1) as u64;
+        // Recording can only fail past the histogram's trackable range
+        // (auto-resizing u64 histogram); an ignored record is a sample
+        // gap, never a wrong value.
+        let _ = inner.durations_us.record(micros);
+        inner.duration_samples += 1;
     }
 
     fn next_rand(&self) -> u64 {
@@ -129,7 +166,10 @@ impl OracleState {
 
     pub async fn snapshot(&self) -> OracleSnapshot {
         let inner = self.inner.lock().await;
-        let pct = |p: f64| percentile(&inner.durations_ms, p);
+        let pct = |p: f64| {
+            (inner.duration_samples > 0)
+                .then(|| inner.durations_us.value_at_quantile(p / 100.0) as f64 / 1000.0)
+        };
         let observed_rate = arrival_rate_from_ring(&inner.arrivals_ms);
         OracleSnapshot {
             requests: inner.requests,
@@ -144,8 +184,10 @@ impl OracleState {
             p50_ms: pct(50.0),
             p95_ms: pct(95.0),
             p99_ms: pct(99.0),
-            duration_samples_retained: inner.durations_ms.len() as u64,
-            duration_evictions: inner.duration_evictions,
+            duration_samples_retained: inner.duration_samples,
+            // The HDR histogram keeps distribution information forever;
+            // no duration sample is ever evicted.
+            duration_evictions: 0,
             arrival_evictions: inner.arrival_evictions,
             observed_arrival_rate: observed_rate,
             templated_header_requests: inner.header_requests,
@@ -153,6 +195,8 @@ impl OracleState {
             templated_header_overflow: inner.header_overflow,
             requested_pin_cpu: None,
             pinned_cpu: None,
+            timing_basis: "handler-side (request body drained; excludes socket write/network)"
+                .to_string(),
         }
     }
 }
@@ -173,17 +217,6 @@ pub fn arrival_rate_from_ring(arrivals_ms: &VecDeque<f64>) -> Option<f64> {
         return None;
     }
     Some((arrivals_ms.len() - 1) as f64 / (span_ms / 1000.0))
-}
-
-fn percentile(ring: &VecDeque<f64>, p: f64) -> Option<f64> {
-    if ring.is_empty() {
-        return None;
-    }
-    let mut sorted: Vec<f64> = ring.iter().copied().collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-    let idx = idx.saturating_sub(1).min(sorted.len() - 1);
-    Some(sorted[idx])
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -211,6 +244,10 @@ pub struct OracleSnapshot {
     pub requested_pin_cpu: Option<usize>,
     #[serde(default)]
     pub pinned_cpu: Option<usize>,
+    /// What the percentile timing measures ("handler-side ..."), so a
+    /// reader never mistakes it for client-observed wire latency.
+    #[serde(default)]
+    pub timing_basis: String,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +265,22 @@ async fn respond(
     let len = body.len() as u64;
     state.finish(status.as_u16(), len, started).await;
     (status, body).into_response()
+}
+
+/// Consume the request body to EOF, discarding frames as they arrive.
+///
+/// A handler that responds without reading the body leaves unread bytes on
+/// the keep-alive connection; the next request on that connection then hits
+/// a broken pipe (S17 poison). Streaming the frames keeps memory bounded by
+/// one frame, whatever the body size.
+async fn drain_body(body: axum::body::Body) -> u64 {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut bytes = 0u64;
+    while let Some(Ok(chunk)) = stream.next().await {
+        bytes += chunk.len() as u64;
+    }
+    bytes
 }
 
 async fn sleep_respond(
@@ -251,7 +304,9 @@ async fn route_noop(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     sleep_respond(
         &state,
         Some(peer),
@@ -266,7 +321,9 @@ async fn route_flat50(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     sleep_respond(
         &state,
         Some(peer),
@@ -281,7 +338,9 @@ async fn route_bimodal(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let draw = state.next_rand() % 100;
     let delay = if draw < 95 {
         5
@@ -304,7 +363,9 @@ async fn route_stall(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     // 500 ms pause in the last quarter of every 2 s window, else 5 ms.
     let phase = state.started.elapsed().as_millis() % 2000;
     let delay = if phase >= 1500 { 500 } else { 5 };
@@ -323,7 +384,9 @@ async fn route_sized(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Query(query): Query<SizedQuery>,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     let bytes = query.bytes.unwrap_or(64).min(MAX_SIZED_BYTES);
@@ -341,7 +404,9 @@ async fn route_chunked(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     state.finish(200, 0, started).await;
@@ -362,7 +427,9 @@ async fn route_infinite(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     state.finish(200, 0, started).await;
@@ -382,7 +449,9 @@ async fn route_infinite_fast(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     state.finish(200, 0, started).await;
@@ -400,7 +469,9 @@ async fn route_error_mix(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     let draw = state.next_rand() % 100;
@@ -418,7 +489,9 @@ async fn route_big(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
+    let _ = drain_body(body).await;
     let started = Instant::now();
     state.begin(Some(peer), eval_user_header(&headers)).await;
     respond(
@@ -433,6 +506,7 @@ async fn route_big(
 
 pub struct OracleServer {
     pub base_url: String,
+    addr: SocketAddr,
     state: Arc<OracleState>,
     requested_pin_cpu: Option<usize>,
     pinned_cpu: Option<usize>,
@@ -515,12 +589,18 @@ impl OracleServer {
             .map_err(anyhow::Error::msg)?;
         Ok(Self {
             base_url: format!("http://{addr}"),
+            addr,
             state,
             requested_pin_cpu,
             pinned_cpu,
             shutdown_tx: Some(shutdown_tx),
             thread: Some(thread),
         })
+    }
+
+    /// Loopback address the plain-HTTP oracle listens on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
     }
 
     pub async fn snapshot(&self) -> OracleSnapshot {
@@ -538,4 +618,197 @@ impl OracleServer {
             let _ = thread.join();
         }
     }
+}
+
+/// Dev TLS terminator for the HTTPS scenario (S18).
+///
+/// The oracle stays plain HTTP. `socat` terminates TLS using a dev
+/// certificate generated by the `openssl` CLI, and the harness hands the CA
+/// to rustress via `--cacert`. No TLS crate is added and the release binary
+/// gains nothing: both are host dev tools. When either tool is missing the
+/// caller records S18 as skipped-unverified with the named reason, never a
+/// silent pass.
+pub struct TlsFront {
+    pub base_url: String,
+    pub ca_cert: PathBuf,
+    child: Child,
+    /// Dev CA/leaf material owned by this front. Dropping the front
+    /// deletes the directory; nothing is left in /tmp.
+    _cert_dir: tempfile::TempDir,
+}
+
+struct DevCa {
+    ca_cert: PathBuf,
+    server_cert: PathBuf,
+    server_key: PathBuf,
+}
+
+impl TlsFront {
+    pub fn start(upstream: SocketAddr) -> Result<Self, String> {
+        if crate::metrics::which("socat").is_none() {
+            return Err("socat not installed (needed to terminate TLS)".to_string());
+        }
+        if crate::metrics::which("openssl").is_none() {
+            return Err("openssl CLI not installed (needed to generate a dev cert)".to_string());
+        }
+        let cert_dir = tempfile::Builder::new()
+            .prefix("rustress-eval-tls-")
+            .tempdir()
+            .map_err(|e| format!("dev-cert tempdir: {e}"))?;
+        let ca = dev_ca(cert_dir.path())
+            .ok_or_else(|| "openssl dev-cert generation failed".to_string())?;
+        // Reserve an ephemeral port, then hand it to socat.
+        let probe = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("tls front bind probe: {e}"))?;
+        let port = probe
+            .local_addr()
+            .map_err(|e| format!("tls front addr: {e}"))?
+            .port();
+        drop(probe);
+        let listen = format!(
+            "OPENSSL-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork,cert={},key={},verify=0",
+            ca.server_cert.display(),
+            ca.server_key.display()
+        );
+        let child = Command::new("socat")
+            .arg(&listen)
+            .arg(format!("TCP:127.0.0.1:{}", upstream.port()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Own process group: socat forks one child per connection,
+            // and those children inherit the group, so Drop can kill them
+            // all instead of leaving keep-alive holders behind.
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("spawn socat: {e}"))?;
+        // Wait until socat accepts TCP (a bare connect is enough; the TLS
+        // handshake it aborts is discarded).
+        let mut up = false;
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !up {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("socat did not start listening on 127.0.0.1:{port}"));
+        }
+        Ok(Self {
+            base_url: format!("https://127.0.0.1:{port}"),
+            ca_cert: ca.ca_cert.clone(),
+            child,
+            _cert_dir: cert_dir,
+        })
+    }
+}
+
+impl Drop for TlsFront {
+    fn drop(&mut self) {
+        // Kill the whole process group: the socat leader plus every
+        // forked connection handler (which may still hold a keep-alive
+        // socket). Reap the leader afterwards.
+        //
+        // The syscall is used directly: the shell `kill` command parses
+        // "-<pgid>" as an option, leaves the group alive, and Drop then
+        // blocks forever in wait() (observed). Negative pid = process
+        // group.
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let pgid = self.child.id() as i32;
+            // SAFETY: plain syscall; a negative pid targets that group.
+            let rc = unsafe { kill(-pgid, 9) }; // SIGKILL
+            if rc != 0 {
+                let _ = self.child.kill();
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Generate a dev CA and a 127.0.0.1 server cert inside `dir`. Returns None
+/// when openssl fails. The caller owns `dir` (a TempDir), so the material is
+/// deleted when the TLS front drops.
+fn dev_ca(dir: &Path) -> Option<DevCa> {
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.pem");
+    let server_key = dir.join("server.key");
+    let server_csr = dir.join("server.csr");
+    let server_cert = dir.join("server.pem");
+    let ext = dir.join("server.ext");
+    std::fs::write(&ext, "subjectAltName=IP:127.0.0.1\n").ok()?;
+    let openssl = |args: &[&str]| -> bool {
+        Command::new("openssl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if !openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-sha256",
+        "-days",
+        "2",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str()?,
+        "-out",
+        ca_cert.to_str()?,
+        "-subj",
+        "/CN=rustress-eval-dev-ca",
+    ]) {
+        return None;
+    }
+    if !openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        server_key.to_str()?,
+        "-out",
+        server_csr.to_str()?,
+        "-subj",
+        "/CN=127.0.0.1",
+    ]) {
+        return None;
+    }
+    if !openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        server_csr.to_str()?,
+        "-CA",
+        ca_cert.to_str()?,
+        "-CAkey",
+        ca_key.to_str()?,
+        "-CAcreateserial",
+        "-days",
+        "2",
+        "-sha256",
+        "-extfile",
+        ext.to_str()?,
+        "-out",
+        server_cert.to_str()?,
+    ]) {
+        return None;
+    }
+    Some(DevCa {
+        ca_cert,
+        server_cert,
+        server_key,
+    })
 }

@@ -25,6 +25,7 @@ impl LoadToolAdapter for OhaAdapter {
     }
     fn run(&self, ctx: &RunCtx) -> TrialResult {
         let mut result = TrialResult::new(ctx);
+        result.bytes_definition = Some("body".to_string());
         let out_file = ctx.out_dir.join(format!("oha_{}.json", ctx.trial_label));
         let mut args: Vec<String> = vec![
             "--no-tui".to_string(),
@@ -39,9 +40,15 @@ impl LoadToolAdapter for OhaAdapter {
             args.push("-q".to_string());
             args.push(rate.to_string());
         }
-        if let Some(c) = ctx.users.or(ctx.max_concurrency) {
-            args.push("-c".to_string());
-            args.push(c.to_string());
+        match ctx.users.or(ctx.max_concurrency) {
+            Some(c) => {
+                args.push("-c".to_string());
+                args.push(c.to_string());
+            }
+            None => result.notes.push(
+                "oha open-loop runs with its tool-default connection cap (scenario sets no explicit max_concurrency)"
+                    .to_string(),
+            ),
         }
         for h in &ctx.headers {
             args.push("-H".to_string());
@@ -98,6 +105,7 @@ fn parse(r: &mut TrialResult, text: &str) {
     r.p50_ms = json_f64(&v, &["metrics", "latency_ms", "p50"]);
     r.p95_ms = json_f64(&v, &["metrics", "latency_ms", "p95"]);
     r.p99_ms = json_f64(&v, &["metrics", "latency_ms", "p99"]);
+    r.latency_source = Some("end-to-end".to_string());
     r.bytes = json_u64(&v, &["summary", "totalData"]);
     let mut success = 0u64;
     let mut total = 0u64;

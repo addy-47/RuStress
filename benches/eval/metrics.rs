@@ -27,7 +27,12 @@ pub struct MonitoredRun {
     pub wall_secs: f64,
     pub peak_rss_kb: Option<u64>,
     pub last_rss_kb: Option<u64>,
+    /// Best available CPU seconds: the exact post-exit `wait4` rusage when
+    /// the child was reaped by this loop, else the last /proc sample.
     pub cpu_seconds: Option<f64>,
+    /// CPU from the final `wait4` rusage only (microsecond resolution,
+    /// includes the exit tail between the last 50 ms sample and exit).
+    pub cpu_seconds_rusage: Option<f64>,
     pub max_fds: Option<u64>,
     pub stdout: String,
     pub stderr: String,
@@ -90,6 +95,22 @@ pub fn pin_plan(cpu_count: usize, taskset: bool) -> (Option<usize>, Option<usize
         None
     };
     (generator, oracle)
+}
+
+/// CPU for the harness main thread, kept distinct from the oracle pin so the
+/// orchestration/monitoring thread never steals the oracle's core.
+///
+/// Prefers CPU 0; on a 2-CPU host the oracle owns 0, so the harness takes 1
+/// (shared with the generator, the only alternative). 0 CPUs = unknown.
+pub fn harness_pin(cpu_count: usize, oracle: Option<usize>) -> Option<usize> {
+    if cpu_count == 0 {
+        return None;
+    }
+    match oracle {
+        Some(0) if cpu_count >= 2 => Some(1),
+        Some(_) => Some(0),
+        None => Some(0),
+    }
 }
 
 /// glibc `cpu_set_t`: 1024 bits.
@@ -189,16 +210,22 @@ pub fn run_monitored(
 
     let start = Instant::now();
     let mut signal_sent = false;
-    let mut status = None;
+    let mut exit: Option<(Option<i32>, f64)> = None;
     loop {
         sample(pid, &mut run);
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
+        match wait4_once(pid, true) {
+            Wait4::Running => {}
+            Wait4::Exited(code, cpu) => {
+                exit = Some((code, cpu));
                 break;
             }
-            Ok(None) => {}
-            Err(_) => break,
+            Wait4::Lost => {
+                // Something else reaped the child; fall back to std.
+                if let Ok(Some(s)) = child.try_wait() {
+                    run.exit_code = s.code();
+                }
+                break;
+            }
         }
         let elapsed = start.elapsed();
         if let Some(after) = signal_after
@@ -214,16 +241,20 @@ pub fn run_monitored(
             if let Err(e) = child.kill() {
                 eprintln!("kill timed-out child {}: {e}", child.id());
             }
-            if let Ok(s) = child.wait() {
-                status = Some(s);
+            if let Wait4::Exited(code, cpu) = wait4_once(pid, false) {
+                exit = Some((code, cpu));
             }
             break;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
     run.wall_secs = start.elapsed().as_secs_f64();
-    if let Some(s) = status {
-        run.exit_code = s.code();
+    if let Some((code, cpu)) = exit {
+        run.exit_code = code;
+        run.cpu_seconds_rusage = Some(cpu);
+        // rusage is exact and covers the whole life; it supersedes the
+        // 10 ms-tick /proc samples.
+        run.cpu_seconds = Some(cpu);
     }
     if let Some(p) = out_pump.take().and_then(|p| p.handle)
         && let Ok((bytes, truncated)) = p.join()
@@ -238,6 +269,80 @@ pub fn run_monitored(
         run.output_truncated |= truncated;
     }
     run
+}
+
+/// Final post-exit accounting: this loop reaps the child with `wait4`
+/// instead of `Child::wait`, so the kernel's exact rusage is available
+/// (microsecond CPU, including the exit tail after the last /proc sample).
+/// std's `Child` would consume that data, so once the handle is reaped the
+/// rusage cannot be recovered — this is the "not reaped yet" path.
+enum Wait4 {
+    Running,
+    Exited(Option<i32>, f64),
+    /// The child is gone but not reapable by us (already reaped elsewhere).
+    Lost,
+}
+
+fn wait4_once(pid: u32, nohang: bool) -> Wait4 {
+    let mut status: i32 = 0;
+    let mut usage = Rusage::default();
+    let options = if nohang { 1 } else { 0 }; // WNOHANG
+    // SAFETY: pid is a live direct child of this process; both out
+    // pointers are valid writable storage for the duration of the call.
+    let rc = unsafe { wait4(pid as i32, &mut status, options, &mut usage) };
+    if rc == pid as i32 {
+        use std::os::unix::process::ExitStatusExt;
+        let code = std::process::ExitStatus::from_raw(status).code();
+        let cpu = usage.utime_secs() + usage.stime_secs();
+        Wait4::Exited(code, cpu)
+    } else if rc == 0 {
+        Wait4::Running
+    } else {
+        Wait4::Lost
+    }
+}
+
+/// `struct rusage` for 64-bit Linux: two `timeval`s then 14 longs. The
+/// eval harness is Linux-only (it already reads /proc and assumes USER_HZ).
+#[repr(C)]
+#[derive(Default)]
+struct Timeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Rusage {
+    ru_utime: Timeval,
+    ru_stime: Timeval,
+    ru_maxrss: i64,
+    ru_ixrss: i64,
+    ru_idrss: i64,
+    ru_isrss: i64,
+    ru_minflt: i64,
+    ru_majflt: i64,
+    ru_nswap: i64,
+    ru_inblock: i64,
+    ru_oublock: i64,
+    ru_msgsnd: i64,
+    ru_msgrcv: i64,
+    ru_nsignals: i64,
+    ru_nvcsw: i64,
+    ru_nivcsw: i64,
+}
+
+impl Rusage {
+    fn utime_secs(&self) -> f64 {
+        self.ru_utime.tv_sec as f64 + self.ru_utime.tv_usec as f64 / 1_000_000.0
+    }
+    fn stime_secs(&self) -> f64 {
+        self.ru_stime.tv_sec as f64 + self.ru_stime.tv_usec as f64 / 1_000_000.0
+    }
+}
+
+unsafe extern "C" {
+    fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
 }
 
 fn send_signal(pid: u32, sig: &str) {
@@ -306,6 +411,10 @@ fn parse_kb(v: &str) -> Option<u64> {
 /// `wait`, which keeps the pid stable). The caller checks the exit
 /// marker and that `stty -a` on the same PTY shows canonical+echo
 /// restored (tokens `icanon`/`echo`, not `-icanon`/`-echo`).
+///
+/// CPU/rusage is not reported on this path: std reaps the `script`
+/// supervisor here, so the exact post-exit accounting above does not
+/// apply. The PTY probe grades terminal restoration, not CPU.
 pub fn pty_signal_run(
     program: &str,
     prefill_args: &[String],

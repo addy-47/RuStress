@@ -24,6 +24,7 @@ impl LoadToolAdapter for Wrk2Adapter {
     }
     fn run(&self, ctx: &RunCtx) -> TrialResult {
         let mut result = TrialResult::new(ctx);
+        result.bytes_definition = Some("wire".to_string());
         let Some(rate) = ctx.rate else {
             return TrialResult::skipped(
                 ctx,
@@ -31,10 +32,18 @@ impl LoadToolAdapter for Wrk2Adapter {
                 "wrk2 requires -R (open-loop rate); closed-loop users mode is not comparable",
             );
         };
-        let conns = ctx
-            .max_concurrency
-            .or(ctx.users)
-            .unwrap_or_else(|| (rate / 10).clamp(10, 500));
+        // An explicit scenario cap is used verbatim. Only when a scenario
+        // sets none does the harness derive a pool, and it says so.
+        let conns = match ctx.max_concurrency.or(ctx.users) {
+            Some(c) => c,
+            None => {
+                let derived = (rate / 10).clamp(10, 500);
+                result.notes.push(format!(
+                    "wrk2 connections derived (no explicit cap in this scenario): rate/10 clamped 10..500 = {derived}"
+                ));
+                derived
+            }
+        };
         let threads = conns.clamp(1, 8);
         let mut args: Vec<String> = vec![
             "-R".to_string(),
@@ -146,8 +155,11 @@ fn parse(r: &mut TrialResult, text: &str) {
         r.notes
             .push("wrk2 summary line not found in stdout".to_string());
     }
+    if r.p50_ms.is_some() {
+        r.latency_source = Some("end-to-end".to_string());
+    }
     r.notes.push(
-        "wrk2 bytes are body+headers read volume from its summary line (not comparable to oracle body-only BytesExact); avg_queue_wait and dropped not reported"
+        "wrk2 bytes are wire volume (headers+body) from its summary line, exempt from body-only byte graders; service time, avg_queue_wait and dropped not reported"
             .to_string(),
     );
 }

@@ -12,7 +12,13 @@ pub mod wrk2;
 
 use crate::metrics;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialResult {
@@ -31,9 +37,45 @@ pub struct TrialResult {
     pub failures: Option<u64>,
     pub dropped: Option<u64>,
     pub bytes: Option<u64>,
+    /// Primary percentiles used by the graders: the tool's canonical
+    /// summary value (RuStress schema v1/v2 percentile keys are service
+    /// time; competitors report end-to-end latency).
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub p99_ms: Option<f64>,
+    /// Service-time percentiles (time in flight, excludes queue wait),
+    /// kept separate so a Compare table can never slot service time into
+    /// the latency column. `None` when the tool does not report them.
+    #[serde(default)]
+    pub service_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub service_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub service_p99_ms: Option<f64>,
+    /// End-to-end latency percentiles (queue wait + service time),
+    /// reported separately from service time. Competitors' primary
+    /// `p*_ms` already is end-to-end and leaves these `None`.
+    #[serde(default)]
+    pub latency_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub latency_p99_ms: Option<f64>,
+    /// Which definition `p50_ms`/`p95_ms`/`p99_ms` carry: "end-to-end"
+    /// or "service-legacy" (schema v1 / stdout summary only).
+    #[serde(default)]
+    pub latency_source: Option<String>,
+    /// Response-byte definition: "body" (comparable to the oracle's
+    /// body-only counter) or "wire" (headers + body).
+    #[serde(default)]
+    pub bytes_definition: Option<String>,
+    /// Schema-v2 counters: request tasks that panicked (their result is
+    /// never recorded) and requests still in flight when the drain
+    /// backstop expired.
+    #[serde(default)]
+    pub task_panics: Option<u64>,
+    #[serde(default)]
+    pub abandoned_at_drain: Option<u64>,
     pub avg_queue_wait_ms: Option<f64>,
     pub peak_rss_kb: Option<u64>,
     pub cpu_seconds: Option<f64>,
@@ -81,6 +123,16 @@ impl TrialResult {
             p50_ms: None,
             p95_ms: None,
             p99_ms: None,
+            service_p50_ms: None,
+            service_p95_ms: None,
+            service_p99_ms: None,
+            latency_p50_ms: None,
+            latency_p95_ms: None,
+            latency_p99_ms: None,
+            latency_source: None,
+            bytes_definition: None,
+            task_panics: None,
+            abandoned_at_drain: None,
             avg_queue_wait_ms: None,
             peak_rss_kb: None,
             cpu_seconds: None,
@@ -148,6 +200,90 @@ impl TrialResult {
             _ => None,
         }
     }
+
+    /// The oracle counts response body bytes only. A tool that reports wire
+    /// bytes (headers included) is exempted from body-only byte checks
+    /// instead of being failed for a definition mismatch.
+    pub fn body_bytes_comparable(&self) -> bool {
+        self.bytes_definition.as_deref() != Some("wire")
+    }
+
+    /// End-to-end latency for the Compare tables, never service time.
+    /// Competitors' primary percentile is already end-to-end; a tool whose
+    /// primary is service time (legacy RuStress) yields `None` rather than
+    /// a mislabelled value.
+    pub fn e2e_p50_ms(&self) -> Option<f64> {
+        self.latency_p50_ms.or_else(|| {
+            (self.latency_source.as_deref() != Some("service-legacy"))
+                .then_some(self.p50_ms)
+                .flatten()
+        })
+    }
+
+    pub fn e2e_p95_ms(&self) -> Option<f64> {
+        self.latency_p95_ms.or_else(|| {
+            (self.latency_source.as_deref() != Some("service-legacy"))
+                .then_some(self.p95_ms)
+                .flatten()
+        })
+    }
+
+    pub fn e2e_p99_ms(&self) -> Option<f64> {
+        self.latency_p99_ms.or_else(|| {
+            (self.latency_source.as_deref() != Some("service-legacy"))
+                .then_some(self.p99_ms)
+                .flatten()
+        })
+    }
+}
+
+/// Per-trial options the adapters cannot get through `RunCtx`.
+///
+/// `RunCtx` is constructed exhaustively by `tests/eval_grader_test.rs`,
+/// which is outside this harness's edit scope, so it cannot gain fields.
+/// The harness sets these before each trial (overwriting the previous
+/// trial's values); adapters read them. Default = no extras.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterExtras {
+    /// PEM CA bundle generated for the local TLS oracle (`--cacert`).
+    pub ca_cert: Option<PathBuf>,
+    /// Skip verification instead of trusting a CA (`--insecure`).
+    pub insecure: bool,
+    /// Enable the binary's HTTP/2 option (`--http2`).
+    pub http2: bool,
+}
+
+static ADAPTER_EXTRAS: Mutex<Option<AdapterExtras>> = Mutex::new(None);
+
+pub fn set_adapter_extras(extras: AdapterExtras) {
+    if let Ok(mut slot) = ADAPTER_EXTRAS.lock() {
+        *slot = Some(extras);
+    }
+}
+
+pub fn adapter_extras() -> AdapterExtras {
+    ADAPTER_EXTRAS
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// True when `<binary> --help` advertises `flag`. Ground truth for optional
+/// flags on older baselines (published 0.1.3 has no `--cacert`/`--insecure`).
+pub fn supports_flag(binary: &Path, flag: &str) -> bool {
+    Command::new(binary)
+        .arg("--help")
+        .output()
+        .map(|out| {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text.contains(flag)
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]

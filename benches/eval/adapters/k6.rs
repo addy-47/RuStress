@@ -4,7 +4,14 @@
 //! Requests/bytes come from the machine-readable summary; percentiles
 //! come from the stdout trend line, because the export's trend values
 //! leave p50/p99 null on this k6 version (p95 present). Bytes are k6's
-//! `data_received`, which includes headers — noted, not hidden.
+//! `data_received`, which includes headers — recorded as `wire`, never
+//! compared against the oracle's body-only counter.
+//!
+//! Workload parity (eval RULES §7): rate scenarios use the true
+//! open-loop `constant-arrival-rate` executor, with
+//! `preAllocatedVUs`/`maxVUs` equal to the scenario's explicit
+//! concurrency cap when it has one (never a silent closed-loop
+//! substitution). Per-request timeout and think time are script options.
 
 use super::{LoadToolAdapter, RunCtx, TrialResult, duration_token_ms, tool_version};
 use crate::metrics;
@@ -24,32 +31,20 @@ impl LoadToolAdapter for K6Adapter {
     }
     fn run(&self, ctx: &RunCtx) -> TrialResult {
         let mut result = TrialResult::new(ctx);
+        result.bytes_definition = Some("wire".to_string());
         let script = ctx.out_dir.join(format!("k6_{}.js", ctx.trial_label));
         let summary = ctx
             .out_dir
             .join(format!("k6_{}_summary.json", ctx.trial_label));
-        let body_expr = match &ctx.body_file {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(content) => format!(
-                    "http.post(url, {})",
-                    serde_json::to_string(&content).unwrap_or_else(|_| "\"\"".to_string())
-                ),
-                Err(_) => "http.get(url)".to_string(),
-            },
-            None => "http.get(url)".to_string(),
-        };
-        let source = format!(
-            "import http from \"k6/http\";\nconst url = {};\nexport default function () {{ {} }}\n",
-            serde_json::to_string(&ctx.url).unwrap_or_else(|_| "\"\"".to_string()),
-            body_expr
-        );
+        let (source, notes) = build_script(ctx);
+        result.notes.extend(notes);
         if std::fs::write(&script, source).is_err() {
             result.status = "spawn-failed".to_string();
             result.notes.push("could not write k6 script".to_string());
             return result;
         }
 
-        let mut args: Vec<String> = vec![
+        let args: Vec<String> = vec![
             "run".to_string(),
             "--no-usage-report".to_string(),
             "--summary-trend-stats".to_string(),
@@ -57,36 +52,8 @@ impl LoadToolAdapter for K6Adapter {
             "--summary-export".to_string(),
             summary.display().to_string(),
             "--new-machine-readable-summary".to_string(),
-            "--vus".to_string(),
-            ctx.users.unwrap_or(50).to_string(),
-            "--duration".to_string(),
-            format!("{}s", ctx.duration_secs),
+            script.display().to_string(),
         ];
-        if let Some(rate) = ctx.rate {
-            args.push("--rps".to_string());
-            args.push(rate.to_string());
-            result.notes.push(
-                "k6 uses --vus/--rps ceiling (not constant-arrival-rate open-loop executor); arrival rate may undershoot under high latency"
-                    .to_string(),
-            );
-        }
-        if ctx.request_timeout_secs.is_some() {
-            result.notes.push(
-                "k6 adapter does not set a per-request timeout (script-level option not generated)"
-                    .to_string(),
-            );
-        }
-        if ctx.think_time_ms.is_some() {
-            result.notes.push(
-                "k6 adapter does not generate think time (sleep) between iterations".to_string(),
-            );
-        }
-        if !ctx.headers.is_empty() {
-            result
-                .notes
-                .push("k6 adapter does not set per-request templated headers".to_string());
-        }
-        args.push(script.display().to_string());
 
         let run = metrics::run_monitored(
             &ctx.binary.display().to_string(),
@@ -111,6 +78,85 @@ impl LoadToolAdapter for K6Adapter {
     }
 }
 
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// The generated k6 script plus notes about anything the harness had to
+/// derive or could not express.
+fn build_script(ctx: &RunCtx) -> (String, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut params_parts: Vec<String> = Vec::new();
+    if let Some(t) = ctx.request_timeout_secs {
+        params_parts.push(format!("timeout: \"{t}s\""));
+    }
+    let mut header_pairs: Vec<String> = Vec::new();
+    for h in &ctx.headers {
+        if h.contains("{{") {
+            notes.push(format!(
+                "k6 cannot render the templated header '{h}'; omitted from the script"
+            ));
+            continue;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            header_pairs.push(format!("{}: {}", json_str(k.trim()), json_str(v.trim())));
+        }
+    }
+    if !header_pairs.is_empty() {
+        params_parts.push(format!("headers: {{ {} }}", header_pairs.join(", ")));
+    }
+    let params = format!("{{ {} }}", params_parts.join(", "));
+
+    let request = match &ctx.body_file {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(content) => format!("http.post(url, {}, params)", json_str(&content)),
+            Err(e) => {
+                notes.push(format!("k6 could not read body file: {e}; sent GET"));
+                "http.get(url, params)".to_string()
+            }
+        },
+        None => "http.get(url, params)".to_string(),
+    };
+    let think = match ctx.think_time_ms {
+        Some(ms) => format!(" sleep({});", ms as f64 / 1000.0),
+        None => String::new(),
+    };
+
+    let scenario = if let Some(rate) = ctx.rate {
+        let vus = match ctx.max_concurrency {
+            Some(cap) => cap,
+            None => {
+                let derived = rate.clamp(10, 500);
+                notes.push(format!(
+                    "k6 VU pool derived (no explicit cap in this scenario): preAllocatedVUs=maxVUs={derived}"
+                ));
+                derived
+            }
+        };
+        format!(
+            "executor: \"constant-arrival-rate\", rate: {rate}, timeUnit: \"1s\", duration: \"{}s\", preAllocatedVUs: {vus}, maxVUs: {vus}, gracefulStop: \"5s\"",
+            ctx.duration_secs
+        )
+    } else {
+        let vus = ctx.users.or(ctx.max_concurrency).unwrap_or(50);
+        format!(
+            "executor: \"constant-vus\", vus: {vus}, duration: \"{}s\", gracefulStop: \"5s\"",
+            ctx.duration_secs
+        )
+    };
+
+    let sleep_import = if think.is_empty() {
+        ""
+    } else {
+        "import { sleep } from \"k6\";\n"
+    };
+    let source = format!(
+        "import http from \"k6/http\";\n{sleep_import}const url = {};\nconst params = {params};\nexport const options = {{ scenarios: {{ main: {{ {scenario} }} }} }};\nexport default function () {{ {request};{think} }}\n",
+        json_str(&ctx.url)
+    );
+    (source, notes)
+}
+
 fn parse_stdout_trend(r: &mut TrialResult, text: &str) {
     for line in text.lines() {
         if line.contains("http_req_duration") && line.contains("p(50)=") {
@@ -127,6 +173,7 @@ fn parse_stdout_trend(r: &mut TrialResult, text: &str) {
                     *slot = duration_token_ms(tok);
                 }
             }
+            r.latency_source = Some("end-to-end".to_string());
             return;
         }
     }
@@ -170,6 +217,11 @@ fn parse_summary(r: &mut TrialResult, text: &str) {
                     }
                 }
             }
+            "dropped_iterations" => {
+                // constant-arrival-rate sheds iterations when maxVUs is
+                // exhausted: the tool's own dropped counter.
+                r.dropped = values.and_then(|x| x.get("count")).and_then(|x| x.as_u64());
+            }
             "data_received" => {
                 r.bytes = values.and_then(|x| x.get("count")).and_then(|x| x.as_u64());
             }
@@ -180,12 +232,15 @@ fn parse_summary(r: &mut TrialResult, text: &str) {
                 if r.p50_ms.is_none() {
                     r.p50_ms = values.and_then(|x| x.get("med")).and_then(|x| x.as_f64());
                 }
+                if r.p50_ms.is_some() && r.latency_source.is_none() {
+                    r.latency_source = Some("end-to-end".to_string());
+                }
             }
             _ => {}
         }
     }
     r.notes.push(
-        "k6 bytes = data_received (includes HTTP headers; not comparable to oracle body-only BytesExact); avg_queue_wait and dropped not reported"
+        "k6 bytes = data_received (wire: HTTP headers included), exempt from body-only byte graders; service time, avg_queue_wait not reported"
             .to_string(),
     );
 }

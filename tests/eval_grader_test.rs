@@ -1089,3 +1089,201 @@ fn wrk2_users_mode_is_skipped_not_applicable() {
         res.notes
     );
 }
+
+// --- Batch C: missing grader regression pins ---
+
+/// A clean timed record on one side with an explicit CPU and RSS figure.
+fn record_with_resources(
+    sc: &Scenario,
+    side: &str,
+    cpu_seconds: Option<f64>,
+    peak_rss_kb: Option<u64>,
+) -> TrialRecord {
+    let mut r = clean_result(sc.id, "rustress", side);
+    r.cpu_seconds = cpu_seconds;
+    r.peak_rss_kb = peak_rss_kb;
+    let oracle = clean_oracle(300);
+    let grades = grader::grade(sc, &r, &oracle);
+    TrialRecord {
+        result: r,
+        oracle,
+        grades,
+    }
+}
+
+fn gate_line<'a>(lines: &'a [report::GateLine], prefix: &str) -> &'a report::GateLine {
+    lines
+        .iter()
+        .find(|l| l.check.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no gate line starting {prefix:?}: {lines:?}"))
+}
+
+// SCENE: S18 (HTTPS ceiling) runs without a TLS oracle, so its only current
+//        trial is skipped-unverified.
+// SEAM:  report::ship_gate_verdict(records, scenarios) -> the S18 GateLine.
+// ASSERTS: the S18 line is NOT-EVALUATED (pass None) with the skip named, the
+//          empty denominator neither panics nor blocks, and it is never a pass.
+// MUTANT: treat an empty current denominator as a pass (unwrap_or(true)) or
+//         divide by it; the pin goes red (Some(true)) or the test panics.
+#[test]
+fn all_skipped_s18_is_not_evaluated_in_ship_gate() {
+    let sc = scenario("S18");
+    let ctx = ctx_for("S18", "rustress", "current");
+    let skipped = TrialResult::skipped(&ctx, "skipped-unverified", "no TLS oracle available");
+    let record = TrialRecord {
+        result: skipped,
+        oracle: clean_oracle(0),
+        grades: Vec::new(),
+    };
+    let sc_refs = vec![&sc];
+
+    let (lines, blocked) = report::ship_gate_verdict(&[record], &sc_refs);
+
+    let line = gate_line(&lines, "ceiling-contract S18");
+    assert_eq!(
+        line.pass, None,
+        "an all-skipped scenario is NOT-EVALUATED, never a pass or a fail: {line:?}"
+    );
+    assert!(
+        line.detail.contains("not evaluated") && line.detail.contains("skipped-unverified"),
+        "the detail must name the skip: {}",
+        line.detail
+    );
+    assert!(
+        !blocked,
+        "an all-skipped scenario must not block on an empty denominator"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.check.contains("S18") && l.pass == Some(true)),
+        "a skip must never be counted as a pass: {lines:?}"
+    );
+}
+
+// SCENE: the CPU and RSS +15% baseline-relative regression guards, with a
+//        waiver recorded by the operator.
+// SEAM:  report::ship_gate_verdict_scoped_with_waivers -> regression-cpu /
+//        regression-rss GateLines.
+// ASSERTS: > +15% CPU fails and blocks; > +15% RSS fails and blocks; <= +15%
+//          passes (exact boundary included); a waiver keeps pass=false but
+//          records the waiver and unblocks.
+// MUTANT: compare with a symmetric/wider bound, or let a waiver flip
+//         pass to true; the matching assertion goes red.
+#[test]
+fn baseline_regression_gate_bounds_and_waiver_path() {
+    let sc = scenario("S01");
+    let sc_refs = vec![&sc];
+
+    // Over the bound on CPU (+20%).
+    let records = vec![
+        record_with_resources(&sc, "baseline", Some(1.0), Some(20_000)),
+        record_with_resources(&sc, "current", Some(1.2), Some(20_000)),
+    ];
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    let cpu = gate_line(&lines, "regression-cpu S01");
+    assert_eq!(cpu.pass, Some(false), "+20% CPU must fail: {cpu:?}");
+    assert!(blocked, "an unwaived regression must block the ship gate");
+
+    // Over the bound on RSS (+15.005%).
+    let records = vec![
+        record_with_resources(&sc, "baseline", Some(1.0), Some(20_000)),
+        record_with_resources(&sc, "current", Some(1.0), Some(23_001)),
+    ];
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    let rss = gate_line(&lines, "regression-rss S01");
+    assert_eq!(rss.pass, Some(false), "+15.005% RSS must fail: {rss:?}");
+    assert!(
+        blocked,
+        "an unwaived RSS regression must block the ship gate"
+    );
+
+    // At/under the bound: +10% CPU and exactly +15% RSS pass.
+    let records = vec![
+        record_with_resources(&sc, "baseline", Some(1.0), Some(10_000)),
+        record_with_resources(&sc, "current", Some(1.1), Some(11_500)),
+    ];
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    assert_eq!(
+        gate_line(&lines, "regression-cpu S01").pass,
+        Some(true),
+        "+10% CPU is inside the bound"
+    );
+    assert_eq!(
+        gate_line(&lines, "regression-rss S01").pass,
+        Some(true),
+        "exactly +15% RSS is inside the bound"
+    );
+    assert!(!blocked, "in-bound deltas must not block");
+
+    // A waiver names the failing check: pass stays false, blocking stops.
+    let records = vec![
+        record_with_resources(&sc, "baseline", Some(1.0), Some(20_000)),
+        record_with_resources(&sc, "current", Some(1.2), Some(20_000)),
+    ];
+    let waivers = vec!["regression-cpu S01".to_string()];
+    let (lines, blocked) = report::ship_gate_verdict_scoped_with_waivers(
+        &records,
+        &sc_refs,
+        report::GateScope::default(),
+        &waivers,
+    );
+    let cpu = gate_line(&lines, "regression-cpu S01");
+    assert_eq!(
+        cpu.pass,
+        Some(false),
+        "a waiver must not rewrite the measured verdict: {cpu:?}"
+    );
+    assert_eq!(
+        cpu.waived.as_deref(),
+        Some("regression-cpu S01"),
+        "the waiver must be recorded on the line: {cpu:?}"
+    );
+    assert!(!blocked, "an explicit waiver suppresses blocking");
+}
+
+// SCENE: a current-side campaign with no baseline trial (or a skipped one).
+// SEAM:  report::ship_gate_verdict -> regression-cpu / regression-rss lines.
+// ASSERTS: both lines are emitted as NOT-EVALUATED with "no baseline side",
+//          never as a silent pass, and the non-blocking scope does not block.
+// MUTANT: omit the lines when the baseline is absent (silent pass) or treat
+//         the missing median as 0 (every current value fails); either reds
+//         this pin.
+#[test]
+fn missing_baseline_is_not_evaluated_never_a_silent_pass() {
+    let sc = scenario("S01");
+    let sc_refs = vec![&sc];
+
+    let current = record_with_resources(&sc, "current", Some(1.0), Some(20_000));
+    let skipped_baseline = {
+        let ctx = ctx_for("S01", "rustress", "baseline");
+        TrialResult::skipped(&ctx, "skipped-not-installed", "no baseline binary")
+    };
+    let records = vec![
+        current,
+        TrialRecord {
+            result: skipped_baseline,
+            oracle: clean_oracle(0),
+            grades: Vec::new(),
+        },
+    ];
+
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+
+    for prefix in ["regression-cpu S01", "regression-rss S01"] {
+        let line = gate_line(&lines, prefix);
+        assert_eq!(
+            line.pass, None,
+            "a missing baseline is NOT-EVALUATED, never a pass: {line:?}"
+        );
+        assert!(
+            line.detail.contains("not evaluated: no baseline side"),
+            "the line must say why: {}",
+            line.detail
+        );
+    }
+    assert!(
+        !blocked,
+        "a non-blocking scope reports missing evidence, it does not block"
+    );
+}

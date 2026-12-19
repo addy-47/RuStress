@@ -137,6 +137,26 @@ fn counts_close(grades: &mut Vec<Grade>, result: &TrialResult, oracle: &OracleSn
     }
 }
 
+/// Body-only byte parity is meaningful only when the tool reports body
+/// bytes. A header-including tool gets an explicit exemption marker (a
+/// passing check that claims no parity), never a silent skip and never a
+/// false `byte-count-mismatch` failure.
+fn body_parity(grades: &mut Vec<Grade>, result: &TrialResult) -> bool {
+    if result.body_bytes_comparable() {
+        return true;
+    }
+    grades.push(g(
+        "bytes-vs-oracle-exempt",
+        true,
+        "",
+        format!(
+            "{} reports wire bytes (headers+body, definition {:?}); oracle counts body bytes only",
+            result.tool, result.bytes_definition
+        ),
+    ));
+    false
+}
+
 fn offered(scenario: &Scenario) -> Option<u64> {
     scenario.rate.map(|r| r * scenario.duration_secs)
 }
@@ -236,6 +256,28 @@ fn global_grades(grades: &mut Vec<Grade>, scenario: &Scenario, result: &TrialRes
             "count-accounting",
             format!("success {succ} + failures {fail} vs requests {req}"),
         ));
+    }
+    // Schema-v2 counters. A panicked task's result is never recorded, so
+    // any panic invalidates totals; abandoned work means the drain
+    // backstop expired and the totals are frozen. Both are only graded
+    // when the binary reports them (legacy v1 has no such fields).
+    if result.tool == "rustress" {
+        if let Some(panics) = result.task_panics {
+            grades.push(g(
+                "no-task-panics",
+                panics == 0,
+                "task-panic",
+                format!("task_panics={panics} (panicked tasks are never recorded)"),
+            ));
+        }
+        if clean && let Some(abandoned) = result.abandoned_at_drain {
+            grades.push(g(
+                "drain-not-abandoned",
+                abandoned == 0,
+                "drain-abandoned",
+                format!("abandoned_at_drain={abandoned} (totals frozen at drain backstop)"),
+            ));
+        }
     }
 }
 
@@ -364,58 +406,52 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             counts_close(&mut grades, result, oracle);
             arrival_rate_check(&mut grades, scenario, oracle);
             connection_reuse_check(&mut grades, oracle);
-            let header_note = if matches!(result.tool.as_str(), "k6" | "wrk2") {
-                " (note: tool counts headers+body vs oracle body-only)"
-            } else {
-                ""
-            };
-            match result.bytes {
-                Some(rep) => {
-                    let exp = oracle.bytes_sent_body;
-                    grades.push(g(
+            if body_parity(&mut grades, result) {
+                match result.bytes {
+                    Some(rep) => {
+                        let exp = oracle.bytes_sent_body;
+                        grades.push(g(
+                            "bytes-vs-oracle",
+                            rep == exp,
+                            "byte-count-mismatch",
+                            format!(
+                                "reported {rep} bytes vs oracle {exp} body bytes ({}B x {} oracle requests)",
+                                body_bytes, oracle.requests
+                            ),
+                        ));
+                    }
+                    None => grades.push(g(
                         "bytes-vs-oracle",
-                        rep == exp,
-                        "byte-count-mismatch",
-                        format!(
-                            "reported {rep} bytes vs oracle {exp} body bytes ({}B x {} oracle requests){header_note}",
-                            body_bytes, oracle.requests
-                        ),
-                    ));
+                        false,
+                        "missing-bytes",
+                        "tool reported no byte count".to_string(),
+                    )),
                 }
-                None => grades.push(g(
-                    "bytes-vs-oracle",
-                    false,
-                    "missing-bytes",
-                    "tool reported no byte count".to_string(),
-                )),
             }
         }
         GradeKind::ChunkedBytesExact { body_bytes } => {
             counts_close(&mut grades, result, oracle);
             arrival_rate_check(&mut grades, scenario, oracle);
             connection_reuse_check(&mut grades, oracle);
-            let header_note = if matches!(result.tool.as_str(), "k6" | "wrk2") {
-                " (note: tool counts headers+body vs oracle body-only)"
-            } else {
-                ""
-            };
-            let exp = body_bytes * oracle.requests;
-            match result.bytes {
-                Some(rep) => grades.push(g(
-                    "chunked-bytes-exact",
-                    rep == exp,
-                    "byte-count-mismatch",
-                    format!(
-                        "reported {rep} bytes vs expected {exp} streamed body bytes ({}B x {} oracle requests){header_note}",
-                        body_bytes, oracle.requests
-                    ),
-                )),
-                None => grades.push(g(
-                    "chunked-bytes-exact",
-                    false,
-                    "missing-bytes",
-                    "tool reported no byte count on chunked route".to_string(),
-                )),
+            if body_parity(&mut grades, result) {
+                let exp = body_bytes.saturating_mul(oracle.requests);
+                match result.bytes {
+                    Some(rep) => grades.push(g(
+                        "chunked-bytes-exact",
+                        rep == exp,
+                        "byte-count-mismatch",
+                        format!(
+                            "reported {rep} bytes vs expected {exp} streamed body bytes ({}B x {} oracle requests)",
+                            body_bytes, oracle.requests
+                        ),
+                    )),
+                    None => grades.push(g(
+                        "chunked-bytes-exact",
+                        false,
+                        "missing-bytes",
+                        "tool reported no byte count on chunked route".to_string(),
+                    )),
+                }
             }
         }
         GradeKind::ErrorMix => {

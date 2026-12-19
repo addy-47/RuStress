@@ -22,7 +22,7 @@ Only the system architect writes specs and ADRs. The reviewer reads this table r
 
 | Side | System | Identification |
 |---|---|---|
-| Baseline | Published `rustress 0.1.2` (crates.io) | `/tmp/opencode/r012/bin/rustress --version` |
+| Baseline | Published `rustress 0.1.3` (crates.io) | Recorded binary path + `--version` |
 | Current | Local `rustress` HEAD release binary | `target/release/rustress --version` |
 | Competitors (compare tier, when installed) | `oha`, `vegeta`, `wrk2`, `k6` | `--version` recorded per run |
 | Target | Harness-owned oracle server in `benches/eval/` | Server-side counters: accepted TCP connections, requests, arrival timestamps, bytes, statuses |

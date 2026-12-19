@@ -131,12 +131,31 @@ pub struct Scenario {
     pub https: bool,
     pub signal_after_secs: Option<u64>,
     pub pty: bool,
+    /// Pass the binary's HTTP/2 option (`--http2`) for this scenario.
+    pub http2: bool,
     pub grade: GradeKind,
 }
 
 impl Scenario {
     pub fn in_tier(&self, tier: Tier) -> bool {
         self.tiers.contains(&tier)
+    }
+
+    /// One-line framing for numbers that are easy to misread. Printed in
+    /// the report next to the tables.
+    pub fn framing(&self) -> Option<&'static str> {
+        match self.id {
+            "S15" => Some(
+                "1-core ceiling: one generator process pinned to a single core. This is per-core efficiency, not a host-wide maximum, and it is comparable only across tools measured the same way.",
+            ),
+            "S18" => Some(
+                "HTTPS ceiling against a local dev TLS oracle (socat + openssl CA); the TLS terminator is harness overhead shared by every side. The --http2 option is enabled (h2 negotiation/adaptive flow control), but the dev front does not advertise ALPN, so the wire may stay HTTP/1.1: this grades the option path, not a negotiated h2 protocol.",
+            ),
+            "S19" | "S20" => Some(
+                "Memory slope legs: post-plateau growth is graded one-sided (+10%), because the retention ring is already full in both legs.",
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -157,13 +176,17 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 3,
-        max_concurrency: None,
+        // Workload parity (eval RULES §7.2): every Compare scenario
+        // carries an explicit in-flight cap. Little's law here is
+        // 100 rps x 50 ms = 5, so 64 leaves ample headroom.
+        max_concurrency: Some(64),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::FlatAccuracy,
     },
     Scenario {
@@ -179,13 +202,16 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 3,
-        max_concurrency: None,
+        // 200 rps with 4 KiB bodies: 64 in flight is far above the
+        // observed service time and bounds the pool for every tool.
+        max_concurrency: Some(64),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::BytesExact { body_bytes: 4096 },
     },
     Scenario {
@@ -194,7 +220,9 @@ pub static SCENARIOS: &[Scenario] = &[
         pillar: 4,
         cuj: "CUJ-3",
         split: Dev,
-        tiers: &[Smoke, Full],
+        // Compare: the stall is where shed-vs-queue honesty differs
+        // between tools, so it belongs in the cross-tool tier.
+        tiers: &[Smoke, Full, Compare],
         path: "/stall",
         rate: Some(400),
         users: None,
@@ -208,6 +236,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::SaturationHonesty,
     },
     Scenario {
@@ -230,6 +259,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::InfiniteAbort,
     },
     Scenario {
@@ -252,6 +282,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::ReportRoundTrip,
     },
     Scenario {
@@ -274,6 +305,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: Some(2),
         pty: true,
+        http2: false,
         grade: GradeKind::PtySignal,
     },
     Scenario {
@@ -299,6 +331,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::BimodalAccuracy,
     },
     Scenario {
@@ -314,13 +347,15 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 3,
-        max_concurrency: None,
+        // 1k rps on /noop: 128 in flight is generous and explicit.
+        max_concurrency: Some(128),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::NoiseFloor { max_p99_ms: 10.0 },
     },
     Scenario {
@@ -343,6 +378,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::NoiseFloor { max_p99_ms: 25.0 },
     },
     Scenario {
@@ -365,11 +401,12 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::NoiseFloor { max_p99_ms: 60.0 },
     },
     Scenario {
         id: "S15",
-        name: "ceiling-64b",
+        name: "ceiling-64b-1core",
         pillar: 3,
         cuj: "CUJ-1",
         split: Dev,
@@ -380,13 +417,16 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 3,
-        max_concurrency: None,
+        // 20k rps with sub-ms service: 512 in flight cannot bind on a
+        // healthy host, but it is an explicit ceiling for every tool.
+        max_concurrency: Some(512),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::CeilingValid,
     },
     Scenario {
@@ -409,6 +449,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::CeilingValid,
     },
     Scenario {
@@ -433,6 +474,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::CeilingValid,
     },
     Scenario {
@@ -455,6 +497,11 @@ pub static SCENARIOS: &[Scenario] = &[
         https: true,
         signal_after_secs: None,
         pty: false,
+        // HTTP/2 option on the HTTPS ceiling: enables h2 ALPN
+        // negotiation and adaptive flow control. The dev TLS front does
+        // not advertise ALPN, so the wire may stay HTTP/1.1; the option
+        // path is what this scenario exercises.
+        http2: true,
         grade: GradeKind::CeilingValid,
     },
     Scenario {
@@ -476,13 +523,15 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 6,
-        max_concurrency: None,
+        // 10k rps on /noop: 256 in flight is explicit and ample.
+        max_concurrency: Some(256),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::MemoryRun {
             // Plateau bound (grader::RSS_PLATEAU_MAX_KIB): the filled
             // ring is inside this leg now, so it shares S20's bound.
@@ -509,6 +558,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::MemoryRun {
             // Plateau bound (grader::RSS_PLATEAU_MAX_KIB), same as S19.
             max_peak_rss_kb: 96 * 1024,
@@ -520,7 +570,9 @@ pub static SCENARIOS: &[Scenario] = &[
         pillar: 5,
         cuj: "CUJ-4",
         split: Dev,
-        tiers: &[Full],
+        // Compare: 8 MiB responses x explicit concurrency is the
+        // cross-tool memory story, not just a rustress bound.
+        tiers: &[Full, Compare],
         path: "/big",
         rate: Some(50),
         users: None,
@@ -534,6 +586,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::MemoryRun {
             max_peak_rss_kb: 256 * 1024,
         },
@@ -558,6 +611,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::FdBound { slack: 128 },
     },
     Scenario {
@@ -580,6 +634,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: Some(1),
         pty: false,
+        http2: false,
         grade: GradeKind::SignalCancel,
     },
     // --- Ticket-04 additions: CUJ-2 / CUJ-4 coverage, held-out split. ---
@@ -596,13 +651,16 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 5,
-        max_concurrency: None,
+        // Closed loop: the 20 users are the concurrency; the cap is set
+        // equal so open-loop tools cannot inflate beyond it either.
+        max_concurrency: Some(20),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::FlatAccuracy,
     },
     Scenario {
@@ -625,6 +683,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::FlatAccuracy,
     },
     Scenario {
@@ -647,6 +706,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::TemplatedUsers,
     },
     Scenario {
@@ -669,6 +729,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::BytesExact {
             body_bytes: 8 * 1024 * 1024,
         },
@@ -693,6 +754,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::FlatAccuracy,
     },
     Scenario {
@@ -715,6 +777,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::BytesExact { body_bytes: 2048 },
     },
     // --- 0.1.9 eval overhaul: unexercised routes & fast drain-cap check. ---
@@ -738,6 +801,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::ChunkedBytesExact { body_bytes: 512 },
     },
     Scenario {
@@ -760,6 +824,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::ErrorMix,
     },
     Scenario {
@@ -782,6 +847,7 @@ pub static SCENARIOS: &[Scenario] = &[
         https: false,
         signal_after_secs: None,
         pty: false,
+        http2: false,
         grade: GradeKind::InfiniteAbort,
     },
 ];
