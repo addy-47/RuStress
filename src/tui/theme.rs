@@ -113,47 +113,47 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// DESIGN.md `rustress`: ember `#E25827`, teal `#00CBBD`, transparent.
+    /// DESIGN.md `rustress`: opaque dark slate `#0E1116`, ember `#F05A28`, teal `#00CBBD`.
     pub fn rustress() -> Self {
         Self {
             name: ThemeName::Rustress,
-            primary: Color::Rgb(226, 88, 39),
+            primary: Color::Rgb(240, 90, 40),
             secondary: Color::Rgb(0, 203, 189),
             success: Color::Rgb(0, 203, 189),
             warning: Color::Rgb(232, 163, 61),
-            error: Color::Rgb(229, 72, 77),
-            text: Color::Reset,
-            subtle: Color::DarkGray,
-            border: Color::Rgb(0, 91, 85),
-            bg: Color::Reset,
-            surface: Color::Reset,
-            highlight: Color::Rgb(0, 91, 85),
-            focused_border: Color::Rgb(226, 88, 39),
+            error: Color::Rgb(236, 90, 95),
+            text: Color::Rgb(220, 225, 235),
+            subtle: Color::Rgb(122, 134, 154),
+            border: Color::Rgb(42, 53, 66),
+            bg: Color::Rgb(14, 17, 22),
+            surface: Color::Rgb(22, 27, 34),
+            highlight: Color::Rgb(28, 35, 45),
+            focused_border: Color::Rgb(240, 90, 40),
             progress_bar: Color::Rgb(0, 203, 189),
             sparkline: Color::Rgb(0, 203, 189),
-            on_accent: Color::White,
+            on_accent: Color::Rgb(14, 17, 22),
         }
     }
 
-    /// DESIGN.md `rustress-light`: ember `#B23A12`, teal `#00695F`.
+    /// DESIGN.md `rustress-light`: opaque light `#F6F8FA`, ember `#B23A12`, teal `#00695F`.
     pub fn rustress_light() -> Self {
         Self {
             name: ThemeName::RustressLight,
             primary: Color::Rgb(178, 58, 18),
             secondary: Color::Rgb(0, 105, 95),
             success: Color::Rgb(0, 105, 95),
-            warning: Color::Rgb(180, 105, 0),
-            error: Color::Rgb(190, 45, 40),
-            text: Color::Rgb(20, 20, 30),
-            subtle: Color::Rgb(85, 85, 110),
-            border: Color::Rgb(0, 47, 43),
-            bg: Color::Reset,
-            surface: Color::Reset,
-            highlight: Color::Rgb(220, 235, 232),
+            warning: Color::Rgb(138, 83, 0),
+            error: Color::Rgb(185, 28, 44),
+            text: Color::Rgb(23, 28, 36),
+            subtle: Color::Rgb(84, 97, 116),
+            border: Color::Rgb(203, 213, 225),
+            bg: Color::Rgb(246, 248, 250),
+            surface: Color::Rgb(255, 255, 255),
+            highlight: Color::Rgb(234, 239, 245),
             focused_border: Color::Rgb(178, 58, 18),
             progress_bar: Color::Rgb(0, 105, 95),
             sparkline: Color::Rgb(0, 105, 95),
-            on_accent: Color::White,
+            on_accent: Color::Rgb(255, 255, 255),
         }
     }
 
@@ -303,6 +303,12 @@ impl Theme {
     /// Text and style for a run-status badge.
     pub fn status_badge(&self, status: &str) -> (String, Style) {
         match status {
+            "IDLE" => (
+                " ○ IDLE ".to_string(),
+                Style::default()
+                    .fg(self.subtle)
+                    .add_modifier(Modifier::BOLD),
+            ),
             "RUNNING" => (
                 " ● RUNNING ".to_string(),
                 Style::default()
@@ -321,6 +327,13 @@ impl Theme {
                     .fg(self.subtle)
                     .add_modifier(Modifier::BOLD),
             ),
+            "FAILED" => {
+                let mut style = Style::default().fg(self.error).add_modifier(Modifier::BOLD);
+                if self.name == ThemeName::Mono {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                (" ✕ FAILED ".to_string(), style)
+            }
             _ => (format!(" {status} "), Style::default().fg(self.subtle)),
         }
     }
@@ -362,10 +375,14 @@ impl Theme {
     }
 
     pub fn tab_active_style(&self) -> Style {
-        Style::default()
+        let mut style = Style::default()
             .fg(self.on_accent)
             .bg(self.primary)
-            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::BOLD);
+        if self.name == ThemeName::Mono {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        style
     }
 
     pub fn tab_inactive_style(&self) -> Style {
@@ -373,10 +390,36 @@ impl Theme {
     }
 
     pub fn focused_field_style(&self) -> Style {
-        Style::default()
+        let mut style = Style::default()
             .fg(self.on_accent)
             .bg(self.primary)
-            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::BOLD);
+        if self.name == ThemeName::Mono {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        style
+    }
+
+    pub fn selected_row_style(&self) -> Style {
+        let mut style = Style::default()
+            .fg(self.on_accent)
+            .bg(self.primary)
+            .add_modifier(Modifier::BOLD);
+        if self.name == ThemeName::Mono {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        style
+    }
+
+    pub fn invalid_badge_style(&self) -> Style {
+        let mut style = Style::default()
+            .fg(self.on_accent)
+            .bg(self.error)
+            .add_modifier(Modifier::BOLD);
+        if self.name == ThemeName::Mono {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        style
     }
 
     pub fn normal_field_style(&self) -> Style {
@@ -510,7 +553,13 @@ pub fn persist_theme(name: ThemeName) -> std::io::Result<()> {
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = existing
         .lines()
-        .filter(|line| !line.trim().starts_with("persisted_theme"))
+        .filter(|line| {
+            let trimmed = line.trim();
+            match trimmed.strip_prefix("persisted_theme") {
+                Some(rest) => !rest.is_empty() && !rest.starts_with([' ', '\t', '=']),
+                None => true,
+            }
+        })
         .map(str::to_string)
         .collect();
     lines.push(format!("persisted_theme = \"{}\"", name.as_str()));
@@ -678,21 +727,140 @@ mod tests {
     #[test]
     fn rustress_tokens_match_design_md() {
         let theme = Theme::rustress();
-        assert_eq!(Theme::rgb_triplet(theme.primary), Some((226, 88, 39)));
+        assert_eq!(Theme::rgb_triplet(theme.bg), Some((14, 17, 22)));
+        assert_eq!(Theme::rgb_triplet(theme.surface), Some((22, 27, 34)));
+        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((28, 35, 45)));
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((42, 53, 66)));
+        assert_eq!(Theme::rgb_triplet(theme.text), Some((220, 225, 235)));
+        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((122, 134, 154)));
+        assert_eq!(Theme::rgb_triplet(theme.primary), Some((240, 90, 40)));
         assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 203, 189)));
         assert_eq!(Theme::rgb_triplet(theme.warning), Some((232, 163, 61)));
-        assert_eq!(Theme::rgb_triplet(theme.border), Some((0, 91, 85)));
-        assert_eq!(theme.bg, ratatui::style::Color::Reset);
-        assert_eq!(theme.surface, ratatui::style::Color::Reset);
-        assert_eq!(theme.text, ratatui::style::Color::Reset);
+        assert_eq!(Theme::rgb_triplet(theme.error), Some((236, 90, 95)));
+        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((14, 17, 22)));
     }
 
     #[test]
     fn light_palette_keeps_a_dark_border_on_a_light_bg() {
         let theme = Theme::rustress_light();
-        assert_eq!(Theme::rgb_triplet(theme.border), Some((0, 47, 43)));
-        assert_eq!(Theme::rgb_triplet(theme.text), Some((20, 20, 30)));
+        assert_eq!(Theme::rgb_triplet(theme.bg), Some((246, 248, 250)));
+        assert_eq!(Theme::rgb_triplet(theme.surface), Some((255, 255, 255)));
+        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((234, 239, 245)));
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((203, 213, 225)));
+        assert_eq!(Theme::rgb_triplet(theme.text), Some((23, 28, 36)));
+        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((84, 97, 116)));
         assert_eq!(Theme::rgb_triplet(theme.primary), Some((178, 58, 18)));
+        assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 105, 95)));
+        assert_eq!(Theme::rgb_triplet(theme.warning), Some((138, 83, 0)));
+        assert_eq!(Theme::rgb_triplet(theme.error), Some((185, 28, 44)));
+        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((255, 255, 255)));
+    }
+
+    fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+        fn channel(v: u8) -> f64 {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(rgb.0) + 0.7152 * channel(rgb.1) + 0.0722 * channel(rgb.2)
+    }
+
+    fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn wcag_aa_contrast_for_rustress_and_light() {
+        for (name, theme) in [
+            ("rustress", Theme::rustress()),
+            ("rustress-light", Theme::rustress_light()),
+        ] {
+            let bg = Theme::rgb_triplet(theme.bg).expect("opaque bg");
+            let surface = Theme::rgb_triplet(theme.surface).expect("opaque surface");
+            let highlight = Theme::rgb_triplet(theme.highlight).expect("opaque highlight");
+            let on_accent = Theme::rgb_triplet(theme.on_accent).expect("opaque on_accent");
+
+            for (fg_name, fg_color, check_highlight) in [
+                ("text", theme.text, true),
+                ("subtle", theme.subtle, name == "rustress-light"),
+                ("primary", theme.primary, true),
+                ("secondary", theme.secondary, true),
+                ("warning", theme.warning, true),
+                ("error", theme.error, true),
+            ] {
+                let fg = Theme::rgb_triplet(fg_color).expect("rgb fg");
+                let r_bg = contrast_ratio(fg, bg);
+                assert!(
+                    r_bg >= 4.5,
+                    "{name}: {fg_name} on bg contrast {r_bg:.2} < 4.5"
+                );
+                let r_surf = contrast_ratio(fg, surface);
+                assert!(
+                    r_surf >= 4.5,
+                    "{name}: {fg_name} on surface contrast {r_surf:.2} < 4.5"
+                );
+                if check_highlight {
+                    let r_hl = contrast_ratio(fg, highlight);
+                    assert!(
+                        r_hl >= 4.5,
+                        "{name}: {fg_name} on highlight contrast {r_hl:.2} < 4.5"
+                    );
+                }
+            }
+
+            for (chip_name, chip_color) in [
+                ("primary", theme.primary),
+                ("secondary", theme.secondary),
+                ("warning", theme.warning),
+                ("error", theme.error),
+            ] {
+                let chip = Theme::rgb_triplet(chip_color).expect("rgb chip");
+                let r = contrast_ratio(on_accent, chip);
+                assert!(
+                    r >= 4.5,
+                    "{name}: on_accent on {chip_name} contrast {r:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mono_theme_uses_reversed_for_emphasis_and_failed_uses_error() {
+        let mono = Theme::monochrome();
+        assert!(
+            mono.tab_active_style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            mono.focused_field_style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            mono.selected_row_style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            mono.invalid_badge_style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+
+        let dark = Theme::rustress();
+        let (idle_txt, idle_style) = dark.status_badge("IDLE");
+        assert!(idle_txt.contains("IDLE"));
+        assert_eq!(idle_style.fg, Some(dark.subtle));
+        let (fail_txt, fail_style) = dark.status_badge("FAILED");
+        assert!(fail_txt.contains("FAILED"));
+        assert_eq!(fail_style.fg, Some(dark.error));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -112,10 +112,63 @@ impl DialogState {
             .collect()
     }
 
-    /// Help dialog generated from the full registry (TU-17).
+    /// Structured Quick Guide modal (TU-17 / TU-22 / ADR-0009).
     /// Browse-only: Enter/click select a row but execute nothing.
     pub fn help() -> Self {
-        let mut dialog = Self::new("Help — all bindings", Self::registry_entries());
+        let mut entries = vec![
+            DialogEntry::new(
+                "Quick Start — 1. Set URL & target in [1] Setup",
+                "Tab/Up/Down",
+            ),
+            DialogEntry::new(
+                "Quick Start — 2. Press Ctrl+R to start or restart",
+                "Ctrl+R",
+            ),
+            DialogEntry::new(
+                "Quick Start — 3. Observe telemetry in [2] Dashboard",
+                "Ctrl+S stop",
+            ),
+            DialogEntry::new(
+                "Quick Start — 4. Inspect past runs in [3] History",
+                "Enter/r reload",
+            ),
+            DialogEntry::new(
+                "Load Models — Open-loop (RPS): fixed arrival rate",
+                "no coord. omission",
+            ),
+            DialogEntry::new(
+                "Load Models — Closed-loop (VUs): fixed concurrent users",
+                "think time",
+            ),
+            DialogEntry::new(
+                "Validity — dropped_scheduled > 0 marks run INVALID",
+                "generator cap",
+            ),
+            DialogEntry::new(
+                "Validity — service_time != latency (queue_wait + service)",
+                "HDR p50..p99",
+            ),
+            DialogEntry::new(
+                "Validity — rss_breach_mb set marks run INVALID",
+                "memory cap",
+            ),
+        ];
+        for def in COMMANDS {
+            entries.push(DialogEntry {
+                label: format!("Key — {} — {}", def.group, def.title),
+                hint: def.keybind.to_string(),
+                command: Some(def.id),
+                theme: None,
+            });
+        }
+        for def in COMMANDS.iter().filter(|d| d.leader_key.is_some()) {
+            let ch = def.leader_key.unwrap_or(' ');
+            entries.push(DialogEntry::new(
+                format!("Leader — Ctrl+B {ch} ({})", def.short),
+                def.title,
+            ));
+        }
+        let mut dialog = Self::new("Quick Guide — Esc closes", entries);
         dialog.is_help = true;
         dialog
     }
@@ -307,7 +360,14 @@ impl DialogState {
         .split(popup);
         let list_area = chunks[1];
 
-        let visible = list_area.height.saturating_sub(0) as usize;
+        let block = Block::default()
+            .title(format!(" {} ", self.title))
+            .borders(Borders::ALL)
+            .border_style(theme.focused_border_style())
+            .style(Style::default().bg(theme.surface).fg(theme.text));
+        let inner = block.inner(list_area);
+
+        let visible = inner.height as usize;
         if self.selected < self.scroll {
             self.scroll = self.selected;
         }
@@ -318,31 +378,37 @@ impl DialogState {
         let filtered = self.filtered_indices();
         let mut lines: Vec<Line> = Vec::new();
         self.row_rects.clear();
-        for (row, index) in filtered
-            .iter()
-            .skip(self.scroll)
-            .take(visible.max(1))
-            .enumerate()
-        {
+        for (row, index) in filtered.iter().skip(self.scroll).take(visible).enumerate() {
             let entry = &self.entries[*index];
             let is_selected = self.scroll + row == self.selected;
             let marker = if is_selected { "▶ " } else { "  " };
             let style = if is_selected {
-                Style::default()
-                    .fg(theme.on_accent)
-                    .bg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
+                theme.selected_row_style()
             } else {
                 Style::default().fg(theme.text)
             };
+            let hint_style = if is_selected {
+                style
+            } else {
+                theme.subtle_style()
+            };
+            let hint_text = if entry.hint.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", entry.hint)
+            };
+            let label_text = format!("{marker}{}", entry.label);
+            let used = label_text.chars().count() + hint_text.chars().count();
+            let pad = (inner.width as usize).saturating_sub(used);
             lines.push(Line::from(vec![
-                Span::styled(format!("{marker}{}", entry.label), style),
-                Span::styled(format!("  [{}]", entry.hint), theme.subtle_style()),
+                Span::styled(label_text, style),
+                Span::styled(hint_text, hint_style),
+                Span::styled(" ".repeat(pad), style),
             ]));
             self.row_rects.push(Rect {
-                x: list_area.x,
-                y: list_area.y + row as u16,
-                width: list_area.width,
+                x: inner.x,
+                y: inner.y + row as u16,
+                width: inner.width,
                 height: 1,
             });
         }
@@ -353,13 +419,8 @@ impl DialogState {
             )));
         }
 
-        let block = Block::default()
-            .title(format!(" {} ", self.title))
-            .borders(Borders::ALL)
-            .border_style(theme.focused_border_style())
-            .style(Style::default().bg(theme.surface).fg(theme.text));
         frame.render_widget(
-            Paragraph::new(format!("Filter: {}▏", self.query))
+            Paragraph::new(format!("Filter: {}|", self.query))
                 .style(theme.normal_field_style())
                 .block(
                     Block::default()
@@ -370,15 +431,11 @@ impl DialogState {
             chunks[0],
         );
         frame.render_widget(Paragraph::new(lines).block(block), list_area);
-        // Footer generated per dialog kind: only advertise effective keys.
+        // Concise footer that fits within the popup width at 80x24.
         let footer = match self.kind() {
-            DialogKind::Help => "Up/Down select · Esc close · Ctrl+C quit · click outside close",
-            DialogKind::Palette => {
-                "Up/Down select · Enter run · Esc close · click row run · click outside close"
-            }
-            DialogKind::ThemePicker => {
-                "Up/Down select · Enter apply theme · Esc revert · click row preview"
-            }
+            DialogKind::Help => "Up/Down scroll · Esc close · Ctrl+C quit",
+            DialogKind::Palette => "Up/Down select · Enter run · Esc close",
+            DialogKind::ThemePicker => "Up/Down preview · Enter apply · Esc revert",
         };
         frame.render_widget(
             Paragraph::new(footer).style(theme.subtle_style()),
@@ -481,6 +538,39 @@ mod tests {
                 .find(|entry| entry.label.contains(def.title));
             assert!(entry.is_some(), "help missing {}", def.title);
         }
+        assert!(
+            dialog
+                .entries
+                .iter()
+                .any(|e| e.label.contains("Quick Start"))
+        );
+        assert!(
+            dialog
+                .entries
+                .iter()
+                .any(|e| e.label.contains("Load Models"))
+        );
+        assert!(dialog.entries.iter().any(|e| e.label.contains("Validity")));
+        assert!(dialog.entries.iter().any(|e| e.label.contains("Leader")));
+    }
+
+    #[test]
+    fn dialog_row_rects_lie_inside_list_border_at_80x24() {
+        let mut dialog = DialogState::palette();
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                dialog.render(frame, area, &theme);
+            })
+            .expect("draw");
+        assert!(!dialog.row_rects.is_empty());
+        // First row must be below the top border of the list box (y = dialog.y + 3 + 1).
+        assert_eq!(dialog.row_rects[0].y, dialog.area.y + 4);
+        // Must stay inside left/right borders.
+        assert_eq!(dialog.row_rects[0].x, dialog.area.x + 1);
     }
 
     #[test]

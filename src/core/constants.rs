@@ -303,3 +303,22 @@ pub const MAX_CPU_SECS_LIMIT: u64 = MAX_DURATION_SECS;
 
 /// Highest accepted value for `cpus` (Tokio worker / quota cap). Zero = auto.
 pub const MAX_CPUS_LIMIT: u32 = 4_096;
+
+// ---------------------------------------------------------------------------
+// Local history store limits (ADR-0009)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of run summaries retained in the local history store.
+pub const MAX_HISTORY_ENTRIES: usize = 500;
+
+/// Maximum serialized size of a single history summary file (1 MiB).
+///
+/// Bound arithmetic: 500 entries × 1 MiB would be 500 MiB if unconstrained,
+/// so aggregate disk usage is independently capped by `MAX_HISTORY_TOTAL_BYTES`
+/// (50 MiB). Reading each file with `.take(MAX_HISTORY_ENTRY_BYTES + 1)`
+/// bounds peak per-file allocation in `HistoryStore::list()` to ~1 MiB even
+/// if a user or attacker drops a multi-gigabyte `.json` file in the store.
+pub const MAX_HISTORY_ENTRY_BYTES: u64 = 1_048_576;
+
+/// Maximum aggregate size (in bytes) of all files in the local history store.
+pub const MAX_HISTORY_TOTAL_BYTES: u64 = 52_428_800;

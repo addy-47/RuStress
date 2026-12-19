@@ -14,6 +14,7 @@ pub enum CommandId {
     StopRun,
     SwitchToConfig,
     SwitchToDashboard,
+    SwitchToHistory,
     ToggleView,
     NextField,
     PrevField,
@@ -29,6 +30,7 @@ pub enum CommandId {
 pub enum HintContext {
     Config,
     Dashboard,
+    History,
 }
 
 /// Which dialog is open, for context-aware hints and dispatch.
@@ -70,9 +72,14 @@ pub struct CommandDef {
 }
 
 const RUNNER: &[HintContext] = &[HintContext::Config];
-const BOTH_VIEWS: &[HintContext] = &[HintContext::Config, HintContext::Dashboard];
+const ALL_VIEWS: &[HintContext] = &[
+    HintContext::Config,
+    HintContext::Dashboard,
+    HintContext::History,
+];
+const NON_TEXT_VIEWS: &[HintContext] = &[HintContext::Dashboard, HintContext::History];
 
-/// The registry. Palette/theme commands join in Phase 3.
+/// The registry. Single source for dispatch, hints, leader line, palette, and Quick Guide.
 pub static COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: CommandId::Quit,
@@ -81,7 +88,7 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Session",
         keybind: "Esc/Ctrl+C/Ctrl+Q",
         leader_key: Some('q'),
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::StartRun,
@@ -90,7 +97,7 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Run",
         keybind: "Ctrl+R",
         leader_key: Some('r'),
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::StopRun,
@@ -99,34 +106,43 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Run",
         keybind: "Ctrl+S",
         leader_key: Some('s'),
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::SwitchToConfig,
-        title: "Show config form",
-        short: "config",
+        title: "Show Setup view",
+        short: "setup",
         group: "View",
-        keybind: "Shift+Left/Right",
+        keybind: "Ctrl+B c",
         leader_key: Some('c'),
-        contexts: BOTH_VIEWS,
+        contexts: NON_TEXT_VIEWS,
     },
     CommandDef {
         id: CommandId::SwitchToDashboard,
-        title: "Show dashboard",
-        short: "dashboard",
+        title: "Show Live Dashboard",
+        short: "dash",
         group: "View",
-        keybind: "Shift+Left/Right",
+        keybind: "Ctrl+B d",
         leader_key: Some('d'),
-        contexts: BOTH_VIEWS,
+        contexts: &[HintContext::Config, HintContext::History],
+    },
+    CommandDef {
+        id: CommandId::SwitchToHistory,
+        title: "Show History view",
+        short: "history",
+        group: "View",
+        keybind: "Ctrl+B y",
+        leader_key: Some('y'),
+        contexts: &[HintContext::Config, HintContext::Dashboard],
     },
     CommandDef {
         id: CommandId::ToggleView,
-        title: "Toggle view",
+        title: "Cycle view",
         short: "view",
         group: "View",
         keybind: "Shift+Left/Right",
         leader_key: Some('v'),
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::NextField,
@@ -157,12 +173,12 @@ pub static COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: CommandId::OpenHelp,
-        title: "Help (all bindings)",
+        title: "Quick Guide (help)",
         short: "help",
         group: "Session",
-        keybind: "?",
+        keybind: "F1/?",
         leader_key: Some('h'),
-        contexts: &[HintContext::Dashboard],
+        contexts: NON_TEXT_VIEWS,
     },
     CommandDef {
         id: CommandId::OpenPalette,
@@ -171,7 +187,7 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Session",
         keybind: "Ctrl+P",
         leader_key: Some('p'),
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::CycleTheme,
@@ -180,7 +196,7 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Appearance",
         keybind: "Ctrl+T",
         leader_key: None,
-        contexts: BOTH_VIEWS,
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::OpenThemePicker,
@@ -189,7 +205,7 @@ pub static COMMANDS: &[CommandDef] = &[
         group: "Appearance",
         keybind: "Ctrl+B t",
         leader_key: Some('t'),
-        contexts: &[HintContext::Dashboard],
+        contexts: NON_TEXT_VIEWS,
     },
 ];
 
@@ -223,11 +239,10 @@ pub fn hints_for(ctx: &KeyCtx) -> Vec<(&'static str, &'static str)> {
             CommandId::StopRun => ctx.run_active,
             CommandId::ToggleMode => ctx.space_toggles,
             CommandId::CycleTheme | CommandId::OpenThemePicker => !ctx.no_color,
-            CommandId::SwitchToConfig => ctx.view == HintContext::Dashboard,
-            CommandId::SwitchToDashboard => ctx.view == HintContext::Config,
-            // ToggleView shares the Shift+Arrow bind with the two
-            // Switch commands above; the per-view label replaces it.
-            CommandId::ToggleView => false,
+            CommandId::SwitchToConfig => ctx.view != HintContext::Config,
+            CommandId::SwitchToDashboard => ctx.view != HintContext::Dashboard,
+            CommandId::SwitchToHistory => ctx.view != HintContext::History,
+            CommandId::ToggleView => true,
             _ => true,
         };
         if !effective || seen.contains(&def.keybind) {
@@ -321,10 +336,13 @@ pub fn dispatch_key(key: KeyEvent, ctx: &KeyCtx) -> Option<Dispatch> {
     if !in_dialog && key.code == KeyCode::Esc {
         return Some(Dispatch::Command(CommandId::Quit));
     }
+    if !in_dialog && key.code == KeyCode::F(1) {
+        return Some(Dispatch::Command(CommandId::OpenHelp));
+    }
     if !in_dialog
         && !ctrl
         && key.code == KeyCode::Char('?')
-        && ctx.view == HintContext::Dashboard
+        && ctx.view != HintContext::Config
         && !ctx.text_field_focused
     {
         return Some(Dispatch::Command(CommandId::OpenHelp));
@@ -406,11 +424,45 @@ mod tests {
     #[test]
     fn view_switch_hint_labels_the_other_view() {
         let in_config = hints_for(&ctx(HintContext::Config));
-        assert!(in_config.iter().any(|(_, t)| *t == "Show dashboard"));
-        assert!(!in_config.iter().any(|(_, t)| *t == "Show config form"));
+        assert!(in_config.iter().any(|(_, t)| *t == "Show Live Dashboard"));
+        assert!(!in_config.iter().any(|(_, t)| *t == "Show Setup view"));
         let in_dash = hints_for(&ctx(HintContext::Dashboard));
-        assert!(in_dash.iter().any(|(_, t)| *t == "Show config form"));
-        assert!(!in_dash.iter().any(|(_, t)| *t == "Toggle view"));
+        assert!(in_dash.iter().any(|(_, t)| *t == "Show Setup view"));
+        assert!(!in_dash.iter().any(|(_, t)| *t == "Show Live Dashboard"));
+        let in_hist = hints_for(&ctx(HintContext::History));
+        assert!(in_hist.iter().any(|(_, t)| *t == "Show Setup view"));
+        assert!(in_hist.iter().any(|(_, t)| *t == "Show Live Dashboard"));
+    }
+
+    #[test]
+    fn command_keybinds_are_distinct() {
+        let mut seen = Vec::new();
+        for def in COMMANDS {
+            assert!(
+                !seen.contains(&def.keybind),
+                "duplicate keybind display string `{}` on {:?}",
+                def.keybind,
+                def.id
+            );
+            seen.push(def.keybind);
+        }
+    }
+
+    #[test]
+    fn f1_opens_quick_guide_even_in_config() {
+        let f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(
+            dispatch_key(f1, &ctx(HintContext::Config)),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
+        assert_eq!(
+            dispatch_key(f1, &ctx(HintContext::Dashboard)),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
+        assert_eq!(
+            dispatch_key(f1, &ctx(HintContext::History)),
+            Some(Dispatch::Command(CommandId::OpenHelp))
+        );
     }
 
     #[test]

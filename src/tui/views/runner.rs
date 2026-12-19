@@ -185,6 +185,60 @@ fn parse_field<T: std::str::FromStr>(
     }
 }
 
+/// Traffic schedule quick presets for Setup view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulePreset {
+    Baseline,
+    Standard,
+    Stress,
+    Spike,
+}
+
+impl SchedulePreset {
+    pub const fn all() -> [Self; 4] {
+        [Self::Baseline, Self::Standard, Self::Stress, Self::Spike]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "Baseline",
+            Self::Standard => "Standard",
+            Self::Stress => "Stress",
+            Self::Spike => "Spike",
+        }
+    }
+
+    /// `(rps, users, steady_secs, ramp_up_secs, ramp_down_secs)`.
+    pub const fn values(self) -> (u32, u32, u64, u64, u64) {
+        match self {
+            Self::Baseline => (50, 10, 30, 5, 5),
+            Self::Standard => (200, 50, 60, 10, 10),
+            Self::Stress => (1000, 200, 120, 20, 15),
+            Self::Spike => (2000, 300, 20, 2, 5),
+        }
+    }
+}
+
+/// Build a compact ASCII ramp profile preview for the current schedule.
+pub fn ramp_profile_ascii(ramp_up: u64, steady: u64, ramp_down: u64, width: usize) -> String {
+    let w = width.clamp(8, 36);
+    let total = (ramp_up + steady + ramp_down).max(1) as f64;
+    let up_cols = ((ramp_up as f64 / total) * w as f64).round() as usize;
+    let down_cols = ((ramp_down as f64 / total) * w as f64).round() as usize;
+    let steady_cols = w.saturating_sub(up_cols + down_cols).max(1);
+    let mut s = String::with_capacity(w + 2);
+    for _ in 0..up_cols {
+        s.push('/');
+    }
+    for _ in 0..steady_cols {
+        s.push('-');
+    }
+    for _ in 0..down_cols {
+        s.push('\\');
+    }
+    s
+}
+
 /// Runner configuration form view with editable inputs.
 pub struct RunnerView {
     pub inputs: Vec<(FormField, Input)>,
@@ -193,6 +247,8 @@ pub struct RunnerView {
     pub width: u16,
     pub height: u16,
     pub errors: std::collections::HashMap<FormField, String>,
+    /// Launch config preserved verbatim for fields the form cannot edit.
+    pub base_config: Config,
     pub timeout_secs: u64,
     pub max_concurrency: u32,
     pub pool_max_idle_per_host: u32,
@@ -200,6 +256,8 @@ pub struct RunnerView {
     pub out_prefix: Option<String>,
     /// Per-field hit rects from the last render (TU-18 mouse focus).
     pub field_rects: Vec<(FormField, Rect)>,
+    /// Clickable schedule preset hit rects from the last render.
+    pub preset_rects: Vec<(SchedulePreset, Rect)>,
     /// Multiline editor for the Body field (tui-textarea, Phase 0
     /// spike). `inputs[3]` mirrors its text for `get_config`.
     pub body_text: TextArea<'static>,
@@ -222,8 +280,8 @@ impl RunnerView {
 
         let initial_body = initial.body.clone().unwrap_or_default();
         let inputs = vec![
-            (FormField::Url, Input::new(initial.url)),
-            (FormField::Method, Input::new(initial.method)),
+            (FormField::Url, Input::new(initial.url.clone())),
+            (FormField::Method, Input::new(initial.method.clone())),
             (
                 FormField::Headers,
                 Input::new(format_headers(&initial.headers)),
@@ -267,13 +325,55 @@ impl RunnerView {
             max_concurrency: initial.max_concurrency,
             pool_max_idle_per_host: initial.pool_max_idle_per_host,
             pool_idle_timeout_secs: initial.pool_idle_timeout_secs,
-            // Not a form field: preserved verbatim from the initial config,
-            // like the other non-form values above, so launching from the
-            // TUI does not silently drop the configured export prefix.
-            out_prefix: initial.out_prefix,
+            out_prefix: initial.out_prefix.clone(),
+            base_config: initial,
             field_rects: Vec::new(),
+            preset_rects: Vec::new(),
             body_text: TextArea::new(text_lines(&initial_body)),
         }
+    }
+
+    /// Replace form inputs with values from `cfg` (used when reloading from History).
+    pub fn apply_config(&mut self, cfg: Config) {
+        let preserved_body = cfg.body.clone().unwrap_or_default();
+        self.load_mode = match cfg.mode {
+            Mode::Rps => "rps".to_string(),
+            Mode::Users => "users".to_string(),
+        };
+        self.inputs[0].1 = Input::new(cfg.url.clone());
+        self.inputs[1].1 = Input::new(cfg.method.clone());
+        self.inputs[2].1 = Input::new(format_headers(&cfg.headers));
+        self.inputs[3].1 = Input::new(preserved_body.clone());
+        self.inputs[4].1 = Input::new(self.load_mode.clone());
+        self.inputs[5].1 = Input::new(if self.load_mode == "rps" {
+            cfg.target_rps.to_string()
+        } else {
+            cfg.num_users.to_string()
+        });
+        self.inputs[6].1 = Input::new(cfg.steady_dur_secs.to_string());
+        self.inputs[7].1 = Input::new(cfg.ramp_up_secs.to_string());
+        self.inputs[8].1 = Input::new(cfg.ramp_down_secs.to_string());
+        self.inputs[9].1 = Input::new(cfg.think_time_ms.to_string());
+        self.body_text = TextArea::new(text_lines(&preserved_body));
+        self.timeout_secs = cfg.timeout_secs;
+        self.max_concurrency = cfg.max_concurrency;
+        self.pool_max_idle_per_host = cfg.pool_max_idle_per_host;
+        self.pool_idle_timeout_secs = cfg.pool_idle_timeout_secs;
+        self.out_prefix = cfg.out_prefix.clone();
+        self.base_config = cfg;
+        self.focused_field = 0;
+        self.validate();
+    }
+
+    /// Apply a quick traffic schedule preset to Target/Duration/Ramp fields.
+    pub fn apply_preset(&mut self, preset: SchedulePreset) {
+        let (rps, users, steady, ramp_up, ramp_down) = preset.values();
+        let target = if self.load_mode == "rps" { rps } else { users };
+        self.inputs[5].1 = Input::new(target.to_string());
+        self.inputs[6].1 = Input::new(steady.to_string());
+        self.inputs[7].1 = Input::new(ramp_up.to_string());
+        self.inputs[8].1 = Input::new(ramp_down.to_string());
+        self.validate();
     }
 
     fn body_joined(&self) -> String {
@@ -364,7 +464,10 @@ impl RunnerView {
             self.inputs[4].1 = Input::new("rps".to_string());
             self.inputs[5].0 = FormField::Target;
         }
-        self.focused_field = 0;
+        let visible_len = visible_fields(&self.load_mode).len();
+        if self.focused_field >= visible_len {
+            self.focused_field = visible_len.saturating_sub(1);
+        }
     }
 
     /// The field that currently owns input.
@@ -374,14 +477,11 @@ impl RunnerView {
         visible[index]
     }
 
-    /// Space toggles the load mode only outside text-heavy fields
-    /// (Headers/Body need literal spaces). Gates the registry hint
-    /// and the `ToggleMode` command so neither advertises a no-op.
+    /// Space toggles the load mode only when the Load Mode field is focused.
+    /// Gates the registry hint and the `ToggleMode` command so neither
+    /// advertises a no-op or hijacks typing inside text inputs.
     pub fn space_toggles(&self) -> bool {
-        !matches!(
-            self.focused_field_kind(),
-            FormField::Headers | FormField::Body
-        )
+        self.focused_field_kind() == FormField::LoadMode
     }
 
     /// Handle a key event for the currently focused input field.
@@ -398,7 +498,7 @@ impl RunnerView {
             self.focused_field = 0;
         }
 
-        // Navigation keys that don't type into input
+        // Field navigation keys (Left/Right pass through to move edit cursor inside inputs).
         match (key.modifiers, key.code) {
             (_, KeyCode::Tab) | (_, KeyCode::Down) => {
                 self.focus_next();
@@ -408,23 +508,7 @@ impl RunnerView {
                 self.focus_prev();
                 return false;
             }
-            (_, KeyCode::Right) => {
-                let current = self.focused_field;
-                if current < 5 && current + 5 < visible.len() {
-                    self.focused_field += 5;
-                }
-                return false;
-            }
-            (_, KeyCode::Left) => {
-                let current = self.focused_field;
-                if current >= 5 {
-                    self.focused_field -= 5;
-                }
-                return false;
-            }
             (_, KeyCode::Enter) => {
-                // In the Body field Enter inserts a newline (textarea);
-                // elsewhere it moves to the next field.
                 if visible[self.focused_field] == FormField::Body {
                     self.edit_body(key);
                 } else if self.focused_field < visible.len() - 1 {
@@ -432,29 +516,21 @@ impl RunnerView {
                 }
                 return false;
             }
-            // Root Esc dispatches to Quit in App (registry); Esc here
-            // is a no-op for the field input below.
-            // Space toggles load mode (Smart Global Toggle)
-            (_, KeyCode::Char(' ')) => {
-                let field = visible[self.focused_field];
-                // Only block toggle if we are in a text-heavy field that actually needs spaces
-                if field != FormField::Headers && field != FormField::Body {
-                    self.toggle_load_mode();
-                    return false;
-                }
+            (_, KeyCode::Char(' ')) if visible[self.focused_field] == FormField::LoadMode => {
+                self.toggle_load_mode();
+                return false;
             }
             _ => {}
         }
 
         // The Body field edits through the multiline textarea; every
-        // other field stays on tui-input (single-line).
+        // other field stays on tui-input (single-line, with Left/Right cursor movement).
         if visible[self.focused_field] == FormField::Body {
             self.edit_body(key);
             return false;
         }
 
         let global_idx = visible[self.focused_field] as usize;
-        // Pass key to tui-input
         let event = crossterm::event::Event::Key(key);
         let input = &mut self.inputs[global_idx].1;
         input.handle_event(&event);
@@ -467,8 +543,17 @@ impl RunnerView {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return;
         }
-        // Hit-test against the rects stored during the last render
-        // (TU-18). Coordinates are absolute terminal cells.
+        for (preset, rect) in &self.preset_rects {
+            let inside = mouse.column >= rect.x
+                && mouse.column < rect.x.saturating_add(rect.width)
+                && mouse.row >= rect.y
+                && mouse.row < rect.y.saturating_add(rect.height);
+            if inside {
+                let chosen = *preset;
+                self.apply_preset(chosen);
+                return;
+            }
+        }
         let visible = visible_fields(&self.load_mode);
         for (field, rect) in &self.field_rects {
             let inside = mouse.column >= rect.x
@@ -537,32 +622,31 @@ impl RunnerView {
         } else {
             Mode::Rps
         };
-        let num_users = if mode == Mode::Users { target } else { 10 };
-
-        Ok(Config {
-            url,
-            method: if method.is_empty() {
-                "GET".to_string()
-            } else {
-                method
-            },
-            body,
-            headers,
-            target_rps: if mode == Mode::Rps { target } else { 100 },
-            steady_dur_secs: duration,
-            ramp_up_secs: ramp_up,
-            ramp_down_secs: ramp_down,
-            timeout_secs: self.timeout_secs,
-            mode,
-            num_users,
-            think_time_ms: think_time,
-            command: None,
-            out_prefix: self.out_prefix.clone(),
-            max_concurrency: self.max_concurrency,
-            pool_max_idle_per_host: self.pool_max_idle_per_host,
-            pool_idle_timeout_secs: self.pool_idle_timeout_secs,
-            ..Config::default()
-        })
+        let mut cfg = self.base_config.clone();
+        cfg.url = url;
+        cfg.method = if method.is_empty() {
+            "GET".to_string()
+        } else {
+            method
+        };
+        cfg.body = body;
+        cfg.headers = headers;
+        if mode == Mode::Rps {
+            cfg.target_rps = target;
+        } else {
+            cfg.num_users = target;
+        }
+        cfg.steady_dur_secs = duration;
+        cfg.ramp_up_secs = ramp_up;
+        cfg.ramp_down_secs = ramp_down;
+        cfg.timeout_secs = self.timeout_secs;
+        cfg.mode = mode;
+        cfg.think_time_ms = think_time;
+        cfg.out_prefix = self.out_prefix.clone();
+        cfg.max_concurrency = self.max_concurrency;
+        cfg.pool_max_idle_per_host = self.pool_max_idle_per_host;
+        cfg.pool_idle_timeout_secs = self.pool_idle_timeout_secs;
+        Ok(cfg)
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
@@ -571,13 +655,14 @@ impl RunnerView {
         if self.width < 70 || self.height < 16 {
             // Stale hit rects must not survive a render that drew no fields.
             self.field_rects.clear();
+            self.preset_rects.clear();
             let block = Block::default()
-                .title(" Configuration ")
+                .title(" Setup ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.border))
                 .style(Style::default().bg(theme.bg));
             frame.render_widget(
-                Paragraph::new("Terminal too small — resize to at least 70×16")
+                Paragraph::new("Terminal too small — resize to at least 70x16")
                     .style(Style::default().fg(theme.text))
                     .block(block),
                 area,
@@ -589,39 +674,60 @@ impl RunnerView {
         let main_chunks = vertical_chunks(
             area,
             vec![
-                Constraint::Length(1),
-                Constraint::Min(10),
-                Constraint::Length(3),
+                Constraint::Length(1), // Load model summary + clickable presets
+                Constraint::Min(12),   // Two-column form panels
+                Constraint::Length(3), // Info/Error box (always >= 1 inner row at 80x24)
             ],
         );
 
-        // Header Mode Indicator
+        // ── Top Bar: Load model (1-line plain English) + clickable presets ──
         let mode_label = if self.load_mode == "rps" {
-            " ⚡ RPS MODE (Open Loop) "
+            " OPEN-LOOP (RPS) "
         } else {
-            " 👥 USERS MODE (Closed Loop) "
+            " CLOSED-LOOP (VUs) "
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    mode_label,
-                    Style::default()
-                        .fg(theme.on_accent)
-                        .bg(theme.secondary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    if self.space_toggles() {
-                        "Press [Space] to toggle mode"
-                    } else {
-                        "Space types a space in this field"
+        let mode_desc = if self.load_mode == "rps" {
+            "fixed rate"
+        } else {
+            "fixed users"
+        };
+        let mut bar_spans = vec![
+            Span::styled(
+                mode_label,
+                Style::default()
+                    .fg(theme.on_accent)
+                    .bg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(mode_desc, theme.subtle_style()),
+            Span::raw("  "),
+        ];
+        self.preset_rects.clear();
+        let mut px = main_chunks[0].x
+            + mode_label.chars().count() as u16
+            + 1
+            + mode_desc.chars().count() as u16
+            + 2;
+        for preset in SchedulePreset::all() {
+            let chip = format!("[{}]", preset.label());
+            let cw = chip.chars().count() as u16;
+            if px + cw <= main_chunks[0].x + main_chunks[0].width {
+                self.preset_rects.push((
+                    preset,
+                    Rect {
+                        x: px,
+                        y: main_chunks[0].y,
+                        width: cw,
+                        height: 1,
                     },
-                    theme.subtle_style(),
-                ),
-            ])),
-            main_chunks[0],
-        );
+                ));
+                bar_spans.push(Span::styled(chip, theme.subtle_style()));
+                bar_spans.push(Span::raw(" "));
+            }
+            px += cw + 1;
+        }
+        frame.render_widget(Paragraph::new(Line::from(bar_spans)), main_chunks[0]);
 
         let cols = horizontal_chunks(
             main_chunks[1],
@@ -631,9 +737,6 @@ impl RunnerView {
         let mut left_lines = vec![];
         let mut right_lines = vec![];
         self.field_rects.clear();
-        // Left-column rows consumed so far. Url/Method take a spacer
-        // row; Headers abuts the Body box; Body is a 4-row bordered
-        // textarea (2 visible text rows); LoadMode is the last row.
         let mut left_y: u16 = 0;
 
         for (i, field) in visible.iter().enumerate() {
@@ -643,47 +746,54 @@ impl RunnerView {
             let input = &self.inputs[global_idx].1;
             let value = input.value();
 
-            let indicator = if is_focused { "▶ " } else { "  " };
+            let indicator = if is_focused { "> " } else { "  " };
             let is_error = self.errors.contains_key(field);
 
             let label_style = if is_error {
-                Style::default()
-                    .fg(theme.error)
-                    .add_modifier(Modifier::BOLD)
+                theme.error_style()
             } else if is_focused {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
+                theme.title_style()
             } else {
                 Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
             };
 
             let val_style = if is_focused {
-                // Bold keeps the focused field visible in the monochrome
-                // theme, where fg/bg both reset to the terminal default.
-                Style::default()
-                    .fg(theme.on_accent)
-                    .bg(if is_error { theme.error } else { theme.primary })
-                    .add_modifier(Modifier::BOLD)
+                let mut s = theme.focused_field_style();
+                if is_error {
+                    s = theme.invalid_badge_style();
+                }
+                s
             } else {
                 Style::default()
                     .fg(if is_error { theme.error } else { theme.text })
-                    .bg(theme.bg)
+                    .bg(theme.surface)
+            };
+
+            // Clip single-line values to fit the column width with cursor visibility.
+            let col_area = if i < 5 { cols[0] } else { cols[1] };
+            let prefix_len = 2 + 10 + 2 + 1; // indicator + label + ": " + leading space
+            let avail = col_area.width.saturating_sub(4).saturating_sub(prefix_len) as usize;
+            let display_val = if value.is_empty() {
+                "...".to_string()
+            } else {
+                let chars: Vec<char> = value.chars().collect();
+                let cursor = input.visual_cursor().min(chars.len());
+                let max_chars = avail.saturating_sub(1).max(1);
+                let scroll = cursor.saturating_sub(max_chars);
+                chars
+                    .iter()
+                    .skip(scroll)
+                    .take(max_chars)
+                    .collect::<String>()
             };
 
             let line = Line::from(vec![
                 Span::styled(indicator, Style::default().fg(theme.primary)),
                 Span::styled(format!("{:>10}: ", label), label_style),
-                Span::styled(
-                    format!(" {} ", if value.is_empty() { "..." } else { value }),
-                    val_style,
-                ),
+                Span::styled(format!(" {} ", display_val), val_style),
             ]);
 
-            // TU-18 hit rect: bordered panel (1) + padding (1) inset.
-            // Left column heights are custom (Body box); the right
-            // column keeps the uniform line+spacer rhythm.
-            let col_area = if i < 5 { cols[0] } else { cols[1] };
+            // Hit rect: bordered panel (1) + horizontal padding (1) inset.
             let field_height = if i < 5 {
                 match *field {
                     FormField::Body => 4,
@@ -694,11 +804,11 @@ impl RunnerView {
                 2
             };
             let rect_y = if i < 5 {
-                let y = col_area.y + 2 + left_y;
+                let y = col_area.y + 1 + left_y;
                 left_y += field_height;
                 y
             } else {
-                col_area.y + 2 + 2 * (i % 5) as u16
+                col_area.y + 1 + 2 * (i % 5) as u16
             };
             self.field_rects.push((
                 *field,
@@ -712,48 +822,89 @@ impl RunnerView {
 
             if i < 5 {
                 if *field == FormField::Body {
-                    // Blank rows reserved for the textarea widget,
-                    // rendered over the panel below.
                     for _ in 0..field_height {
                         left_lines.push(Line::from(""));
                     }
                 } else {
                     left_lines.push(line);
                     if field_height == 2 {
-                        left_lines.push(Line::from("")); // Spacer
+                        left_lines.push(Line::from(""));
                     }
                 }
             } else {
                 right_lines.push(line);
-                right_lines.push(Line::from("")); // Spacer
+                right_lines.push(Line::from(""));
             }
         }
+
+        // Dynamic ASCII ramp profile preview at the bottom of Traffic Schedule.
+        let ramp_up: u64 = self.inputs[7].1.value().parse().unwrap_or(0);
+        let steady: u64 = self.inputs[6].1.value().parse().unwrap_or(0);
+        let ramp_down: u64 = self.inputs[8].1.value().parse().unwrap_or(0);
+        let profile = ramp_profile_ascii(
+            ramp_up,
+            steady,
+            ramp_down,
+            cols[1].width.saturating_sub(14) as usize,
+        );
+        right_lines.push(Line::from(vec![
+            Span::styled("Profile: ", theme.subtle_style()),
+            Span::styled(profile, Style::default().fg(theme.secondary)),
+        ]));
+        right_lines.push(Line::from(Span::styled(
+            format!(
+                "Total: {}s ({}↑ {}═ {}↓)",
+                ramp_up + steady + ramp_down,
+                ramp_up,
+                steady,
+                ramp_down
+            ),
+            theme.subtle_style(),
+        )));
 
         frame.render_widget(
             Paragraph::new(left_lines).block(
                 Block::default()
-                    .title(" BASIC ")
+                    .title(" REQUEST SPEC ")
                     .borders(Borders::ALL)
                     .border_style(theme.border_style())
-                    .padding(ratatui::widgets::Padding::uniform(1)),
+                    .style(Style::default().bg(theme.surface))
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
             ),
             cols[0],
         );
         frame.render_widget(
             Paragraph::new(right_lines).block(
                 Block::default()
-                    .title(" ADVANCED ")
+                    .title(" TRAFFIC SCHEDULE ")
                     .borders(Borders::ALL)
                     .border_style(theme.border_style())
-                    .padding(ratatui::widgets::Padding::uniform(1)),
+                    .style(Style::default().bg(theme.surface))
+                    .padding(ratatui::widgets::Padding::horizontal(1)),
             ),
             cols[1],
         );
 
-        // Body textarea widget over its reserved rows. The widget
-        // styles the cursor cell; when Body is focused we also place
-        // the frame cursor at the (clamped) insertion point so the
-        // terminal cursor is visible at the edit position.
+        // Place terminal cursor inside focused single-line field (except Body/LoadMode),
+        // using the exact same horizontal scroll offset as `display_val`.
+        if let Some((focused_kind, rect)) = self
+            .field_rects
+            .iter()
+            .find(|(field, _)| *field == self.focused_field_kind())
+            && !matches!(focused_kind, FormField::Body | FormField::LoadMode)
+        {
+            let input = &self.inputs[*focused_kind as usize].1;
+            let prefix_len: u16 = 2 + 10 + 2 + 1;
+            let avail = rect.width.saturating_sub(prefix_len) as usize;
+            let max_chars = avail.saturating_sub(1).max(1);
+            let char_len = input.value().chars().count();
+            let cursor = input.visual_cursor().min(char_len);
+            let scroll = cursor.saturating_sub(max_chars);
+            let col = cursor.saturating_sub(scroll).min(max_chars) as u16;
+            frame.set_cursor_position((rect.x + prefix_len + col, rect.y));
+        }
+
+        // Body textarea widget over its reserved rows.
         let body_rect = self
             .field_rects
             .iter()
@@ -762,7 +913,7 @@ impl RunnerView {
         if let Some(rect) = body_rect {
             let focused = self.focused_field_kind() == FormField::Body;
             let is_error = self.errors.contains_key(&FormField::Body);
-            let title = if focused { " ▶ Body " } else { " Body " };
+            let title = if focused { " > Body " } else { " Body " };
             let border_style = if is_error {
                 theme.error_style()
             } else if focused {
@@ -787,68 +938,42 @@ impl RunnerView {
             }
         }
 
-        // ── Info Area (Expanding on your feedback) ──
+        // ── Info / Error Box (>= 1 inner row guaranteed at 80x24) ──
         if self.focused_field < visible.len() {
             let field = visible[self.focused_field];
-            // We use the last chunk of main_chunks from the parent layout
-            let area = main_chunks[2];
-
-            let footer_split =
-                vertical_chunks(area, vec![Constraint::Length(1), Constraint::Min(5)]);
-
-            // ── Info Header ──
-            let (label, badge_style) = if self.errors.contains_key(&field) {
+            let err = self.errors.get(&field);
+            let (title, border_style, body_text) = if let Some(err_msg) = err {
                 (
-                    " ERROR ",
-                    theme.error_style().bg(theme.error).fg(theme.on_accent),
+                    format!(" ERROR: {} ", field.label()),
+                    theme.error_style(),
+                    Line::from(vec![
+                        Span::styled(err_msg.clone(), theme.error_style()),
+                        Span::raw("  "),
+                        Span::styled(field.example(), theme.subtle_style()),
+                    ]),
                 )
             } else {
                 (
-                    " INFO ",
-                    theme.panel_style().bg(theme.secondary).fg(theme.on_accent),
+                    format!(" INFO: {} ", field.hint()),
+                    theme.border_style(),
+                    Line::from(vec![
+                        Span::raw(field.detail()),
+                        Span::raw("  "),
+                        Span::styled(field.example(), theme.value_style()),
+                    ]),
                 )
             };
 
-            let info_header = Line::from(vec![
-                Span::styled(label, badge_style.add_modifier(Modifier::BOLD)),
-                Span::raw("  "),
-                Span::styled(field.hint(), theme.title_style()),
-            ]);
-            frame.render_widget(Paragraph::new(info_header), footer_split[0]);
-
-            // ── Descriptive Help Box ──
-            let mut help_text = vec![
-                Line::from(vec![
-                    Span::styled("  Description: ", theme.subtle_style()),
-                    Span::raw(field.detail()),
-                ]),
-                Line::from(vec![
-                    Span::styled("  Example:     ", theme.subtle_style()),
-                    Span::styled(field.example(), theme.value_style()),
-                ]),
-            ];
-
-            // If there's an error, show it prominently
-            if let Some(err) = self.errors.get(&field) {
-                help_text.insert(
-                    0,
-                    Line::from(vec![
-                        Span::styled("  CAUTION:     ", theme.error_style()),
-                        Span::styled(err, theme.error_style()),
-                    ]),
-                );
-                help_text.insert(1, Line::from(""));
-            }
-
-            let help_panel = Paragraph::new(help_text)
+            let help_panel = Paragraph::new(body_text)
                 .block(
                     Block::default()
+                        .title(title)
                         .borders(Borders::ALL)
-                        .border_style(theme.border_style()),
+                        .border_style(border_style),
                 )
                 .style(theme.normal_field_style());
 
-            frame.render_widget(help_panel, footer_split[1]);
+            frame.render_widget(help_panel, main_chunks[2]);
         }
     }
 }
@@ -946,10 +1071,10 @@ mod tests {
         assert!(text.contains("firstline"), "body line 1 rendered");
         assert!(text.contains("secondline"), "body line 2 rendered");
 
-        // Cursor cell: body box at panel inner (x=2) rows above Body
-        // (5) + border (1) => text origin (3, 9). Cursor is at end of
-        // line 2 ("secondline", 10 chars) => cell (13, 10).
-        let cell = &buffer[(13, 10)];
+        // Cursor cell: body box at panel inner (x=2), top border (1) +
+        // rows above Body (5) + body border (1) => text origin (3, 8).
+        // Cursor is at end of line 2 ("secondline", 10 chars) => cell (13, 9).
+        let cell = &buffer[(13, 9)];
         assert!(
             cell.modifier.contains(Modifier::REVERSED)
                 || cell.modifier.contains(Modifier::UNDERLINED),
@@ -998,5 +1123,116 @@ mod tests {
             errors.messages().iter().any(|e| e.contains("Duration")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn get_config_preserves_full_base_config() {
+        use crate::core::config::SandboxMode;
+        let initial = Config {
+            url: "https://example.com/api".to_string(),
+            insecure: true,
+            cacert: Some("/etc/ssl/custom.pem".to_string()),
+            http2: true,
+            max_rss_mb: 512,
+            max_cpu_secs: 120,
+            cpus: 4,
+            sandbox: SandboxMode::Strict,
+            timeout_secs: 19,
+            max_concurrency: 77,
+            pool_max_idle_per_host: 11,
+            pool_idle_timeout_secs: 8,
+            out_prefix: Some("run-out".to_string()),
+            command: Some("echo hi".to_string()),
+            ..Config::default()
+        };
+        let view = RunnerView::new(initial);
+        let cfg = view.get_config().expect("valid config");
+        assert!(cfg.insecure);
+        assert_eq!(cfg.cacert.as_deref(), Some("/etc/ssl/custom.pem"));
+        assert!(cfg.http2);
+        assert_eq!(cfg.max_rss_mb, 512);
+        assert_eq!(cfg.max_cpu_secs, 120);
+        assert_eq!(cfg.cpus, 4);
+        assert_eq!(cfg.sandbox, SandboxMode::Strict);
+        assert_eq!(cfg.timeout_secs, 19);
+        assert_eq!(cfg.max_concurrency, 77);
+        assert_eq!(cfg.pool_max_idle_per_host, 11);
+        assert_eq!(cfg.pool_idle_timeout_secs, 8);
+        assert_eq!(cfg.out_prefix.as_deref(), Some("run-out"));
+        assert_eq!(cfg.command.as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    fn left_right_move_cursor_inside_input_and_space_only_toggles_on_load_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut view = RunnerView::new(Config {
+            url: "http://abc".to_string(),
+            ..Config::default()
+        });
+        view.focused_field = 0; // URL
+        let send = |view: &mut RunnerView, code: KeyCode| {
+            view.handle_input(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        // Move left twice and insert 'X' before "bc".
+        send(&mut view, KeyCode::Left);
+        send(&mut view, KeyCode::Left);
+        send(&mut view, KeyCode::Char('X'));
+        assert_eq!(view.focused_field, 0, "Left must not jump columns");
+        assert_eq!(view.inputs[0].1.value(), "http://aXbc");
+
+        // Space in URL types a space instead of toggling load mode.
+        let mode_before = view.load_mode.clone();
+        send(&mut view, KeyCode::Char(' '));
+        assert_eq!(view.load_mode, mode_before);
+        assert!(view.inputs[0].1.value().contains(' '));
+
+        // Space on LoadMode toggles mode and preserves focus on LoadMode.
+        view.focused_field = 4; // LoadMode
+        assert!(view.space_toggles());
+        send(&mut view, KeyCode::Char(' '));
+        assert_ne!(view.load_mode, mode_before);
+        assert_eq!(view.focused_field, 4, "toggle must keep focus on LoadMode");
+    }
+
+    #[test]
+    fn info_panel_has_visible_content_at_80x24() {
+        let mut view = RunnerView::new(Config::default());
+        view.resize(80, 18); // content area inside App at 80x24
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(80, 18);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("INFO:"),
+            "info panel title must render at 80x24: {text}"
+        );
+        assert!(
+            text.contains("Specify the endpoint"),
+            "info panel inner row must render at 80x24: {text}"
+        );
+    }
+
+    #[test]
+    fn presets_and_ramp_profile_work() {
+        let mut view = RunnerView::new(Config::default());
+        view.apply_preset(SchedulePreset::Spike);
+        assert_eq!(view.inputs[5].1.value(), "2000");
+        assert_eq!(view.inputs[6].1.value(), "20");
+        let profile = ramp_profile_ascii(5, 20, 5, 18);
+        assert!(profile.contains('/'));
+        assert!(profile.contains('-'));
+        assert!(profile.contains('\\'));
     }
 }

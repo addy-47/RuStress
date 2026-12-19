@@ -306,10 +306,14 @@ hits=$(grep -rnE '\.measurement_valid[[:space:]]*=' src/ --exclude-dir=metrics 2
 hits=$(grep -rnE 'RLIMIT_AS|RLIMIT_RSS' src/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
 [ -z "$hits" ]; check "no RLIMIT_AS or RLIMIT_RSS in src" $? "$hits"
 
-# 15. No discarded results/outcomes in sandbox supervisor or dialog dispatch.
-hits=$(grep -rnE 'let _ =' src/cli/sandbox.rs 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+# 15. No discarded results/outcomes in sandbox supervisor, dialog dispatch, or dashboard.
+hits=$(grep -rnE 'let _ =' src/cli/sandbox.rs src/tui/views/dashboard.rs 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
 hits2=$(grep -rnE 'let _ =.*apply_dialog_outcome' src/tui/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
 hits=$(printf '%s\n%s' "$hits" "$hits2" | sed '/^$/d')
-[ -z "$hits" ]; check "no let _ = in sandbox.rs or apply_dialog_outcome" $? "$hits"
+[ -z "$hits" ]; check "no let _ = in sandbox.rs, dashboard.rs, or apply_dialog_outcome" $? "$hits"
+
+# 16. History store must use bounded reads, never unbounded read_to_string.
+hits=$(grep -rnE 'fs::read_to_string' src/history/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+[ -z "$hits" ]; check "no unbounded fs::read_to_string in src/history" $? "$hits"
 
 exit $fail

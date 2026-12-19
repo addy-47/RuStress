@@ -2,12 +2,12 @@ use crate::tui::theme::Theme;
 
 /// ASCII art for the RUSTRESS banner (colour is applied per line).
 const ART_LINES: [&str; 6] = [
-    "██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗",
-    "██╔══██╗██║   ██║██╔════╝╚══██╔══╝██╔══██╗██╔════╝██╔════╝",
-    "██████╔╝██║   ██║███████╗   ██║   ██████╔╝█████╗  ███████╗",
-    "██╔══██╗██║   ██║╚════██║   ██║   ██╔══██╗██╔══╝  ╚════██║",
-    "██║  ██║╚██████╔╝███████║   ██║   ██║  ██║███████╗███████║",
-    "╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚══════╝",
+    "██████╗ ██╗   ██╗███████╗████████╗██████╗ ███████╗███████╗███████╗",
+    "██╔══██╗██║   ██║██╔════╝╚══██╔══╝██╔══██╗██╔════╝██╔════╝██╔════╝",
+    "██████╔╝██║   ██║███████╗   ██║   ██████╔╝█████╗  ███████╗███████╗",
+    "██╔══██╗██║   ██║╚════██║   ██║   ██╔══██╗██╔══╝  ╚════██║╚════██║",
+    "██║  ██║╚██████╔╝███████║   ██║   ██║  ██║███████╗███████║███████║",
+    "╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝",
 ];
 
 /// Interpolate one channel from `from` to `to` at step `step` of `steps`.
@@ -116,13 +116,25 @@ mod tests {
     fn dark_banner_grades_from_primary_to_border() {
         let b = banner_from_theme(&Theme::dark());
         assert!(
-            b.starts_with("\x1b[38;2;226;88;39m"),
+            b.starts_with("\x1b[38;2;240;90;40m"),
             "first line must start at the rustress ember primary: {b:?}"
         );
         assert!(
-            b.contains("\x1b[38;2;0;91;85m"),
+            b.contains("\x1b[38;2;42;53;66m"),
             "last art line must reach the rustress border: {b:?}"
         );
+    }
+
+    #[test]
+    fn art_lines_spell_eight_characters_rustress() {
+        // Each row is 8 letters: R U S T R E S S (66 columns wide).
+        for (i, line) in ART_LINES.iter().enumerate() {
+            assert_eq!(
+                line.chars().count(),
+                66,
+                "banner line {i} should be 66 columns for RUSTRESS: {line}"
+            );
+        }
     }
 
     #[test]

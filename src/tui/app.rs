@@ -19,21 +19,25 @@ use super::theme::ThemeName;
 use crate::core::config::{Config, Mode};
 use crate::core::error::RunnerError;
 use crate::core::snapshot::StatsSnapshot;
+use crate::history::{HistoryEntry, HistoryStore};
 use crate::runner::controller::ShutdownSignals;
 use crate::runner::{RunController, RunStats};
 use crate::tui::views::helpers::vertical_chunks;
-use crate::tui::views::{DashboardView, RunnerView};
+use crate::tui::views::history::HistoryAction;
+use crate::tui::views::{DashboardView, HistoryView, RunnerView};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
     Runner,
     Dashboard,
+    History,
 }
 
 pub struct App {
     pub view: AppView,
     pub runner_view: RunnerView,
     pub dash_view: DashboardView,
+    pub history_view: HistoryView,
     pub theme: Theme,
     pub status_msg: Option<String>,
     pub run_active: bool,
@@ -41,6 +45,8 @@ pub struct App {
     /// Owns the actual load run. The dashboard used to render "RUNNING" with
     /// no traffic behind it because the engine was constructed and dropped.
     pub controller: RunController,
+    /// Config snapshot of the currently running / most recent run for history persistence.
+    pub last_run_config: Option<Config>,
     /// Finished-with-error outcome of the last run, when it failed.
     /// `check_completion` fills this from the controller; `run_tui`
     /// returns it as an error so the process exits nonzero.
@@ -74,15 +80,18 @@ impl App {
             dash_target,
             format!("{:?}", cfg.mode).to_lowercase(),
         );
+        let history_view = HistoryView::new(HistoryStore::default_location());
         Self {
             view: AppView::Runner,
             runner_view,
             dash_view,
+            history_view,
             theme,
             status_msg: None,
             run_active: false,
             draining: false,
             controller: RunController::new(),
+            last_run_config: None,
             run_failure: None,
             width: 80,
             height: 24,
@@ -131,11 +140,19 @@ impl App {
                 self.view = AppView::Dashboard;
                 false
             }
+            CommandId::SwitchToHistory => {
+                self.history_view.refresh();
+                self.view = AppView::History;
+                false
+            }
             CommandId::ToggleView => {
-                self.view = if self.view == AppView::Runner {
-                    AppView::Dashboard
-                } else {
-                    AppView::Runner
+                self.view = match self.view {
+                    AppView::Runner => AppView::Dashboard,
+                    AppView::Dashboard => {
+                        self.history_view.refresh();
+                        AppView::History
+                    }
+                    AppView::History => AppView::Runner,
                 };
                 false
             }
@@ -246,6 +263,7 @@ impl App {
             view: match self.view {
                 AppView::Runner => HintContext::Config,
                 AppView::Dashboard => HintContext::Dashboard,
+                AppView::History => HintContext::History,
             },
             dialog: self.dialogs.top_ref().map(|top| top.kind()),
             run_active: self.run_active,
@@ -312,9 +330,15 @@ impl App {
             return self.apply_dialog_outcome(outcome);
         }
 
+        // TU-6 / TU-25: Esc dismisses a visible status overlay before quitting.
+        if key.code == KeyCode::Esc && self.status_msg.is_some() {
+            self.status_msg = None;
+            return false;
+        }
+
         // Registry dispatch is the single source for global keys
         // (Ctrl+P/T/R/S, Ctrl+B leader arm, Shift+Arrows, Tab in
-        // Dashboard, root Esc, '?' help opener). TU-6 behaviour is
+        // Dashboard, root Esc, F1/'?' Quick Guide). TU-6 behaviour is
         // preserved through the registry; field-local keys (Tab in
         // the form, digits, Space) fall through to the view below.
         let ctx = self.key_ctx();
@@ -331,6 +355,28 @@ impl App {
         match self.view {
             AppView::Runner => self.runner_view.handle_input(key),
             AppView::Dashboard => matches!(key.code, KeyCode::Esc),
+            AppView::History => match self.history_view.handle_key(key) {
+                HistoryAction::ReloadConfig(id) => {
+                    if let Some(entry) = self
+                        .history_view
+                        .entries
+                        .iter()
+                        .find(|e| e.id == id)
+                        .cloned()
+                    {
+                        let cfg = entry.to_config(&self.runner_view.base_config);
+                        self.runner_view.apply_config(cfg);
+                        self.view = AppView::Runner;
+                        self.status_msg = None;
+                    }
+                    false
+                }
+                HistoryAction::Notice(msg) => {
+                    self.history_view.notice = Some(msg);
+                    false
+                }
+                HistoryAction::None => matches!(key.code, KeyCode::Esc),
+            },
         }
     }
 
@@ -347,6 +393,7 @@ impl App {
             Ok(()) => {
                 self.run_active = true;
                 self.draining = false;
+                self.last_run_config = Some(refresh.clone());
                 // A previous run's failure must not poison this run's exit.
                 self.run_failure = None;
                 self.dash_view.refresh_from_config(&refresh);
@@ -359,7 +406,9 @@ impl App {
         }
     }
 
-    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+    /// Handle a mouse event. Returns `true` when the app should quit
+    /// (e.g. clicking Quit inside the Command Palette).
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         // TU-16/18: an open dialog receives mouse first (click rows,
         // wheel scroll, click-outside closes).
         if self.dialogs.is_open() {
@@ -370,10 +419,9 @@ impl App {
             if outcome == DialogOutcome::None {
                 self.sync_theme_preview();
             }
-            let _ = self.apply_dialog_outcome(outcome);
-            return;
+            return self.apply_dialog_outcome(outcome);
         }
-        // TU-18: header tabs are clickable in either view.
+        // TU-18: header tabs are clickable in every view.
         if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
         {
             for (view, rect) in &self.tab_rects {
@@ -382,15 +430,21 @@ impl App {
                     && mouse.row >= rect.y
                     && mouse.row < rect.y.saturating_add(rect.height);
                 if inside {
-                    self.view = *view;
-                    return;
+                    let chosen = *view;
+                    if chosen == AppView::History {
+                        self.history_view.refresh();
+                    }
+                    self.view = chosen;
+                    return false;
                 }
             }
         }
         match self.view {
             AppView::Runner => self.runner_view.handle_mouse(mouse),
             AppView::Dashboard => self.dash_view.handle_mouse(mouse),
+            AppView::History => self.history_view.handle_mouse(mouse),
         }
+        false
     }
 
     pub fn handle_stats(&mut self, snap: StatsSnapshot) {
@@ -428,16 +482,27 @@ impl App {
         if self.run_active && !self.controller.is_running() {
             self.run_active = false;
             self.draining = false;
+            self.dash_view.freeze_elapsed();
             if let Some(failure) = self.controller.take_failure() {
-                // A panicked run task is a failure, not a completion:
-                // neither FINISHED nor "Test completed." may hide it.
                 self.dash_view.status = String::from("FAILED");
                 self.status_msg = Some(format!("Test failed: {failure}"));
                 self.run_failure = Some(failure);
             } else {
                 self.dash_view.status = String::from("FINISHED");
-                self.status_msg = Some("Test completed.".to_string());
+                // Do not block live sparklines with a center modal after normal completion.
+                self.status_msg = None;
                 self.run_failure = None;
+            }
+            if let (Some(cfg), Some(store)) = (&self.last_run_config, &self.history_view.store)
+                && self.dash_view.stats.requests > 0
+            {
+                let entry = HistoryEntry::from_run(cfg, &self.dash_view.stats);
+                if let Err(err) = store.save(&entry) {
+                    tracing::error!("failed to save run history: {err}");
+                    self.history_view.notice = Some(format!("history save failed: {err}"));
+                } else {
+                    self.history_view.refresh();
+                }
             }
             true
         } else {
@@ -459,21 +524,22 @@ impl App {
         self.runner_view.resize(area.width, area.height);
         self.dash_view.resize(area.width, area.height);
 
-        let active_tab = match self.view {
-            AppView::Runner => "Config",
-            AppView::Dashboard => "Dashboard",
-        };
-
         let chunks = vertical_chunks(
             area,
             vec![
                 Constraint::Length(3), // Header
                 Constraint::Min(10),   // Content
-                Constraint::Length(3), // Help bar
+                Constraint::Length(3), // Status bar
             ],
         );
 
-        self.tab_rects = render_header(frame, chunks[0], &self.theme, active_tab);
+        self.tab_rects = render_header(
+            frame,
+            chunks[0],
+            &self.theme,
+            self.view,
+            &self.dash_view.status,
+        );
 
         match self.view {
             AppView::Runner => {
@@ -481,6 +547,9 @@ impl App {
             }
             AppView::Dashboard => {
                 self.dash_view.render(frame, chunks[1], &self.theme);
+            }
+            AppView::History => {
+                self.history_view.render(frame, chunks[1], &self.theme);
             }
         }
 
@@ -498,81 +567,79 @@ fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
     theme: &Theme,
-    active_tab: &str,
+    active_view: AppView,
+    run_status: &str,
 ) -> Vec<(AppView, Rect)> {
-    let tabs = ["Config", "Dashboard"];
-    // TU-18 tab hit rects: " RUSTRESS " (10) + "  " (2), then per tab
-    // prefix (3) + label + trailing space, with "  " before later tabs.
+    let tabs = [
+        (AppView::Runner, "[1] Setup"),
+        (AppView::Dashboard, "[2] Live Dashboard"),
+        (AppView::History, "[3] History"),
+    ];
+    // Branding: " ru" (muted) + "STRESS " (ember bold) = 10 cells + "│ " (2).
     let mut tab_rects = Vec::new();
-    {
-        let mut x = area.x + 12;
-        for (i, tab) in tabs.iter().enumerate() {
-            if i > 0 {
-                x += 2;
-            }
-            let width = 3 + tab.chars().count() as u16 + 1;
-            let view = if i == 0 {
-                AppView::Runner
-            } else {
-                AppView::Dashboard
-            };
-            tab_rects.push((
-                view,
-                Rect {
-                    x,
-                    y: area.y,
-                    width,
-                    height: 1,
-                },
-            ));
-            x += width;
+    let mut x = area.x + 12;
+    for (i, (view, label)) in tabs.iter().enumerate() {
+        if i > 0 {
+            x += 1;
         }
+        let width = label.chars().count() as u16 + 2;
+        tab_rects.push((
+            *view,
+            Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            },
+        ));
+        x += width;
     }
-    let tab_spans: Vec<Span> = tabs
-        .iter()
-        .enumerate()
-        .flat_map(|(i, tab)| {
-            let (style, prefix) = if *tab == active_tab {
-                (theme.tab_active_style(), " ● ")
-            } else {
-                (theme.tab_inactive_style(), " ○ ")
-            };
-            if i > 0 {
-                vec![
-                    Span::raw("  "),
-                    Span::styled(prefix, style),
-                    Span::styled(format!("{} ", tab), style),
-                ]
-            } else {
-                vec![
-                    Span::styled(prefix, style),
-                    Span::styled(format!("{} ", tab), style),
-                ]
-            }
-        })
-        .collect();
 
-    let left = Span::styled(
-        " RUSTRESS ",
-        Style::default()
-            .fg(theme.primary)
-            .add_modifier(Modifier::BOLD),
-    );
+    let mut spans: Vec<Span> = vec![
+        Span::styled(" ru", theme.subtle_style()),
+        Span::styled(
+            "STRESS ",
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", Style::default().fg(theme.secondary)),
+    ];
+    for (i, (view, label)) in tabs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let style = if *view == active_view {
+            theme.tab_active_style()
+        } else {
+            theme.tab_inactive_style()
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+    }
+
+    let (badge_text, badge_style) = theme.status_badge(run_status);
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let badge_w = badge_text.chars().count();
+    let avail = area.width as usize;
+    if used + badge_w < avail {
+        let gap = avail - used - badge_w;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(badge_text, badge_style));
+    }
+
     let block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
-    let mut spans = vec![left, Span::raw("  ")];
-    spans.extend(tab_spans);
     let para = Paragraph::new(Line::from(spans)).block(block);
     frame.render_widget(para, area);
     tab_rects
 }
 
 /// TU-20 status bar: registry-generated contextual hints, current
-/// theme name, and run/measurement-valid state. Validity is a text
-/// label, never colour alone.
+/// theme name, and run/measurement-valid state. Validity reads
+/// `snap.measurement_valid` directly and renders as text, never colour alone.
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let theme = &app.theme;
     let ctx = app.key_ctx();
@@ -580,7 +647,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut spans: Vec<Span> = Vec::new();
     if app.leader_until.is_some() {
         spans.push(Span::styled(
-            " Leader: next key is a chord ",
+            " Leader: chord ",
             Style::default()
                 .fg(theme.on_accent)
                 .bg(theme.primary)
@@ -603,13 +670,10 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 format!(" {desc} "),
                 Style::default().fg(theme.text),
             ));
-            spans.push(Span::raw("   "));
+            spans.push(Span::raw(" "));
         }
     }
 
-    // Second line: theme + run state + validity. Keeping the meta on
-    // its own line guarantees TU-20 visibility at the 80x24 minimum,
-    // where the hint line alone would fill the width.
     let mut meta: Vec<Span> = vec![Span::styled(
         format!(" theme:{} ", theme.name.as_str()),
         theme.subtle_style(),
@@ -618,13 +682,10 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         format!(" {} ", app.dash_view.status),
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
     ));
-    if app.dash_view.stats.dropped_scheduled > 0 {
+    if !app.dash_view.stats.measurement_valid {
         meta.push(Span::styled(
             " MEASUREMENT INVALID ",
-            Style::default()
-                .fg(theme.on_accent)
-                .bg(theme.error)
-                .add_modifier(Modifier::BOLD),
+            theme.invalid_badge_style(),
         ));
     } else {
         meta.push(Span::styled(" MEASUREMENT VALID ", theme.subtle_style()));
@@ -640,36 +701,46 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &Theme) {
-    let block_height = 3;
-    if area.width == 0 || area.height < block_height {
+    if area.width < 10 || area.height < 3 {
         return;
     }
-    // Clamp the width to the screen before any visibility decision: a
-    // long validation error must still show (truncated) at 80x24 instead
-    // of being suppressed for exceeding the terminal width.
-    let desired = msg.chars().count().saturating_add(6);
-    let popup_width = desired.min(60).min(area.width as usize) as u16;
+    let popup_width = (area.width.saturating_sub(8)).clamp(20, 64).min(area.width);
+    let inner_width = popup_width.saturating_sub(2) as usize;
+    let lines_needed = if inner_width > 0 {
+        msg.chars().count().div_ceil(inner_width)
+    } else {
+        1
+    };
+    let popup_height = (lines_needed as u16 + 2)
+        .clamp(3, 7)
+        .min(area.height.saturating_sub(2).max(3));
     let popup_area = Rect {
         x: area.x + (area.width - popup_width) / 2,
-        y: area.y + (area.height - block_height) / 2,
+        y: area.y + (area.height - popup_height) / 2,
         width: popup_width,
-        height: block_height,
+        height: popup_height,
+    };
+    let is_error = {
+        let lower = msg.to_ascii_lowercase();
+        lower.starts_with("cannot start")
+            || lower.starts_with("test failed")
+            || lower.contains("failed")
+            || lower.contains("error")
+    };
+    let (title, accent) = if is_error {
+        (" Error (Esc dismisses) ", theme.error)
+    } else {
+        (" Notice (Esc dismisses) ", theme.warning)
     };
     frame.render_widget(Clear, popup_area);
     let block = Block::default()
+        .title(title)
         .borders(Borders::ALL)
-        .border_style(
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        )
-        .style(Style::default().bg(theme.highlight).fg(theme.warning));
-    let para = Paragraph::new(Line::from(msg))
-        .style(
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        )
+        .border_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+        .style(Style::default().bg(theme.highlight).fg(accent));
+    let para = Paragraph::new(msg)
+        .style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+        .wrap(ratatui::widgets::Wrap { trim: false })
         .block(block);
     frame.render_widget(para, popup_area);
 }
@@ -777,7 +848,9 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
                     dirty = true;
                 }
                 Some(crossterm::event::Event::Mouse(mouse)) => {
-                    app.handle_mouse(mouse);
+                    if app.handle_mouse(mouse) {
+                        break;
+                    }
                     dirty = true;
                 }
                 Some(crossterm::event::Event::Resize(..)) => {
@@ -924,8 +997,11 @@ mod tests {
         app.view = AppView::Dashboard;
         assert!(!app.handle_key(ctrl('b')), "Ctrl+B arms, not quit");
         assert!(app.leader_until.is_some());
-        assert!(!app.handle_key(key(KeyCode::Char('v'))), "chord toggles");
-        assert_eq!(app.view, AppView::Runner);
+        assert!(
+            !app.handle_key(key(KeyCode::Char('v'))),
+            "chord cycles view"
+        );
+        assert_eq!(app.view, AppView::History);
         assert!(app.leader_until.is_none());
 
         let mut app = App::new(Config::default());
@@ -1109,16 +1185,88 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(Config::default());
         render_once(&mut app);
-        // Right-column first row is the Target field (visible index 5
-        // in RPS mode, where Think Time is hidden). Bordered panel +
-        // padding puts it at row 6.
-        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 6));
+        // Right-column first row is Target (visible index 5 in RPS mode).
+        // Header (3) + mode bar (1) + top border (1) => row 5.
+        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 5));
         assert_eq!(app.runner_view.focused_field, 5);
-        // Header tabs: Config at x12..22, Dashboard at x24..37, row 0.
-        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 30, 0));
+        // Click each of the 3 tabs using their rendered hit rects.
+        let dash_rect = app
+            .tab_rects
+            .iter()
+            .find(|(v, _)| *v == AppView::Dashboard)
+            .map(|(_, r)| *r)
+            .expect("dashboard tab rect");
+        app.handle_mouse(mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            dash_rect.x + 1,
+            dash_rect.y,
+        ));
         assert_eq!(app.view, AppView::Dashboard);
-        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 15, 0));
+        let hist_rect = app
+            .tab_rects
+            .iter()
+            .find(|(v, _)| *v == AppView::History)
+            .map(|(_, r)| *r)
+            .expect("history tab rect");
+        app.handle_mouse(mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            hist_rect.x + 1,
+            hist_rect.y,
+        ));
+        assert_eq!(app.view, AppView::History);
+        let setup_rect = app
+            .tab_rects
+            .iter()
+            .find(|(v, _)| *v == AppView::Runner)
+            .map(|(_, r)| *r)
+            .expect("setup tab rect");
+        app.handle_mouse(mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            setup_rect.x + 1,
+            setup_rect.y,
+        ));
         assert_eq!(app.view, AppView::Runner);
+    }
+
+    #[test]
+    fn palette_mouse_click_quit_propagates() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = App::new(Config::default());
+        app.handle_key(ctrl('p'));
+        assert!(app.dialogs.top_is_palette());
+        render_once(&mut app);
+        // Quit is the first entry in COMMANDS, so row_rects[0].
+        let row = app.dialogs.top_ref().expect("palette open").row_rects[0];
+        let should_quit = app.handle_mouse(mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 1,
+            row.y,
+        ));
+        assert!(
+            should_quit,
+            "clicking Quit in Command Palette must propagate quit=true"
+        );
+    }
+
+    #[test]
+    fn esc_dismisses_status_msg_before_quitting() {
+        let mut app = App::new(Config::default());
+        app.status_msg = Some("cannot start: bad url".to_string());
+        assert!(!app.handle_key(key(KeyCode::Esc)));
+        assert!(app.status_msg.is_none());
+        assert!(app.handle_key(key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn f1_opens_quick_guide_from_setup_view() {
+        let mut app = App::new(Config::default());
+        assert_eq!(app.view, AppView::Runner);
+        assert!(!app.handle_key(key(KeyCode::F(1))));
+        assert!(app.dialogs.is_open());
+        assert_eq!(
+            app.dialogs.top_ref().map(|d| d.kind()),
+            Some(DialogKind::Help)
+        );
     }
 
     #[test]
@@ -1159,11 +1307,15 @@ mod tests {
         assert!(text.contains("MEASUREMENT VALID"), "validity visible");
         assert!(text.contains("Esc/Ctrl+C/Ctrl+Q"), "quit hint visible");
 
-        app.dash_view.stats.dropped_scheduled = 3;
+        app.dash_view.stats = StatsSnapshot {
+            dropped_scheduled: 3,
+            measurement_valid: false,
+            ..StatsSnapshot::default()
+        };
         let text = render_text(&mut app);
         assert!(
             text.contains("MEASUREMENT INVALID"),
-            "shed state is a text label, not colour alone"
+            "invalid state is a text label read from stats.measurement_valid"
         );
     }
 
