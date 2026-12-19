@@ -289,29 +289,26 @@ fn a_three_mb_file_of_hundred_byte_lines_loads_and_serves() {
         .expect("random_line must serve a line from the loaded file");
     assert_eq!(rendered.len(), 99, "random_line served: {rendered:?}");
     assert!(
-        lines.iter().any(|l| l == &rendered),
+        lines.iter().any(|l| l == rendered),
         "the served line must come from the file: {rendered:?}"
     );
 }
 
-// SCENE:   operator points random_line at a file of 2M one-char lines
+// SCENE:   operator points random_line at a file of 8M one-char lines
 // SEAM:    FileCache::get_lines (public)
 // ASSERTS: the load is still refused with the aggregate byte-limit reason:
-//          2M lines honestly charge ~130 MB against the 64 MiB cap.
-//          Negative control for B1: widening admission for long lines must
-//          not admit many-short-lines files.
-// MUTANT:  admit on payload bytes alone (4 MB < cap); get_lines succeeds
-//          and retains ~130 MB of String overhead (B1 negative control)
+//          8M compact lines honestly charge ~72 MB (1 B payload + 8 B offset
+//          per line) against the 64 MiB cap.
 #[test]
 fn many_one_char_lines_over_the_honest_charge_are_still_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("many-short-lines.txt");
-    std::fs::write(&path, "a\n".repeat(2_000_000)).expect("write fixture");
+    std::fs::write(&path, "a\n".repeat(8_000_000)).expect("write fixture");
 
     let cache = FileCache::new();
     let err = cache
         .get_lines(path_str(&path))
-        .expect_err("2M one-char lines honestly charge ~130 MB and must be refused");
+        .expect_err("8M compact one-char lines honestly charge ~72 MB and must be refused");
     assert!(
         err.to_string().contains("byte limit"),
         "the refusal must name the aggregate byte bound: {err}"
@@ -333,7 +330,7 @@ fn clear_empties_the_cache_so_the_next_load_reads_disk() {
 
     let cache = FileCache::new();
     let first = cache.get_lines(path_str(&path)).expect("first load");
-    assert_eq!(first.as_slice(), ["old-line".to_string()]);
+    assert_eq!(first.to_vec(), ["old-line".to_string()]);
     let first_raw = cache.get_raw(path_str(&path)).expect("raw load");
     assert_eq!(&*first_raw, "old-line\n");
 
@@ -344,7 +341,7 @@ fn clear_empties_the_cache_so_the_next_load_reads_disk() {
         .get_lines(path_str(&path))
         .expect("reload after clear");
     assert_eq!(
-        second.as_slice(),
+        second.to_vec(),
         ["new-line".to_string()],
         "clear must drop the cached lines entry"
     );
@@ -383,7 +380,7 @@ fn concurrent_clear_and_load_never_serves_wrong_content() {
                         .get_lines(&path_string)
                         .expect("load under concurrent clear must succeed");
                     assert_eq!(
-                        lines.as_slice(),
+                        lines.to_vec(),
                         ["alpha".to_string(), "beta".to_string()],
                         "a load must never serve torn or wrong content"
                     );
@@ -397,7 +394,7 @@ fn concurrent_clear_and_load_never_serves_wrong_content() {
     std::fs::write(&path, "gamma\n").expect("rewrite fixture");
     let lines = cache.get_lines(path_str(&path)).expect("load after hammer");
     assert_eq!(
-        lines.as_slice(),
+        lines.to_vec(),
         ["gamma".to_string()],
         "the final clear must empty the cache even after concurrent use"
     );
@@ -614,7 +611,7 @@ fn a_single_line_over_the_remaining_budget_is_refused_before_eof() {
     let lines = cache
         .get_lines(path_str(&small))
         .expect("control: a small single line must load");
-    assert_eq!(lines.as_slice(), ["one-line-value".to_string()]);
+    assert_eq!(lines.to_vec(), ["one-line-value".to_string()]);
 
     // Leave ~4 MiB of the one 64 MiB aggregate budget.
     let prefill = sparse_file(dir.path(), "prefill.bin", 60 * MIB);

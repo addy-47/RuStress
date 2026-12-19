@@ -7,8 +7,8 @@ use crate::core::constants::{
     DEFAULT_POOL_IDLE_TIMEOUT_SECS, DEFAULT_POOL_MAX_IDLE_PER_HOST, DEFAULT_TARGET_RPS,
     DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_CONCURRENCY, MAX_ALLOWED_RPS, MAX_ALLOWED_USERS,
     MAX_CPU_SECS_LIMIT, MAX_CPUS_LIMIT, MAX_DURATION_SECS, MAX_IDLE_CONNS_PER_HOST,
-    MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_HEADERS, MAX_REQUEST_TIMEOUT_SECS, MAX_RSS_MB_LIMIT,
-    MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
+    MAX_POOL_IDLE_TIMEOUT_SECS, MAX_RAMP_STAGES, MAX_REQUEST_HEADERS, MAX_REQUEST_TIMEOUT_SECS,
+    MAX_RSS_MB_LIMIT, MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
 };
 use crate::core::error::ConfigError;
 
@@ -21,6 +21,16 @@ pub enum Mode {
     Rps,
     /// Closed loop — fixed number of virtual users looping.
     Users,
+}
+
+/// One stage in a multi-stage ramp profile (`--stage <dur>:<target>`).
+///
+/// The load generator linearly interpolates from the previous stage's target
+/// (starting at 0 for the first stage) to `target` over `duration_secs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage {
+    pub duration_secs: u64,
+    pub target: u32,
 }
 
 /// Native OS sandbox enforcement mode (ADR-0001).
@@ -149,6 +159,11 @@ pub struct Config {
     /// Native OS sandbox mode (`auto`, `strict`, or `off`).
     #[serde(default)]
     pub sandbox: SandboxMode,
+
+    /// Multi-stage ramp profile (`--stage <dur>:<target>`). When non-empty,
+    /// overrides `ramp_up_secs` + `steady_dur_secs` + `ramp_down_secs`.
+    #[serde(default)]
+    pub stages: Vec<Stage>,
 }
 
 impl Default for Config {
@@ -178,6 +193,7 @@ impl Default for Config {
             max_cpu_secs: 0,
             cpus: 0,
             sandbox: SandboxMode::default(),
+            stages: Vec::new(),
         }
     }
 }
@@ -185,6 +201,14 @@ impl Default for Config {
 impl Config {
     /// Total test duration.
     pub fn total_duration(&self) -> Duration {
+        if !self.stages.is_empty() {
+            let secs = self
+                .stages
+                .iter()
+                .map(|s| s.duration_secs)
+                .fold(0u64, u64::saturating_add);
+            return Duration::from_secs(secs);
+        }
         Duration::from_secs(
             self.ramp_up_secs
                 .saturating_add(self.steady_dur_secs)
@@ -217,8 +241,44 @@ impl Config {
             ));
         }
 
-        if self.steady_dur_secs == 0 {
+        if self.steady_dur_secs == 0 && self.stages.is_empty() {
             errors.push("steady_dur_secs must be greater than 0".into());
+        }
+        if !self.stages.is_empty() && self.mode == Mode::Users {
+            errors.push("stages are currently supported only in open-loop (RPS) mode".into());
+        }
+        if self.stages.len() > MAX_RAMP_STAGES {
+            errors.push(format!(
+                "stages must contain at most {MAX_RAMP_STAGES} entries (got {})",
+                self.stages.len()
+            ));
+        }
+        for (i, stage) in self.stages.iter().enumerate() {
+            if stage.duration_secs == 0 {
+                errors.push(format!(
+                    "stage {} duration_secs must be greater than 0",
+                    i + 1
+                ));
+            }
+            if stage.duration_secs > MAX_DURATION_SECS {
+                errors.push(format!(
+                    "stage {} duration_secs must be at most {MAX_DURATION_SECS} (got {})",
+                    i + 1,
+                    stage.duration_secs
+                ));
+            }
+            let max_target = if self.mode == Mode::Users {
+                MAX_ALLOWED_USERS
+            } else {
+                MAX_ALLOWED_RPS
+            };
+            if stage.target > max_target {
+                errors.push(format!(
+                    "stage {} target must be at most {max_target} (got {})",
+                    i + 1,
+                    stage.target
+                ));
+            }
         }
         if self.steady_dur_secs > MAX_DURATION_SECS {
             errors.push(format!(
@@ -240,9 +300,15 @@ impl Config {
         }
         let total_duration_secs = self.total_duration().as_secs();
         if total_duration_secs > MAX_DURATION_SECS {
-            errors.push(format!(
-                "total duration (ramp_up_secs + steady_dur_secs + ramp_down_secs) must be at most {MAX_DURATION_SECS} secs (got {total_duration_secs})"
-            ));
+            if !self.stages.is_empty() {
+                errors.push(format!(
+                    "total stage duration must be at most {MAX_DURATION_SECS} secs (got {total_duration_secs})"
+                ));
+            } else {
+                errors.push(format!(
+                    "total duration (ramp_up_secs + steady_dur_secs + ramp_down_secs) must be at most {MAX_DURATION_SECS} secs (got {total_duration_secs})"
+                ));
+            }
         }
 
         // A zero-permit semaphore deadlocks the engine: every request blocks
@@ -864,6 +930,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.total_duration(), Duration::from_secs(u64::MAX));
+    }
+
+    #[test]
+    fn stages_are_rejected_in_users_mode() {
+        let cfg = Config {
+            url: "http://localhost:8080".into(),
+            mode: Mode::Users,
+            stages: vec![Stage {
+                duration_secs: 10,
+                target: 5,
+            }],
+            ..Default::default()
+        };
+        let errors = cfg
+            .validate()
+            .expect_err("stages must be rejected in closed-loop Users mode")
+            .messages()
+            .to_vec();
+        assert!(
+            errors.iter().any(|e| e.contains("stages")),
+            "expected stages error: {errors:?}"
+        );
     }
 
     #[test]

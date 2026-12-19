@@ -59,19 +59,14 @@ pub const MAX_TEMPLATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// one maximum-size file, or many small ones. Consumed by the template cache
 /// (ticket 04).
 ///
-/// The charge is computed while a file streams, line by line.
-/// Each kept line charges `2 * size_of::<String>() + 16 + len.max(24)`:
-/// one `size_of::<String>()` for the `Vec` slot, one for the `String`
-/// header, 16 bytes of overallocation headroom, and the payload rounded
-/// up to a 24-byte malloc-chunk minimum on top of its length.
-/// The load aborts as soon as the running charge would exceed the
-/// remaining budget. Nothing from that load is then retained.
-/// A one-character line charges 88 bytes (2*24 + 16 + 24), so the cap
-/// admits at most ~762k such lines. A 100-byte line charges 164 bytes,
-/// so 3 MiB of payload in 100-byte lines (~30k lines) charges ~4.9 MB
-/// and passes comfortably.
-/// A 64 MiB file of one-character lines crosses this cap long before
-/// the whole file is read.
+/// The charge is computed while a file streams, line by line, against the
+/// compact `CachedLines` layout (`Arc<str>` + `Box<[usize]>` offset table).
+/// Each kept line charges `len + size_of::<usize>()`: its contiguous UTF-8
+/// bytes plus one offset slot (8 bytes on 64-bit). The load aborts as soon as
+/// the running charge would exceed the remaining budget. Nothing from that
+/// load is then retained.
+/// A one-character line charges 9 bytes (1 + 8), so 2M such lines fit in
+/// ~18 MB while 8M such lines (~72 MB) exceed the 64 MiB cap and are refused.
 pub const MAX_TEMPLATE_CACHE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum distinct compiled templates retained in a registry.
@@ -303,6 +298,9 @@ pub const MAX_CPU_SECS_LIMIT: u64 = MAX_DURATION_SECS;
 
 /// Highest accepted value for `cpus` (Tokio worker / quota cap). Zero = auto.
 pub const MAX_CPUS_LIMIT: u32 = 4_096;
+
+/// Maximum number of stages in a multi-stage ramp profile (`--stage`).
+pub const MAX_RAMP_STAGES: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Local history store limits (ADR-0009)

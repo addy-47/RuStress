@@ -1,11 +1,20 @@
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
 use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
-/// Write the full result set to a pretty-printed JSON file.
+/// Stream the full result set to a pretty-printed JSON file without building
+/// a giant intermediate `String` in memory.
 pub fn export_json(results: &[ExperimentResult], path: &str) -> Result<(), ExportError> {
-    let json =
-        serde_json::to_string_pretty(results).map_err(|e| ExportError::Json(e.to_string()))?;
-    std::fs::write(path, json.as_bytes()).map_err(|source| ExportError::Io {
+    let file = File::create(path).map_err(|source| ExportError::Io {
+        path: path.to_string(),
+        source,
+    })?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, results)
+        .map_err(|e| ExportError::Json(e.to_string()))?;
+    writer.flush().map_err(|source| ExportError::Io {
         path: path.to_string(),
         source,
     })?;

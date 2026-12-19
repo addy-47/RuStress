@@ -53,7 +53,8 @@ pub fn build_client(cfg: &Config) -> Result<Client, RunnerError> {
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(10)))
         .gzip(true)
-        .brotli(true);
+        .brotli(true)
+        .zstd(true);
 
     if cfg.insecure {
         builder = builder.danger_accept_invalid_certs(true);

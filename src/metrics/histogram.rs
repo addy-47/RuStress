@@ -59,6 +59,19 @@ pub struct LatencyHistogram {
     merge_scratch: Mutex<Histogram<u64>>,
 }
 
+/// Batch snapshot of a histogram in milliseconds, built from one merge pass.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HistogramSnapshotMs {
+    pub(crate) min_ms: f64,
+    pub(crate) p50_ms: f64,
+    pub(crate) p90_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) p999_ms: f64,
+    pub(crate) max_ms: f64,
+    pub(crate) mean_ms: f64,
+}
+
 impl LatencyHistogram {
     /// Create a new HDR histogram with the standard range.
     pub fn new() -> Self {
@@ -125,26 +138,24 @@ impl LatencyHistogram {
         self.merged().value_at_quantile(quantile)
     }
 
-    /// Read p50, p90, p95, p99, max, and mean (ms) from one merged image.
-    ///
-    /// This is the batch read: one merge serves every percentile, so the
-    /// figures are mutually consistent. Per-percentile `PercentileExt`
-    /// calls each pay a full merge and can be torn across calls (see
-    /// [`Self::value_at_quantile`]).
-    pub(crate) fn snapshot_percentiles_ms(&self) -> (f64, f64, f64, f64, f64, f64) {
-        // Reuse the scratch histogram instead of allocating a fresh one.
-        // The scratch lock is held while shards merge under their locks,
-        // one at a time, and is released when the tuple is built.
+    /// Read min, p50, p90, p95, p99, p99.9, max, and mean (ms) from one merged
+    /// image, reusing `merge_scratch` so snapshot ticks stay allocation-free.
+    pub(crate) fn snapshot_stats_ms(&self) -> HistogramSnapshotMs {
         let mut scratch = self.merge_scratch.lock();
         self.merge_into(&mut scratch);
-        (
-            scratch.value_at_quantile(0.50) as f64 / 1000.0,
-            scratch.value_at_quantile(0.90) as f64 / 1000.0,
-            scratch.value_at_quantile(0.95) as f64 / 1000.0,
-            scratch.value_at_quantile(0.99) as f64 / 1000.0,
-            scratch.max() as f64 / 1000.0,
-            scratch.mean() / 1000.0,
-        )
+        if scratch.is_empty() {
+            return HistogramSnapshotMs::default();
+        }
+        HistogramSnapshotMs {
+            min_ms: scratch.min() as f64 / 1000.0,
+            p50_ms: scratch.value_at_quantile(0.50) as f64 / 1000.0,
+            p90_ms: scratch.value_at_quantile(0.90) as f64 / 1000.0,
+            p95_ms: scratch.value_at_quantile(0.95) as f64 / 1000.0,
+            p99_ms: scratch.value_at_quantile(0.99) as f64 / 1000.0,
+            p999_ms: scratch.value_at_quantile(0.999) as f64 / 1000.0,
+            max_ms: scratch.max() as f64 / 1000.0,
+            mean_ms: scratch.mean() / 1000.0,
+        }
     }
 
     /// Get the mean value in microseconds.

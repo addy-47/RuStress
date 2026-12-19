@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::runner::engine::LoadEngine;
-use crate::runner::ramp::current_rps;
+use crate::runner::ramp::{current_rps, in_ramp};
 
 /// How far the open-loop schedule may lag before it resynchronises.
 ///
@@ -149,7 +149,7 @@ impl LoadEngine {
             self.absorb_schedule_slip(&mut next_request_time, period, end_time);
             self.dispatch_due_requests(&mut next_request_time, period, &cancel, end_time)
                 .await;
-            let slice = if self.in_ramp(start.elapsed()) {
+            let slice = if in_ramp(&self.cfg, start.elapsed()) {
                 RAMP_SLEEP_SLICE
             } else {
                 Duration::ZERO
@@ -158,17 +158,6 @@ impl LoadEngine {
         }
 
         self.await_drain().await;
-    }
-
-    /// Whether `elapsed` falls in the ramp-up or ramp-down phase, where the
-    /// target rate still changes with time and sleeps must stay sliced.
-    fn in_ramp(&self, elapsed: Duration) -> bool {
-        let ramp_up = Duration::from_secs(self.cfg.ramp_up_secs);
-        if self.cfg.ramp_up_secs > 0 && elapsed < ramp_up {
-            return true;
-        }
-        let steady_end = ramp_up.saturating_add(Duration::from_secs(self.cfg.steady_dur_secs));
-        self.cfg.ramp_down_secs > 0 && elapsed >= steady_end && elapsed < self.cfg.total_duration()
     }
 
     /// Resynchronise the schedule after the generator falls behind.

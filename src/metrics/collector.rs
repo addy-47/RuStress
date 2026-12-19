@@ -30,8 +30,9 @@ pub(crate) struct StatsCollector {
     dropped_results: AtomicU64,
     rss_breach_mb: AtomicU64,
 
-    // Histograms — mutex-protected.
+    // Histograms — sharded with reused merge scratch buffers.
     service_time: LatencyHistogram,
+    latency: LatencyHistogram,
 
     // HTTP status counts — lock-free array for 100..=599 (index = code - 100),
     // so the common case takes no lock at all. Codes outside that range
@@ -72,6 +73,7 @@ impl StatsCollector {
             dropped_results: AtomicU64::new(0),
             rss_breach_mb: AtomicU64::new(0),
             service_time: LatencyHistogram::new(),
+            latency: LatencyHistogram::new(),
             http_status_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             other_status_codes: Mutex::new(IndexMap::new()),
             error_counts: Mutex::new(IndexMap::new()),
@@ -104,9 +106,10 @@ impl StatsCollector {
         self.total_queue_wait_micros
             .fetch_add(result.queue_wait.as_micros() as u64, Ordering::Relaxed);
 
-        // Histograms — single lock each.
+        // Histograms — sharded, one shard lock each.
         self.service_time
             .record(result.service_time.as_micros() as u64);
+        self.latency.record(result.latency.as_micros() as u64);
 
         // Maps.
         //
@@ -171,9 +174,9 @@ impl StatsCollector {
         self.inflight.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Release one admitted request.
-    pub(crate) fn dec_inflight(&self) {
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
+    /// Release one admitted request and return the remaining in-flight count.
+    pub(crate) fn dec_inflight(&self) -> i64 {
+        self.inflight.fetch_sub(1, Ordering::SeqCst) - 1
     }
 
     /// Current in-flight count.
@@ -212,14 +215,8 @@ impl StatsCollector {
 
     /// Get a snapshot of current stats for the TUI.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
-        let (
-            p50_service_ms,
-            p90_service_ms,
-            p95_service_ms,
-            p99_service_ms,
-            max_service_ms,
-            mean_service_ms,
-        ) = self.service_time.snapshot_percentiles_ms();
+        let svc = self.service_time.snapshot_stats_ms();
+        let lat = self.latency.snapshot_stats_ms();
         let dropped_scheduled = self.dropped_scheduled.load(Ordering::Relaxed);
         let rss_breach_mb = self.rss_breach_mb();
         StatsSnapshot {
@@ -228,12 +225,22 @@ impl StatsCollector {
             fail: self.fail.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
             inflight: self.inflight.load(Ordering::SeqCst),
-            p50_service_ms,
-            p90_service_ms,
-            p95_service_ms,
-            p99_service_ms,
-            max_service_ms,
-            mean_service_ms,
+            min_service_ms: svc.min_ms,
+            p50_service_ms: svc.p50_ms,
+            p90_service_ms: svc.p90_ms,
+            p95_service_ms: svc.p95_ms,
+            p99_service_ms: svc.p99_ms,
+            p999_service_ms: svc.p999_ms,
+            max_service_ms: svc.max_ms,
+            mean_service_ms: svc.mean_ms,
+            min_latency_ms: lat.min_ms,
+            p50_latency_ms: lat.p50_ms,
+            p90_latency_ms: lat.p90_ms,
+            p95_latency_ms: lat.p95_ms,
+            p99_latency_ms: lat.p99_ms,
+            p999_latency_ms: lat.p999_ms,
+            max_latency_ms: lat.max_ms,
+            mean_latency_ms: lat.mean_ms,
             avg_queue_wait_ms: self.avg_queue_wait_ms(),
             dropped_scheduled,
             dropped_results: self.dropped_results.load(Ordering::Relaxed),

@@ -63,12 +63,20 @@ pub async fn run_headless(
         } else {
             eprintln!("  Users:        {}", cfg.num_users);
         }
-        eprintln!("  Duration:     {}s", cfg.steady_dur_secs);
-        if cfg.ramp_up_secs > 0 {
-            eprintln!("  Ramp Up:      {}s", cfg.ramp_up_secs);
-        }
-        if cfg.ramp_down_secs > 0 {
-            eprintln!("  Ramp Down:    {}s", cfg.ramp_down_secs);
+        if !cfg.stages.is_empty() {
+            eprintln!(
+                "  Stages:       {} ({}s total)",
+                cfg.stages.len(),
+                cfg.total_duration().as_secs()
+            );
+        } else {
+            eprintln!("  Duration:     {}s", cfg.steady_dur_secs);
+            if cfg.ramp_up_secs > 0 {
+                eprintln!("  Ramp Up:      {}s", cfg.ramp_up_secs);
+            }
+            if cfg.ramp_down_secs > 0 {
+                eprintln!("  Ramp Down:    {}s", cfg.ramp_down_secs);
+            }
         }
         eprintln!();
     }
@@ -232,8 +240,9 @@ pub async fn run_headless(
 
     let threshold_results = evaluate_thresholds(thresholds, &final_snap, elapsed_secs);
 
-    // Only materialise the retention ring when an export actually needs it.
-    let exported_results = cfg.out_prefix.as_ref().map(|_| stats.get_results());
+    // Only materialise (and drain, without cloning) the retention ring when an
+    // export actually needs it.
+    let exported_results = cfg.out_prefix.as_ref().map(|_| stats.take_results());
     let retained_len = exported_results.as_ref().map_or(0, Vec::len);
 
     if json_output {

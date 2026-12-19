@@ -63,6 +63,13 @@ impl ResultLog {
         self.inner.lock().buf.iter().cloned().collect()
     }
 
+    /// Drain and return the retained results, oldest first, without cloning.
+    pub fn drain_vec(&self) -> Vec<ExperimentResult> {
+        let mut inner = self.inner.lock();
+        inner.total_pushed = 0;
+        inner.buf.drain(..).collect()
+    }
+
     /// Number of results currently retained.
     pub fn len(&self) -> usize {
         self.inner.lock().buf.len()

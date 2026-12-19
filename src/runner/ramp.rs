@@ -1,12 +1,20 @@
+use std::time::Duration;
+
 use crate::core::config::Config;
 
 /// Calculate the current target RPS at a given elapsed time.
 ///
-/// Implements a linear ramp profile:
-/// - Ramp-up: linearly increases from 0 to target_rps
-/// - Steady state: constant target_rps
-/// - Ramp-down: linearly decreases from target_rps to 0
+/// When `cfg.stages` is non-empty, linearly interpolates from the previous
+/// stage's target (starting at `0.0` at `t = 0`) to each stage's `target`
+/// over its `duration_secs`. Otherwise uses the classic linear ramp profile:
+/// - Ramp-up: linearly increases from 0 to `target_rps`
+/// - Steady state: constant `target_rps`
+/// - Ramp-down: linearly decreases from `target_rps` to 0
 pub fn current_rps(cfg: &Config, elapsed_secs: f64) -> f64 {
+    if !cfg.stages.is_empty() {
+        return stages_rps(&cfg.stages, elapsed_secs);
+    }
+
     let total_ramp_secs = cfg.ramp_up_secs as f64;
 
     // Ramp-up phase
@@ -40,6 +48,56 @@ pub fn current_rps(cfg: &Config, elapsed_secs: f64) -> f64 {
 
     // After test duration
     0.0
+}
+
+/// Pure multi-stage ramp evaluator (`target_at(elapsed) -> f64`).
+fn stages_rps(stages: &[crate::core::config::Stage], elapsed_secs: f64) -> f64 {
+    if elapsed_secs < 0.0 {
+        return 0.0;
+    }
+    let mut cursor = 0.0_f64;
+    let mut prev_target = 0.0_f64;
+    for stage in stages {
+        let dur = stage.duration_secs as f64;
+        let next_target = stage.target as f64;
+        let end = cursor + dur;
+        if elapsed_secs < end {
+            if dur <= 0.0 {
+                return next_target;
+            }
+            let frac = ((elapsed_secs - cursor) / dur).clamp(0.0, 1.0);
+            return prev_target + (next_target - prev_target) * frac;
+        }
+        cursor = end;
+        prev_target = next_target;
+    }
+    0.0
+}
+
+/// Whether `elapsed` falls in a time-varying ramp phase where scheduler sleeps
+/// must stay sliced (≤ 50 ms) to track the changing target rate. Flat plateau
+/// stages (`prev_target == next_target`) return `false`.
+pub fn in_ramp(cfg: &Config, elapsed: Duration) -> bool {
+    if !cfg.stages.is_empty() {
+        let elapsed_secs = elapsed.as_secs_f64();
+        let mut cursor = 0.0_f64;
+        let mut prev_target = 0u32;
+        for stage in &cfg.stages {
+            let end = cursor + stage.duration_secs as f64;
+            if elapsed_secs < end {
+                return prev_target != stage.target;
+            }
+            cursor = end;
+            prev_target = stage.target;
+        }
+        return false;
+    }
+    let ramp_up = Duration::from_secs(cfg.ramp_up_secs);
+    if cfg.ramp_up_secs > 0 && elapsed < ramp_up {
+        return true;
+    }
+    let steady_end = ramp_up.saturating_add(Duration::from_secs(cfg.steady_dur_secs));
+    cfg.ramp_down_secs > 0 && elapsed >= steady_end && elapsed < cfg.total_duration()
 }
 
 #[cfg(test)]
@@ -162,5 +220,39 @@ mod tests {
         assert!((current_rps(&c, 10.0) - 100.0).abs() < 0.1);
         assert!((current_rps(&c, 15.0) - 50.0).abs() < 0.1);
         assert_eq!(current_rps(&c, 20.0), 0.0);
+    }
+
+    #[test]
+    fn multi_stage_profile_interpolates_between_targets() {
+        use crate::core::config::Stage;
+        let c = Config {
+            url: "http://localhost".into(),
+            stages: vec![
+                Stage {
+                    duration_secs: 10,
+                    target: 100,
+                },
+                Stage {
+                    duration_secs: 20,
+                    target: 100,
+                },
+                Stage {
+                    duration_secs: 10,
+                    target: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(c.total_duration(), Duration::from_secs(40));
+        assert!((current_rps(&c, 0.0) - 0.0).abs() < 0.01);
+        assert!((current_rps(&c, 5.0) - 50.0).abs() < 0.01);
+        assert!((current_rps(&c, 10.0) - 100.0).abs() < 0.01);
+        assert!((current_rps(&c, 20.0) - 100.0).abs() < 0.01);
+        assert!((current_rps(&c, 35.0) - 50.0).abs() < 0.01);
+        assert_eq!(current_rps(&c, 40.0), 0.0);
+        assert!(in_ramp(&c, Duration::from_secs(5)));
+        assert!(!in_ramp(&c, Duration::from_secs(15)));
+        assert!(in_ramp(&c, Duration::from_secs(35)));
+        assert!(!in_ramp(&c, Duration::from_secs(40)));
     }
 }

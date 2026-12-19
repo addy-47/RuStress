@@ -20,6 +20,7 @@ pub fn build_summary_value(
         "total_fail": snap.fail,
         "bytes": snap.bytes,
         "mean_service_ms": snap.mean_service_ms,
+        "mean_latency_ms": snap.mean_latency_ms,
         "avg_queue_wait_ms": snap.avg_queue_wait_ms,
         "status_codes": snap.status_codes,
         "error_counts": snap.error_counts,
@@ -27,11 +28,20 @@ pub fn build_summary_value(
         "results_retained": results_len,
         "results_evicted_from_ring": snap.dropped_results,
         "measurement_valid": snap.measurement_valid,
+        "min_us": (snap.min_service_ms * 1000.0) as u64,
         "p50_us": (snap.p50_service_ms * 1000.0) as u64,
         "p90_us": (snap.p90_service_ms * 1000.0) as u64,
         "p95_us": (snap.p95_service_ms * 1000.0) as u64,
         "p99_us": (snap.p99_service_ms * 1000.0) as u64,
+        "p999_us": (snap.p999_service_ms * 1000.0) as u64,
         "max_us": (snap.max_service_ms * 1000.0) as u64,
+        "min_latency_us": (snap.min_latency_ms * 1000.0) as u64,
+        "p50_latency_us": (snap.p50_latency_ms * 1000.0) as u64,
+        "p90_latency_us": (snap.p90_latency_ms * 1000.0) as u64,
+        "p95_latency_us": (snap.p95_latency_ms * 1000.0) as u64,
+        "p99_latency_us": (snap.p99_latency_ms * 1000.0) as u64,
+        "p999_latency_us": (snap.p999_latency_ms * 1000.0) as u64,
+        "max_latency_us": (snap.max_latency_ms * 1000.0) as u64,
     });
     if let Some(obj) = summary.as_object_mut() {
         if let Some(mb) = snap.rss_breach_mb {

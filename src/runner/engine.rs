@@ -13,9 +13,6 @@ use crate::runner::request::PreparedRequest;
 use crate::runner::stats::{InflightGuard, RunStats};
 use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
-/// Interval used while waiting for in-flight work to drain.
-const DRAIN_POLL_INTERVAL_MS: u64 = 20;
-
 /// Shared context for static open-loop requests: a stable non-empty
 /// thread name for reports, initialized once and lent by reference —
 /// no per-request clone, hence no per-request allocation. Templated
@@ -354,20 +351,24 @@ impl LoadEngine {
 
     /// Wait for all in-flight requests to finish after the schedule ends.
     ///
-    /// The grace period is a backstop: requests now observe cancellation and
-    /// release their drain permit promptly. It exists so no future execution
-    /// path can hold terminal teardown hostage to a hung task.
+    /// Uses a `tokio::sync::Notify` drain barrier so completion wakes
+    /// immediately without polling latency. The grace period is a backstop so
+    /// no future execution path can hold terminal teardown hostage.
     pub(crate) async fn await_drain(&self) {
-        let started = Instant::now();
-        while self.stats.inflight_count() > 0 {
-            if started.elapsed() >= Duration::from_secs(DRAIN_GRACE_SECS) {
-                tracing::warn!(
-                    outstanding = self.stats.inflight_count(),
-                    "drain grace period expired; abandoning outstanding requests"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await;
+        if self.stats.inflight_count() == 0 {
+            return;
+        }
+        if tokio::time::timeout(
+            Duration::from_secs(DRAIN_GRACE_SECS),
+            self.stats.wait_drained(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                outstanding = self.stats.inflight_count(),
+                "drain grace period expired; abandoning outstanding requests"
+            );
         }
     }
 }

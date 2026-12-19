@@ -88,16 +88,29 @@ pub async fn execute_http(
     // while `error_counts` disagrees with the headline number.
     let success = outcome.error.is_none() && (200..300).contains(&outcome.status);
     let finished = Instant::now();
+    let retain = stats.retains_results();
     stats.record(ExperimentResult {
-        timestamp: chrono::Utc::now(),
+        timestamp: if retain {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::UNIX_EPOCH
+        },
         latency: finished.saturating_duration_since(scheduled),
         service_time: finished.saturating_duration_since(actual_start),
         queue_wait,
         status: outcome.status,
         success,
         bytes: outcome.bytes as i64,
-        user_id: ctx.user_id.clone(),
-        query: prepared.label.clone(),
+        user_id: if retain {
+            ctx.user_id.clone()
+        } else {
+            String::new()
+        },
+        query: if retain {
+            prepared.label.clone()
+        } else {
+            String::new()
+        },
         error: outcome.error,
         response_body: outcome.captured_body,
     });
@@ -119,6 +132,9 @@ pub async fn execute_http(
 async fn read_response(mut response: Response) -> HttpOutcome {
     let status = response.status().as_u16();
     let mut bytes = 0u64;
+    let capture_enabled = status >= 400;
+    // Lazy error-body capture: clean < 400 responses never allocate a 2 KiB
+    // capture buffer or copy chunks into it.
     let mut captured: Vec<u8> = Vec::new();
     let mut truncated = false;
     let mut stream_error = None;
@@ -136,15 +152,17 @@ async fn read_response(mut response: Response) -> HttpOutcome {
                     ));
                     break;
                 }
-                if captured.len() < MAX_CAPTURED_BODY_BYTES {
-                    let room = MAX_CAPTURED_BODY_BYTES - captured.len();
-                    let take = room.min(chunk.len());
-                    captured.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
+                if capture_enabled {
+                    if captured.len() < MAX_CAPTURED_BODY_BYTES {
+                        let room = MAX_CAPTURED_BODY_BYTES - captured.len();
+                        let take = room.min(chunk.len());
+                        captured.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            truncated = true;
+                        }
+                    } else {
                         truncated = true;
                     }
-                } else {
-                    truncated = true;
                 }
             }
             Ok(None) => break,
@@ -158,18 +176,16 @@ async fn read_response(mut response: Response) -> HttpOutcome {
     // at EOF it returns the drained connection to the pool for reuse.
     drop(response);
 
-    // Errors keep their diagnostic body. The capture Vec above still
-    // fills (bounded at the 2 KiB capture cap) for every response; this
-    // gate only skips materialising it into a retained String for a clean
-    // response below 400, whose body the collector ignores anyway.
-    // Retention happens only for an error status or a mid-body stream
-    // failure (which includes the drain cap).
-    let captured_body = if !captured.is_empty() && (status >= 400 || stream_error.is_some()) {
+    let captured_body = if !captured.is_empty() && (capture_enabled || stream_error.is_some()) {
         let mut text = String::from_utf8_lossy(&captured).into_owned();
         if truncated {
             text.push_str(TRUNCATION_MARKER);
         }
         Some(text)
+    } else if stream_error.is_some() {
+        Some(format!(
+            "[body not buffered on status {status}]{TRUNCATION_MARKER}"
+        ))
     } else {
         None
     };

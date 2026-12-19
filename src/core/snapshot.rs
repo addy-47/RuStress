@@ -28,12 +28,35 @@ pub struct StatsSnapshot {
     pub rss_breach_mb: Option<u64>,
 
     /// Pre-calculated service-time percentiles, in milliseconds.
+    #[serde(default)]
+    pub min_service_ms: f64,
     pub p50_service_ms: f64,
     pub p90_service_ms: f64,
     pub p95_service_ms: f64,
     pub p99_service_ms: f64,
+    #[serde(default)]
+    pub p999_service_ms: f64,
     pub max_service_ms: f64,
     pub mean_service_ms: f64,
+
+    /// Pre-calculated end-to-end latency (`queue_wait + service_time`)
+    /// percentiles, in milliseconds.
+    #[serde(default)]
+    pub min_latency_ms: f64,
+    #[serde(default)]
+    pub p50_latency_ms: f64,
+    #[serde(default)]
+    pub p90_latency_ms: f64,
+    #[serde(default)]
+    pub p95_latency_ms: f64,
+    #[serde(default)]
+    pub p99_latency_ms: f64,
+    #[serde(default)]
+    pub p999_latency_ms: f64,
+    #[serde(default)]
+    pub max_latency_ms: f64,
+    #[serde(default)]
+    pub mean_latency_ms: f64,
 
     /// Average queue wait (milliseconds).
     pub avg_queue_wait_ms: f64,
@@ -60,12 +83,22 @@ impl Default for StatsSnapshot {
             dropped_results: 0,
             measurement_valid: true,
             rss_breach_mb: None,
+            min_service_ms: 0.0,
             p50_service_ms: 0.0,
             p90_service_ms: 0.0,
             p95_service_ms: 0.0,
             p99_service_ms: 0.0,
+            p999_service_ms: 0.0,
             max_service_ms: 0.0,
             mean_service_ms: 0.0,
+            min_latency_ms: 0.0,
+            p50_latency_ms: 0.0,
+            p90_latency_ms: 0.0,
+            p95_latency_ms: 0.0,
+            p99_latency_ms: 0.0,
+            p999_latency_ms: 0.0,
+            max_latency_ms: 0.0,
+            mean_latency_ms: 0.0,
             avg_queue_wait_ms: 0.0,
             status_codes: IndexMap::new(),
             error_counts: IndexMap::new(),

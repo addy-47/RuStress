@@ -513,7 +513,7 @@ impl TemplateEngine {
                     ));
                 }
                 let idx = rand::thread_rng().gen_range(0..lines.len());
-                Ok(lines[idx].clone())
+                Ok(lines[idx].to_string())
             },
         );
 

@@ -316,4 +316,13 @@ hits=$(printf '%s\n%s' "$hits" "$hits2" | sed '/^$/d')
 hits=$(grep -rnE 'fs::read_to_string' src/history/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
 [ -z "$hits" ]; check "no unbounded fs::read_to_string in src/history" $? "$hits"
 
+# 17. Tokio Notify::notified() must call .enable() before condition checks
+#     to prevent lost wakeups.
+hits=$(grep -rn '\.notified()' src/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' | while IFS=: read -r f ln rest; do
+  if ! sed -n "$((ln+1)),$((ln+4))p" "$f" | grep -q '\.enable()'; then
+    echo "$f:$ln: $rest"
+  fi
+done)
+[ -z "$hits" ]; check "Notify::notified() calls .enable() before await" $? "$hits"
+
 exit $fail

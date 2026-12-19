@@ -1,3 +1,7 @@
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufWriter;
+
 use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
@@ -17,25 +21,54 @@ const CSV_HEADER: [&str; 10] = [
     "Latency",
 ];
 
-/// Write results to a CSV file, one row per result.
+/// Write results to a CSV file, one row per result, reusing formatting buffers
+/// so exporting 50k rows avoids redundant per-row String allocations.
 pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), ExportError> {
-    let mut wtr = csv::Writer::from_path(path).map_err(|e| ExportError::Csv(e.to_string()))?;
+    let file = File::create(path).map_err(|source| ExportError::Io {
+        path: path.to_string(),
+        source,
+    })?;
+    let mut wtr = csv::Writer::from_writer(BufWriter::new(file));
     wtr.write_record(CSV_HEADER)
         .map_err(|e| ExportError::Csv(e.to_string()))?;
 
+    let mut ts_buf = String::with_capacity(24);
+    let mut elapsed_buf = String::with_capacity(16);
+    let mut status_buf = String::with_capacity(8);
+    let mut bytes_buf = String::with_capacity(16);
+    let mut latency_buf = String::with_capacity(16);
+
     for r in results {
-        let message = r.error.clone().unwrap_or_default();
+        ts_buf.clear();
+        elapsed_buf.clear();
+        status_buf.clear();
+        bytes_buf.clear();
+        latency_buf.clear();
+
+        write!(&mut ts_buf, "{}", r.timestamp.timestamp_millis())
+            .map_err(|e| ExportError::Csv(e.to_string()))?;
+        write!(&mut elapsed_buf, "{}", r.service_time.as_micros())
+            .map_err(|e| ExportError::Csv(e.to_string()))?;
+        write!(&mut status_buf, "{}", r.status).map_err(|e| ExportError::Csv(e.to_string()))?;
+        write!(&mut bytes_buf, "{}", r.bytes.max(0))
+            .map_err(|e| ExportError::Csv(e.to_string()))?;
+        write!(&mut latency_buf, "{}", r.latency.as_micros())
+            .map_err(|e| ExportError::Csv(e.to_string()))?;
+
+        let message = r.error.as_deref().unwrap_or("");
+        let success_str = if r.success { "true" } else { "false" };
+
         wtr.write_record([
-            r.timestamp.timestamp_millis().to_string(),
-            r.service_time.as_micros().to_string(),
-            r.query.clone(),
-            r.status.to_string(),
-            message.clone(),
-            r.user_id.clone(),
-            r.success.to_string(),
+            ts_buf.as_str(),
+            elapsed_buf.as_str(),
+            r.query.as_str(),
+            status_buf.as_str(),
             message,
-            r.bytes.max(0).to_string(),
-            r.latency.as_micros().to_string(),
+            r.user_id.as_str(),
+            success_str,
+            message,
+            bytes_buf.as_str(),
+            latency_buf.as_str(),
         ])
         .map_err(|e| ExportError::Csv(e.to_string()))?;
     }

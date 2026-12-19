@@ -11,7 +11,7 @@ pub mod result;
 pub mod snapshot;
 pub mod threshold;
 
-pub use config::{Config, Mode, SandboxMode};
+pub use config::{Config, Mode, SandboxMode, Stage};
 pub use error::{ConfigError, ExportError, RunnerError, TemplateError};
 pub use result::ExperimentResult;
 pub use snapshot::StatsSnapshot;

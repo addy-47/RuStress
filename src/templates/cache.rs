@@ -2,6 +2,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Index;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,17 +11,78 @@ use crate::core::constants::{
 };
 use crate::core::error::TemplateError;
 
+/// Compact immutable line table backed by a single UTF-8 buffer plus byte offsets.
+///
+/// Compared to `Vec<String>` (~88 B/line minimum on 64-bit), this stores one
+/// contiguous `Arc<str>` allocation plus one `usize` offset per line (~9 B/line
+/// for short lines). Line `i` is `&data[offsets[i]..offsets[i + 1]]`.
+#[derive(Debug, Clone)]
+pub struct CachedLines {
+    data: Arc<str>,
+    offsets: Box<[usize]>,
+}
+
+impl CachedLines {
+    /// Build a compact line table from accumulated UTF-8 bytes and end offsets.
+    fn from_parts(data: String, offsets: Vec<usize>) -> Self {
+        Self {
+            data: Arc::from(data),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    /// Number of retained non-blank lines.
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Whether no lines are stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrow line `index` without allocating.
+    pub fn get(&self, index: usize) -> Option<&str> {
+        let start = *self.offsets.get(index)?;
+        let end = *self.offsets.get(index + 1)?;
+        self.data.get(start..end)
+    }
+
+    /// Iterate over all retained lines without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.offsets
+            .windows(2)
+            .filter_map(|w| self.data.get(w[0]..w[1]))
+    }
+
+    /// Copy all lines into a `Vec<String>` (used by tests and cold callers).
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().map(str::to_owned).collect()
+    }
+
+    /// Honest retained byte charge: payload bytes plus offset-table bytes.
+    fn byte_charge(&self) -> u64 {
+        (self.data.len() as u64).saturating_add(
+            (self.offsets.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
+        )
+    }
+}
+
+impl Index<usize> for CachedLines {
+    type Output = str;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        let start = self.offsets[index];
+        let end = self.offsets[index + 1];
+        &self.data[start..end]
+    }
+}
+
 /// All file-cache state behind one lock, so the shared entry cap and the
 /// shared aggregate byte cap cannot drift apart between the two maps.
-///
-/// `total_bytes` is the honest charge of retained entries only. There is no
-/// reservation: a load streams under `load_lock`, charges each retained
-/// chunk against the remaining budget as it arrives, and is inserted only
-/// after the streamed charge fits, so a completed load is never counted
-/// twice and a failed load charges nothing.
 #[derive(Debug, Default)]
 struct CacheInner {
-    lines: HashMap<String, Arc<Vec<String>>>,
+    lines: HashMap<String, Arc<CachedLines>>,
     raw: HashMap<String, Arc<str>>,
     total_bytes: u64,
 }
@@ -37,9 +99,7 @@ pub struct FileCache {
     inner: RwLock<CacheInner>,
     /// Single-loader serialisation for the miss path: at most one file is
     /// materialised at a time, so N concurrent misses on distinct paths
-    /// cannot multiply the in-flight bytes by N. This lock is separate from
-    /// `inner`, which is never held during file IO; hit reads under `inner`
-    /// stay lock-free of the loader entirely. `clear()` takes this lock too,
+    /// cannot multiply the in-flight bytes by N. `clear()` takes this lock too,
     /// so no load in flight can insert after a clear and resurrect entries.
     load_lock: Mutex<()>,
 }
@@ -50,10 +110,6 @@ impl FileCache {
     }
 
     /// Metadata length of a file, refusing one above the per-file limit.
-    ///
-    /// Runs outside `inner`, before the file is read. The streaming loaders
-    /// re-check the byte count as they read, which closes the gap between
-    /// this check and a file that grows in between.
     fn metadata_len(path: &str) -> Result<u64, TemplateError> {
         let len = fs::metadata(path)
             .map_err(|source| TemplateError::Metadata {
@@ -71,31 +127,14 @@ impl FileCache {
         Ok(len)
     }
 
-    /// Honest retained charge for one kept line:
-    /// `2 * size_of::<String>() + 16 + len.max(24)`.
-    ///
-    /// Each `size_of::<String>()` covers one term: the `Vec<String>` slot
-    /// and the `String` header. The 16 bytes are overallocation headroom
-    /// for the payload buffer, and `len.max(24)` rounds the payload up to
-    /// a 24-byte malloc-chunk minimum. On 64-bit, a one-character line
-    /// charges 88 bytes and a 100-byte line charges 164 bytes — short
-    /// lines cannot hide their per-line overhead behind a tiny payload.
+    /// Honest retained charge for one kept line in [`CachedLines`]:
+    /// `len + size_of::<usize>()` (contiguous UTF-8 bytes + one offset slot).
     fn line_charge_len(len: usize) -> u64 {
-        (2 * std::mem::size_of::<String>() as u64)
-            .saturating_add(16)
-            .saturating_add((len as u64).max(24))
+        (len as u64).saturating_add(std::mem::size_of::<usize>() as u64)
     }
 
     fn line_charge(line: &str) -> u64 {
         Self::line_charge_len(line.len())
-    }
-
-    /// Honest retained charge for a lines entry: `line_charge` per line.
-    fn lines_charge(lines: &[String]) -> u64 {
-        lines
-            .iter()
-            .map(|l| Self::line_charge(l))
-            .fold(0u64, u64::saturating_add)
     }
 
     fn map_io(path: &str) -> impl Fn(io::Error) -> TemplateError + '_ {
@@ -105,10 +144,6 @@ impl FileCache {
         }
     }
 
-    /// Remaining aggregate budget and the shared entry-cap check, taken
-    /// under the read lock. Called on the miss path under `load_lock`
-    /// (which `clear()` also takes), so the snapshot cannot change while
-    /// the caller streams.
     fn remaining_budget(&self, path: &str) -> Result<u64, TemplateError> {
         let inner = self.inner.read();
         let entry_count = inner.lines.len() + inner.raw.len();
@@ -121,29 +156,26 @@ impl FileCache {
         Ok(MAX_TEMPLATE_CACHE_TOTAL_BYTES.saturating_sub(inner.total_bytes))
     }
 
-    /// Finish one streamed line: strip a trailing `\r`, validate UTF-8,
-    /// drop blank lines, and charge the line against `remaining` before it
-    /// is retained. The moment the running charge would exceed the
-    /// remaining budget the load aborts; nothing is retained.
     fn finish_line(
         path: &str,
         current: &mut Vec<u8>,
-        lines: &mut Vec<String>,
+        data: &mut String,
+        offsets: &mut Vec<usize>,
         charge: &mut u64,
         remaining: u64,
     ) -> Result<(), TemplateError> {
         if current.last() == Some(&b'\r') {
             current.pop();
         }
-        let bytes = std::mem::take(current);
-        let line = String::from_utf8(bytes).map_err(|e| TemplateError::Io {
+        let line = std::str::from_utf8(current).map_err(|e| TemplateError::Io {
             path: path.to_string(),
             source: io::Error::new(io::ErrorKind::InvalidData, e),
         })?;
         if line.trim().is_empty() {
+            current.clear();
             return Ok(());
         }
-        let next = charge.saturating_add(Self::line_charge(&line));
+        let next = charge.saturating_add(Self::line_charge(line));
         if next > remaining {
             return Err(TemplateError::CacheByteLimit {
                 cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
@@ -152,28 +184,23 @@ impl FileCache {
             });
         }
         *charge = next;
-        lines.push(line);
+        data.push_str(line);
+        offsets.push(data.len());
+        current.clear();
         Ok(())
     }
 
-    /// Stream a file's lines through a buffered reader, charging each kept
-    /// line as it completes. Reads run outside `inner`; the reader is
-    /// capped at the per-file limit plus one byte, so the current-line
-    /// buffer is bounded by that limit however the file grows mid-read.
-    /// A line's trailing `\n` is dropped, and a trailing `\r` with it.
-    fn load_lines(path: &str, remaining: u64) -> Result<Vec<String>, TemplateError> {
+    /// Stream a file's lines directly into a compact [`CachedLines`] buffer.
+    fn load_lines(path: &str, remaining: u64) -> Result<CachedLines, TemplateError> {
         let file = fs::File::open(path).map_err(Self::map_io(path))?;
         let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
-        let mut lines: Vec<String> = Vec::new();
+        let mut data = String::new();
+        let mut offsets = vec![0usize];
         let mut current: Vec<u8> = Vec::new();
-        // Sticky per-line flag: once the in-progress line contains any
-        // non-whitespace byte it stays charged. Only the newly appended
-        // slice is scanned per chunk (and only while the flag is unset),
-        // so the scan is linear in bytes read; rescanning all of
-        // `current` per fill would be quadratic on a huge line.
         let mut current_has_content = false;
-        let mut charge: u64 = 0;
+        let mut charge: u64 = std::mem::size_of::<usize>() as u64;
         let mut file_bytes: u64 = 0;
+
         loop {
             let consumed = {
                 let buf = reader.fill_buf().map_err(Self::map_io(path))?;
@@ -191,8 +218,14 @@ impl FileCache {
                     let mut start = 0usize;
                     while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
                         current.extend_from_slice(&buf[start..start + rel]);
-                        Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
-                        // The line completed; the next line starts clean.
+                        Self::finish_line(
+                            path,
+                            &mut current,
+                            &mut data,
+                            &mut offsets,
+                            &mut charge,
+                            remaining,
+                        )?;
                         current_has_content = false;
                         start += rel + 1;
                     }
@@ -201,13 +234,6 @@ impl FileCache {
                         current_has_content = true;
                     }
                     current.extend_from_slice(tail);
-                    // Charge the in-progress line per chunk, not only at
-                    // its terminating newline: one huge line would
-                    // otherwise buffer the whole per-file limit before
-                    // any budget check ran. Skip the projection while the
-                    // line so far is all whitespace: `finish_line` drops
-                    // blank lines uncharged, so a whitespace-only line can
-                    // never be retained and must not trip the budget.
                     if current_has_content {
                         let projected = charge.saturating_add(Self::line_charge_len(current.len()));
                         if projected > remaining {
@@ -227,21 +253,24 @@ impl FileCache {
             reader.consume(consumed);
         }
         if !current.is_empty() {
-            Self::finish_line(path, &mut current, &mut lines, &mut charge, remaining)?;
+            Self::finish_line(
+                path,
+                &mut current,
+                &mut data,
+                &mut offsets,
+                &mut charge,
+                remaining,
+            )?;
         }
-        Ok(lines)
+        data.shrink_to_fit();
+        Ok(CachedLines::from_parts(data, offsets))
     }
 
     /// Stream a file's full contents, charging the retained byte length
-    /// chunk by chunk against `remaining`. Same bounding as `load_lines`;
-    /// UTF-8 is validated once at the end, and invalid UTF-8 fails the
-    /// load exactly as `read_to_string` did.
+    /// chunk by chunk against `remaining`.
     fn load_raw(path: &str, remaining: u64, hint_len: u64) -> Result<String, TemplateError> {
         let file = fs::File::open(path).map_err(Self::map_io(path))?;
         let mut reader = BufReader::with_capacity(8192, file.take(MAX_TEMPLATE_FILE_BYTES + 1));
-        // Pre-size to the metadata length (capped by the remaining budget)
-        // so streaming does not grow through repeated copies up to a
-        // second full buffer alongside the retained one.
         let hint = hint_len.min(remaining) as usize;
         let mut content: Vec<u8> = Vec::with_capacity(hint);
         let mut file_bytes: u64 = 0;
@@ -282,16 +311,12 @@ impl FileCache {
         })
     }
 
-    /// Insert under the write lock after a streamed load, re-checking the
-    /// caps against current accounting. Returns the already-cached entry
-    /// when another loader inserted the same path first; in that case this
-    /// load's charge is discarded and never added, so nothing double-counts.
     fn insert_lines(
         &self,
         path: &str,
-        lines: Arc<Vec<String>>,
-    ) -> Result<Arc<Vec<String>>, TemplateError> {
-        let actual = Self::lines_charge(&lines);
+        lines: Arc<CachedLines>,
+    ) -> Result<Arc<CachedLines>, TemplateError> {
+        let actual = lines.byte_charge();
         let mut inner = self.inner.write();
         if let Some(cached) = inner.lines.get(path) {
             return Ok(Arc::clone(cached));
@@ -314,9 +339,6 @@ impl FileCache {
         Ok(content)
     }
 
-    /// Refuse a new entry that would break the shared entry cap or the
-    /// shared aggregate byte cap. Called under the write lock at insert
-    /// time, so the accounting cannot race another insertion.
     fn check_insert(inner: &CacheInner, path: &str, entry_bytes: u64) -> Result<(), TemplateError> {
         let entry_count = inner.lines.len() + inner.raw.len();
         if entry_count >= MAX_CACHED_TEMPLATE_FILES {
@@ -336,7 +358,7 @@ impl FileCache {
     }
 
     /// Get lines from a file, loading from disk on first access.
-    pub fn get_lines(&self, path: &str) -> Result<Arc<Vec<String>>, TemplateError> {
+    pub fn get_lines(&self, path: &str) -> Result<Arc<CachedLines>, TemplateError> {
         {
             let inner = self.inner.read();
             if let Some(lines) = inner.lines.get(path) {
@@ -344,11 +366,8 @@ impl FileCache {
             }
         }
 
-        // Slow path, serialised: at most one miss materialises a file at a
-        // time. `inner` is not held during IO; only `load_lock` is.
         let _load = self.load_lock.lock();
         {
-            // Another loader may have inserted while we waited.
             let inner = self.inner.read();
             if let Some(lines) = inner.lines.get(path) {
                 return Ok(Arc::clone(lines));
@@ -388,12 +407,6 @@ impl FileCache {
     }
 
     /// Clear all cached files.
-    ///
-    /// Takes `load_lock` before the inner write lock (the same order every
-    /// loader takes them). A load in flight therefore finishes its insert
-    /// before the clear runs and is emptied by it; a load that starts after
-    /// the clear reads fresh content. No cleared entry can be resurrected
-    /// by an in-flight load.
     pub fn clear(&self) {
         let _load = self.load_lock.lock();
         let mut inner = self.inner.write();
@@ -461,9 +474,8 @@ mod tests {
         }
     }
 
-    // MUTANT: on a hit return a fresh clone (`lines.clone()` /
-    // `content.to_string().into()`) instead of `Arc::clone`; the `ptr_eq`
-    // assertions below go red.
+    // MUTANT: on a hit return a fresh clone instead of `Arc::clone`; the
+    // `ptr_eq` assertions below go red.
     #[test]
     fn repeated_hits_return_the_same_allocation() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -474,51 +486,37 @@ mod tests {
 
         let first_raw = cache.get_raw(path_str).expect("first raw load");
         let second_raw = cache.get_raw(path_str).expect("cached raw load");
-        assert!(
-            Arc::ptr_eq(&first_raw, &second_raw),
-            "a raw cache hit must return the same allocation, not a clone"
-        );
+        assert!(Arc::ptr_eq(&first_raw, &second_raw));
 
         let first_lines = cache.get_lines(path_str).expect("first lines load");
         let second_lines = cache.get_lines(path_str).expect("cached lines load");
-        assert!(
-            Arc::ptr_eq(&first_lines, &second_lines),
-            "a lines cache hit must return the same allocation, not a clone"
-        );
+        assert!(Arc::ptr_eq(&first_lines, &second_lines));
     }
 
     #[test]
-    fn many_short_lines_whose_honest_charge_exceeds_the_aggregate_cap_are_refused() {
+    fn compact_lines_charge_blocks_excess_short_lines() {
         let dir = tempfile::tempdir().expect("temp dir");
-
-        // 2,000,000 one-character lines: 4 MiB of payload, but an honest
-        // charge of 2 * size_of::<String>() (48) + 16 slack + max(1, 24)
-        // = 88 bytes per line — about 176 MB against a 64 MiB aggregate
-        // cap. A payload-only charge of 2,000,000 bytes would wrongly
-        // admit it.
+        // With compact CachedLines (1 B payload + 8 B offset = 9 B/line on
+        // 64-bit), 8,000,000 one-char lines charge ~72 MB > 64 MiB cap.
         let over_path = dir.path().join("many-short-lines.txt");
-        fs::write(&over_path, "a\n".repeat(2_000_000)).expect("write fixture");
+        fs::write(&over_path, "a\n".repeat(8_000_000)).expect("write fixture");
         let over_cache = FileCache::new();
         let err = over_cache
             .get_lines(over_path.to_str().expect("utf8 path"))
-            .expect_err("the honest charge must break the aggregate cap");
+            .expect_err("the honest compact charge must break the aggregate cap");
         assert!(
             err.to_string().contains("byte limit"),
             "the refusal must name the aggregate byte bound: {err}"
         );
 
-        // Just under the new boundary: 750,000 one-character lines charge
-        // 88 bytes each (66,000,000 bytes honestly), under the
-        // 67,108,864-byte cap (admission ceiling: 67,108,864 / 88 =
-        // ~762,600 lines; 1,000,000 lines at 88 MB is now refused), and
-        // the streamed charge admits them.
-        let under_count = 750_000usize;
-        let under_path = dir.path().join("just-under.txt");
+        // 2,000,000 one-char lines now fit cleanly (~18 MB vs old 176 MB!).
+        let under_count = 2_000_000usize;
+        let under_path = dir.path().join("fits-compact.txt");
         fs::write(&under_path, "a\n".repeat(under_count)).expect("write fixture");
         let under_cache = FileCache::new();
         let lines = under_cache
             .get_lines(under_path.to_str().expect("utf8 path"))
-            .expect("a just-under honest charge must be admitted");
+            .expect("2M compact short lines (~18 MB) must fit inside 64 MiB");
         assert_eq!(lines.len(), under_count);
     }
 
@@ -526,27 +524,20 @@ mod tests {
     fn a_whitespace_only_in_progress_line_is_not_charged_per_chunk() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("blank-then-kept.txt");
-        // 20,000 spaces span several 8 KiB chunks and are eventually
-        // dropped as a blank line, so they must never be charged. The
-        // budget admits exactly the one kept line.
         fs::write(&path, format!("{} \nkept\n", " ".repeat(20_000))).expect("write fixture");
         let lines = FileCache::load_lines(
             path.to_str().expect("utf8 path"),
-            FileCache::line_charge("kept"),
+            FileCache::line_charge("kept") + std::mem::size_of::<usize>() as u64,
         )
         .expect("a whitespace-only line must not trip the per-chunk budget");
-        assert_eq!(lines, vec!["kept".to_string()]);
+        assert_eq!(lines.to_vec(), vec!["kept".to_string()]);
 
-        // Mixed content: a whitespace prefix followed by content flips the
-        // sticky flag, so the line is charged per chunk from then on. The
-        // refusal must fire mid-line (projected charge below the full
-        // line's charge), not only at EOF in `finish_line`.
         let mixed_path = dir.path().join("blank-then-content.txt");
         let mixed_line = format!("{}x{}", " ".repeat(20_000), "y".repeat(20_000));
         fs::write(&mixed_path, &mixed_line).expect("write fixture");
         let err = FileCache::load_lines(
             mixed_path.to_str().expect("utf8 path"),
-            FileCache::line_charge("kept"),
+            FileCache::line_charge("kept") + std::mem::size_of::<usize>() as u64,
         )
         .expect_err("content after a whitespace prefix must be charged per chunk");
         let TemplateError::CacheByteLimit { bytes, .. } = err else {

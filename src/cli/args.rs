@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use rustress::core::config::{Config, Mode, SandboxMode};
+use rustress::core::config::{Config, Mode, SandboxMode, Stage};
 use rustress::core::constants::VERSION;
 use rustress::core::duration::{parse_duration_ms, parse_duration_secs};
 use rustress::core::threshold::Threshold;
@@ -162,6 +162,13 @@ pub struct Cli {
     #[arg(long)]
     pub ramp_down: Option<String>,
 
+    /// Multi-stage ramp step (`<duration>:<target>`), repeatable
+    ///
+    /// Example: `--stage 10s:50 --stage 30s:250 --stage 10s:0`.
+    /// Conflicts with `--duration`, `--ramp-up`, and `--ramp-down` (exit 2).
+    #[arg(long = "stage", action = clap::ArgAction::Append)]
+    pub stages: Vec<String>,
+
     /// Request timeout (Go duration or bare seconds)
     ///
     /// Default 30s; maximum 300s (5m). A longer timeout holds in-flight permits
@@ -322,6 +329,18 @@ impl Cli {
                     .to_string(),
             ));
         }
+        if !self.stages.is_empty() && has_closed {
+            return Err(CliError::Conflict(
+                "cannot combine --stage with closed-loop flags (--vus/--users); --stage is currently open-loop (RPS) only".to_string(),
+            ));
+        }
+        if !self.stages.is_empty()
+            && (self.duration.is_some() || self.ramp_up.is_some() || self.ramp_down.is_some())
+        {
+            return Err(CliError::Conflict(
+                "cannot combine --stage with --duration, --ramp-up, or --ramp-down".to_string(),
+            ));
+        }
 
         // Tier 1 & 2: defaults -> config file.
         let mut cfg = match self.config {
@@ -367,6 +386,13 @@ impl Cli {
         }
         if let Some(ref ramp) = self.ramp_down {
             cfg.ramp_down_secs = parse_cli_duration_secs("--ramp-down", ramp)?;
+        }
+        if !self.stages.is_empty() {
+            cfg.stages = self
+                .stages
+                .iter()
+                .map(|raw| parse_cli_stage(raw))
+                .collect::<Result<Vec<_>, _>>()?;
         }
         if let Some(ref timeout) = self.timeout {
             cfg.timeout_secs = parse_cli_duration_secs("--timeout", timeout)?;
@@ -441,6 +467,27 @@ impl Cli {
             .map(|raw| Threshold::parse(raw).map_err(CliError::InvalidThreshold))
             .collect()
     }
+}
+
+fn parse_cli_stage(raw: &str) -> Result<Stage, CliError> {
+    let Some((dur_raw, target_raw)) = raw.split_once(':') else {
+        return Err(CliError::InvalidDuration {
+            flag: "--stage",
+            message: format!("'{raw}' missing ':' (expected <duration>:<target>, e.g. 10s:50)"),
+        });
+    };
+    let duration_secs = parse_cli_duration_secs("--stage", dur_raw.trim())?;
+    let target = target_raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| CliError::InvalidDuration {
+            flag: "--stage",
+            message: format!("invalid target rate in '{raw}': {e}"),
+        })?;
+    Ok(Stage {
+        duration_secs,
+        target,
+    })
 }
 
 fn parse_cli_duration_secs(flag: &'static str, raw: &str) -> Result<u64, CliError> {
@@ -883,6 +930,46 @@ max_concurrency = 32
             .to_string();
         assert!(
             err.contains("RUSTRESS_RATE") && err.contains("RUSTRESS_VUS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stage_flag_parses_and_conflicts_with_single_stage_flags() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from([
+            "rustress",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--stage",
+            "10s:50",
+            "--stage",
+            "1m:200",
+        ])
+        .unwrap();
+        let cfg = cli.build_config_with_env(|_| None).unwrap();
+        assert_eq!(cfg.stages.len(), 2);
+        assert_eq!(cfg.stages[0].duration_secs, 10);
+        assert_eq!(cfg.stages[0].target, 50);
+        assert_eq!(cfg.stages[1].duration_secs, 60);
+        assert_eq!(cfg.stages[1].target, 200);
+
+        let conflict = super::Cli::try_parse_from([
+            "rustress",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--stage",
+            "10s:50",
+            "--duration",
+            "30s",
+        ])
+        .unwrap();
+        let err = conflict
+            .build_config_with_env(|_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--stage") && err.contains("--duration"),
             "{err}"
         );
     }

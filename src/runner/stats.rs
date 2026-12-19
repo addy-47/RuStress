@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::core::result::ExperimentResult;
 use crate::core::snapshot::StatsSnapshot;
@@ -19,6 +19,7 @@ pub struct RunStats {
     pub(crate) collector: Arc<StatsCollector>,
     results: Option<ResultLog>,
     updates: mpsc::Sender<StatsSnapshot>,
+    drain_notify: Notify,
 }
 
 impl RunStats {
@@ -37,6 +38,7 @@ impl RunStats {
             collector: Arc::new(StatsCollector::new()),
             results: retain.then(ResultLog::default),
             updates,
+            drain_notify: Notify::new(),
         }
     }
 
@@ -50,7 +52,27 @@ impl RunStats {
     }
 
     pub fn dec_inflight(&self) {
-        self.collector.dec_inflight();
+        if self.collector.dec_inflight() == 0 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+
+    /// Wait until all in-flight requests have completed (lost-wakeup-free).
+    pub(crate) async fn wait_drained(&self) {
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.collector.inflight_count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Whether per-request result retention is enabled for this run.
+    pub fn retains_results(&self) -> bool {
+        self.results.is_some()
     }
 
     pub fn inflight_count(&self) -> i64 {
@@ -110,6 +132,14 @@ impl RunStats {
     pub fn get_results(&self) -> Vec<ExperimentResult> {
         match &self.results {
             Some(results) => results.to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Drain and return retained per-request results without cloning them.
+    pub fn take_results(&self) -> Vec<ExperimentResult> {
+        match &self.results {
+            Some(results) => results.drain_vec(),
             None => Vec::new(),
         }
     }
