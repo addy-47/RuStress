@@ -62,6 +62,13 @@ pub const CANCEL_GRACE_SECS: f64 = 1.0;
 /// `rustress::core::constants::MAX_DRAINED_BODY_BYTES` (8 MiB); kept as
 /// a literal so the grader's contract does not drift with a rename.
 pub const MAX_DRAINED_BODY_BYTES_PER_REQUEST: u64 = 8 * 1024 * 1024;
+/// Per-request chunk-read allowance above `MAX_DRAINED_BODY_BYTES_PER_REQUEST`.
+/// Mirrors `rustress::core::constants::MAX_DRAIN_CHUNK_ALLOWANCE_BYTES`
+/// (128 KiB); kept as a literal so the grader's contract does not drift with
+/// a rename. The executor counts honest wire bytes actually read and stops as
+/// soon as `bytes > MAX_DRAINED_BODY_BYTES`, so one hyper HTTP/1 read chunk
+/// (~64 KiB, bounded at 128 KiB) may land before the check triggers.
+pub const MAX_DRAIN_CHUNK_ALLOWANCE_BYTES_PER_REQUEST: u64 = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Grade {
@@ -564,10 +571,10 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                 "infinite-stream-success",
                 format!("failures={:?} (must be > 0)", result.failures),
             ));
+            let per_req_bound =
+                MAX_DRAINED_BODY_BYTES_PER_REQUEST + MAX_DRAIN_CHUNK_ALLOWANCE_BYTES_PER_REQUEST;
             let capped = match (result.bytes, result.requests) {
-                (Some(bytes), Some(req)) if req > 0 => {
-                    bytes <= req * MAX_DRAINED_BODY_BYTES_PER_REQUEST
-                }
+                (Some(bytes), Some(req)) if req > 0 => bytes <= req * per_req_bound,
                 _ => false,
             };
             grades.push(g(
@@ -575,7 +582,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                 capped,
                 "drain-cap-exceeded",
                 format!(
-                    "bytes={:?} requests={:?} per-request cap {MAX_DRAINED_BODY_BYTES_PER_REQUEST}B (MAX_DRAINED_BODY_BYTES)",
+                    "bytes={:?} requests={:?} per-request bound {per_req_bound}B (MAX_DRAINED_BODY_BYTES + MAX_DRAIN_CHUNK_ALLOWANCE_BYTES)",
                     result.bytes, result.requests
                 ),
             ));

@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::{Config, Mode};
 use crate::core::constants::{
-    MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_BYTES, MAX_HISTORY_TOTAL_BYTES,
+    MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_BYTES, MAX_HISTORY_SPARKLINE_POINTS,
+    MAX_HISTORY_TOTAL_BYTES,
 };
 use crate::core::persist::atomic_write;
 use crate::core::snapshot::StatsSnapshot;
@@ -76,6 +77,34 @@ pub struct HistoryEntry {
     pub error_counts: IndexMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_breach_mb: Option<u64>,
+    /// Bounded replay series for live RPS samples (max `MAX_HISTORY_SPARKLINE_POINTS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparkline_rps: Vec<u64>,
+    /// Bounded replay series for p99 service-time ms samples (max `MAX_HISTORY_SPARKLINE_POINTS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparkline_p99_ms: Vec<u64>,
+}
+
+/// Downsample a sparkline series to at most [`MAX_HISTORY_SPARKLINE_POINTS`] points.
+///
+/// Keeps the full series verbatim when already within the bound; otherwise
+/// averages contiguous buckets so overall curve shape survives without
+/// unbounded retention.
+pub fn downsample_sparkline(samples: &[u64]) -> Vec<u64> {
+    if samples.len() <= MAX_HISTORY_SPARKLINE_POINTS {
+        return samples.to_vec();
+    }
+    let out_len = MAX_HISTORY_SPARKLINE_POINTS;
+    let total = samples.len();
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let start = i * total / out_len;
+        let end = ((i + 1) * total / out_len).max(start + 1).min(total);
+        let sum: u128 = samples[start..end].iter().map(|&v| u128::from(v)).sum();
+        let avg = sum / ((end - start) as u128);
+        out.push(avg.min(u128::from(u64::MAX)) as u64);
+    }
+    out
 }
 
 impl HistoryEntry {
@@ -118,7 +147,17 @@ impl HistoryEntry {
             status_codes: snap.status_codes.clone(),
             error_counts: snap.error_counts.clone(),
             rss_breach_mb: snap.rss_breach_mb,
+            sparkline_rps: Vec::new(),
+            sparkline_p99_ms: Vec::new(),
         }
+    }
+
+    /// Attach bounded replay sparkline series (each capped at
+    /// [`MAX_HISTORY_SPARKLINE_POINTS`]).
+    pub fn with_sparklines(mut self, rps: &[u64], p99_ms: &[u64]) -> Self {
+        self.sparkline_rps = downsample_sparkline(rps);
+        self.sparkline_p99_ms = downsample_sparkline(p99_ms);
+        self
     }
 
     /// Convert this history entry back into a runnable `Config`, preserving
@@ -447,6 +486,8 @@ mod tests {
             status_codes: IndexMap::new(),
             error_counts: IndexMap::new(),
             rss_breach_mb: None,
+            sparkline_rps: Vec::new(),
+            sparkline_p99_ms: Vec::new(),
         }
     }
 
@@ -661,5 +702,26 @@ mod tests {
         // The store file itself is 0600 and keeps the full URL for the TUI.
         store.save(&entry).expect("save");
         assert_eq!(store.list()[0].url, "http://user:pass@host/x");
+    }
+
+    #[test]
+    fn sparkline_downsample_caps_and_serde_defaults_backward_compat() {
+        let short = vec![10, 20, 30];
+        assert_eq!(downsample_sparkline(&short), short);
+
+        let long: Vec<u64> = (1..=240).collect();
+        let down = downsample_sparkline(&long);
+        assert_eq!(down.len(), MAX_HISTORY_SPARKLINE_POINTS);
+        assert!(down.first().copied().unwrap_or(0) < down.last().copied().unwrap_or(0));
+
+        // Legacy entries lacking sparkline fields still deserialize cleanly.
+        let entry = sample_entry("3000-000000003", 3000, "http://127.0.0.1/fast");
+        let mut val = serde_json::to_value(&entry).expect("serialize");
+        let obj = val.as_object_mut().expect("object");
+        obj.remove("sparkline_rps");
+        obj.remove("sparkline_p99_ms");
+        let parsed: HistoryEntry = serde_json::from_value(val).expect("deserialize legacy");
+        assert!(parsed.sparkline_rps.is_empty());
+        assert!(parsed.sparkline_p99_ms.is_empty());
     }
 }

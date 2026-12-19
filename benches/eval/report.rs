@@ -182,6 +182,12 @@ pub struct GateLine {
 /// explicit waiver names the check (eval RULES §7.4).
 pub const BASELINE_REGRESSION_MAX_PCT: f64 = 15.0;
 
+/// Minimum median successful requests on both sides before `regression-cpu`
+/// evaluates CPU µs/success. Signal-cancelled runs (e.g. S23 with ~1 ok
+/// request) are dominated by startup/page-fault noise rather than steady-state
+/// per-request CPU cost.
+pub const MIN_REQUESTS_FOR_CPU_REGRESSION: u64 = 20;
+
 fn timed_current<'a>(records: &'a [TrialRecord], scenario_id: &str) -> Vec<&'a TrialRecord> {
     records
         .iter()
@@ -400,7 +406,22 @@ pub fn ship_gate_verdict_scoped_with_waivers(
                 ),
             }
         };
-        let (check, pass, detail) = regression("cpu", &|r| r.result.cpu_micros_per_request());
+        let base_succ = med(&base, |r| r.result.success.map(|x| x as f64));
+        let cur_succ = med(&cur, |r| r.result.success.map(|x| x as f64));
+        let (check, pass, detail) = if let (Some(bs), Some(cs)) = (base_succ, cur_succ)
+            && (bs < MIN_REQUESTS_FOR_CPU_REGRESSION as f64
+                || cs < MIN_REQUESTS_FOR_CPU_REGRESSION as f64)
+        {
+            (
+                format!("regression-cpu {} {}", sc.id, sc.name),
+                None,
+                format!(
+                    "not evaluated: too few successful requests (baseline median {bs:.0}, current median {cs:.0}; minimum {MIN_REQUESTS_FOR_CPU_REGRESSION})"
+                ),
+            )
+        } else {
+            regression("cpu", &|r| r.result.cpu_micros_per_request())
+        };
         if pass.is_some() {
             evaluable_regressions += 1;
         }
@@ -654,6 +675,204 @@ pub fn write_report(
         out.push('\n');
     }
 
+    // Compute the ship gate up front so the Executive Summary leads with the
+    // real verdict, blockers, baseline scorecard, competitor takeaways, and
+    // skipped/unverified items before any wide table.
+    let scope = GateScope {
+        blocking: meta.tier != "compare",
+    };
+    let (gate_lines, blocked) =
+        ship_gate_verdict_scoped_with_waivers(records, scenarios, scope, &meta.waivers);
+    let waived = gate_lines.iter().filter(|l| l.waived.is_some()).count();
+    let label = ship_verdict_label(&gate_lines, blocked);
+    let verdict_display = if label == "PASS" && waived > 0 {
+        format!("PASS ({waived} waived failure(s))")
+    } else {
+        label.to_string()
+    };
+
+    out.push_str("## Executive Summary\n\n");
+    out.push_str(&format!("- **Ship verdict:** {verdict_display}\n"));
+
+    let unwaived_fails: Vec<&GateLine> = gate_lines
+        .iter()
+        .filter(|l| l.pass == Some(false) && l.waived.is_none())
+        .collect();
+    let waived_fails: Vec<&GateLine> = gate_lines.iter().filter(|l| l.waived.is_some()).collect();
+    if unwaived_fails.is_empty() && waived_fails.is_empty() {
+        out.push_str("- **Blockers / waivers:** None.\n");
+    } else {
+        out.push_str(&format!(
+            "- **Blockers / waivers:** {} blocker(s), {} waiver(s)\n",
+            unwaived_fails.len(),
+            waived_fails.len()
+        ));
+        for line in &unwaived_fails {
+            out.push_str(&format!(
+                "  - BLOCKER: `{}` — {}\n",
+                line.check, line.detail
+            ));
+        }
+        for line in &waived_fails {
+            out.push_str(&format!(
+                "  - WAIVED: `{}` — {} (waiver: {})\n",
+                line.check,
+                line.detail,
+                line.waived.as_deref().unwrap_or("")
+            ));
+        }
+    }
+
+    // Baseline delta scorecard across paired ok scenarios.
+    let mut paired = 0usize;
+    let mut cpu_improved = 0usize;
+    let mut cpu_regressed = 0usize;
+    let mut rss_improved = 0usize;
+    let mut rss_regressed = 0usize;
+    let mut worst_cpu: Option<(&str, f64)> = None;
+    let mut worst_rss: Option<(&str, f64)> = None;
+    for sc in scenarios.iter() {
+        let base: Vec<&TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.result.scenario_id == sc.id
+                    && r.result.side == "baseline"
+                    && r.result.status == "ok"
+            })
+            .collect();
+        let cur: Vec<&TrialRecord> = records
+            .iter()
+            .filter(|r| {
+                r.result.scenario_id == sc.id
+                    && r.result.side == "current"
+                    && r.result.status == "ok"
+            })
+            .collect();
+        if base.is_empty() || cur.is_empty() {
+            continue;
+        }
+        paired += 1;
+        if let (Some(b), Some(c)) = (
+            med(&base, |r| r.result.cpu_micros_per_request()),
+            med(&cur, |r| r.result.cpu_micros_per_request()),
+        ) && b > 0.0
+        {
+            let pct = (c - b) / b * 100.0;
+            if pct > BASELINE_REGRESSION_MAX_PCT {
+                cpu_regressed += 1;
+            } else if pct < 0.0 {
+                cpu_improved += 1;
+            }
+            if worst_cpu.is_none_or(|(_, w)| pct > w) {
+                worst_cpu = Some((sc.id, pct));
+            }
+        }
+        if let (Some(b), Some(c)) = (
+            med(&base, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+            med(&cur, |r| r.result.peak_rss_kb.map(|x| x as f64)),
+        ) && b > 0.0
+        {
+            let pct = (c - b) / b * 100.0;
+            if pct > BASELINE_REGRESSION_MAX_PCT {
+                rss_regressed += 1;
+            } else if pct < 0.0 {
+                rss_improved += 1;
+            }
+            if worst_rss.is_none_or(|(_, w)| pct > w) {
+                worst_rss = Some((sc.id, pct));
+            }
+        }
+    }
+    if paired == 0 {
+        out.push_str(
+            "- **Baseline delta scorecard:** No paired baseline vs current scenarios recorded in this tier.\n",
+        );
+    } else {
+        let fmt_worst = |w: Option<(&str, f64)>| match w {
+            Some((id, pct)) => format!("{id} {pct:+.1}%"),
+            None => "—".to_string(),
+        };
+        out.push_str(&format!(
+            "- **Baseline delta scorecard ({paired} paired scenarios, bound +{BASELINE_REGRESSION_MAX_PCT}%):** CPU {cpu_improved} improved / {cpu_regressed} over bound (worst: {}); RSS {rss_improved} improved / {rss_regressed} over bound (worst: {})\n",
+            fmt_worst(worst_cpu),
+            fmt_worst(worst_rss),
+        ));
+    }
+
+    // Compact 1-line-per-competitor takeaway.
+    if meta.competitor_versions.is_empty() {
+        out.push_str("- **Competitors:** None requested in this tier.\n");
+    } else {
+        out.push_str("- **Competitors:**\n");
+        let all_groups = groups(records, scenarios);
+        for (tool, version) in &meta.competitor_versions {
+            let Some(ver) = version.as_deref() else {
+                out.push_str(&format!("  - `{tool}`: skipped-not-installed\n"));
+                continue;
+            };
+            let tool_groups: Vec<&Group> = all_groups
+                .iter()
+                .filter(|gr| gr.side == tool.as_str())
+                .collect();
+            let mut scenarios_passed = 0usize;
+            let mut scenarios_timed = 0usize;
+            let mut rss_values: Vec<f64> = Vec::new();
+            for gr in &tool_groups {
+                let timed: Vec<&TrialRecord> = gr
+                    .records
+                    .iter()
+                    .copied()
+                    .filter(|r| !r.result.status.starts_with("skipped"))
+                    .collect();
+                if timed.is_empty() {
+                    continue;
+                }
+                scenarios_timed += 1;
+                if timed.iter().all(|r| grader::overall_pass(&r.grades)) {
+                    scenarios_passed += 1;
+                }
+                if let Some(rss) = med(&timed, |r| r.result.peak_rss_kb.map(|x| x as f64)) {
+                    rss_values.push(rss);
+                }
+            }
+            if scenarios_timed == 0 {
+                out.push_str(&format!("  - `{tool}` ({ver}): no timed scenarios\n"));
+            } else {
+                let rss_note = match median(rss_values) {
+                    Some(m) => format!(", med RSS {m:.0} KiB"),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "  - `{tool}` ({ver}): {scenarios_passed}/{scenarios_timed} scenarios clean{rss_note}\n"
+                ));
+            }
+        }
+    }
+
+    // Compact skipped / unverified summary.
+    let mut skipped_summary = std::collections::BTreeSet::new();
+    for r in records {
+        if r.result.status.starts_with("skipped") {
+            skipped_summary.insert(format!(
+                "{} {} ({})",
+                r.result.scenario_id, r.result.side, r.result.status
+            ));
+        }
+    }
+    if skipped_summary.is_empty() {
+        out.push_str(
+            "- **Skipped / unverified:** No skipped trials (see `## Unverified / skipped` below for host/framing caveats).\n\n",
+        );
+    } else {
+        let items: Vec<String> = skipped_summary.into_iter().collect();
+        out.push_str(&format!(
+            "- **Skipped / unverified:** {} (see `## Unverified / skipped` below for details).\n\n",
+            items.join(", ")
+        ));
+    }
+
+    out.push_str("## Detailed Tables\n\n");
+
     // Per-pillar tables.
     for pillar in 1..=5u8 {
         let pillar_groups: Vec<Group> = groups(records, scenarios)
@@ -663,7 +882,7 @@ pub fn write_report(
         if pillar_groups.is_empty() {
             continue;
         }
-        out.push_str(&format!("## Pillar {pillar}\n\n"));
+        out.push_str(&format!("### Pillar {pillar}\n\n"));
         out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med peers | med p50 e2e ms | med p95 e2e ms | med p99 e2e ms | med p50 svc ms | med p99 svc ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
         out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in &pillar_groups {
@@ -829,12 +1048,6 @@ pub fn write_report(
 
     // Enforced ship gate (eval SPEC thresholds, current side). Compare is
     // exploratory; smoke/full are blocking tiers that must show evidence.
-    let scope = GateScope {
-        blocking: meta.tier != "compare",
-    };
-    let (gate_lines, blocked) =
-        ship_gate_verdict_scoped_with_waivers(records, scenarios, scope, &meta.waivers);
-    let waived = gate_lines.iter().filter(|l| l.waived.is_some()).count();
     out.push_str("## Ship gate (enforced)\n\n");
     for line in &gate_lines {
         let verdict = match (line.pass, &line.waived) {
@@ -852,14 +1065,8 @@ pub fn write_report(
             line.check, line.detail
         ));
     }
-    let label = ship_verdict_label(&gate_lines, blocked);
     out.push_str(&format!(
-        "- Ship verdict (current side): {}\n\n",
-        if label == "PASS" && waived > 0 {
-            format!("PASS ({waived} waived failure(s))")
-        } else {
-            label.to_string()
-        }
+        "- Ship verdict (current side): {verdict_display}\n\n"
     ));
 
     // Competitor section.

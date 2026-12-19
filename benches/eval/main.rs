@@ -164,6 +164,40 @@ fn parse_cli() -> anyhow::Result<Cli> {
     })
 }
 
+/// Preflight check: when evaluating the in-tree release binary, confirm its
+/// `--version` matches this crate's `CARGO_PKG_VERSION` so a stale binary is
+/// never benchmarked silently.
+fn check_current_version_parity(
+    current_abs: &Path,
+    default_current_abs: &Path,
+    current_version: Option<&str>,
+    expected_version: &str,
+) -> anyhow::Result<()> {
+    let same_path = match (
+        current_abs.canonicalize(),
+        default_current_abs.canonicalize(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => current_abs == default_current_abs,
+    };
+    if !same_path {
+        return Ok(());
+    }
+    let Some(ver) = current_version else {
+        anyhow::bail!(
+            "in-tree release binary {} missing or failed `--version`; rebuild with `./scripts/safe-cargo.sh build --release`",
+            current_abs.display()
+        );
+    };
+    let matches_version = ver.split_whitespace().any(|tok| tok == expected_version);
+    anyhow::ensure!(
+        matches_version,
+        "stale in-tree release binary {}: `--version` reported '{ver}', expected '{expected_version}'. Rebuild with `./scripts/safe-cargo.sh build --release`.",
+        current_abs.display()
+    );
+    Ok(())
+}
+
 /// Workload parity is a registry invariant, not a per-adapter hope:
 /// every Compare scenario must name an explicit concurrency cap and
 /// request timeout (eval RULES §7.2).
@@ -478,6 +512,12 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let current_version = RustressAdapter.version(&current_abs);
+    check_current_version_parity(
+        &current_abs,
+        &manifest.join(DEFAULT_CURRENT),
+        current_version.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+    )?;
     sides.push(Side {
         label: "current".to_string(),
         kind: SideKind::Rustress {

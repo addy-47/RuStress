@@ -8,6 +8,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::config::Config;
+#[cfg(test)]
+use crate::core::constants::MAX_DRAIN_CHUNK_ALLOWANCE_BYTES;
 use crate::core::constants::{MAX_CAPTURED_BODY_BYTES, MAX_DRAINED_BODY_BYTES};
 use crate::core::result::ExperimentResult;
 use crate::runner::request::PreparedRequest;
@@ -125,10 +127,13 @@ pub async fn execute_http(
 /// target it does not control.
 ///
 /// Draining to EOF is deliberate up to [`MAX_DRAINED_BODY_BYTES`], so normal
-/// responses keep connection reuse. Past that cap reading stops at once: the
-/// chunk that crossed the cap is not retained, the outcome carries a drain-cap
-/// failure (so `success` is false even for a 2xx status), and dropping the
-/// `Response` below closes the dirty keep-alive socket instead of reusing it.
+/// responses keep connection reuse. Past that cap reading stops at once:
+/// `bytes` stays honest to wire bytes actually read (at most
+/// [`crate::core::constants::MAX_DRAIN_CHUNK_ALLOWANCE_BYTES`] past the cap for one hyper read chunk),
+/// the chunk that crossed the cap is not retained, the outcome carries a
+/// drain-cap failure (so `success` is false even for a 2xx status), and
+/// dropping the `Response` below closes the dirty keep-alive socket instead of
+/// reusing it.
 async fn read_response(mut response: Response) -> HttpOutcome {
     let status = response.status().as_u16();
     let mut bytes = 0u64;
@@ -137,6 +142,7 @@ async fn read_response(mut response: Response) -> HttpOutcome {
     // capture buffer or copy chunks into it.
     let mut captured: Vec<u8> = Vec::new();
     let mut truncated = false;
+    let mut drain_cap_hit = false;
     let mut stream_error = None;
 
     loop {
@@ -144,9 +150,10 @@ async fn read_response(mut response: Response) -> HttpOutcome {
             Ok(Some(chunk)) => {
                 bytes += chunk.len() as u64;
                 if bytes > MAX_DRAINED_BODY_BYTES {
-                    // Stop now and retain nothing from this chunk. `truncated`
-                    // ensures any retained prefix is visibly incomplete.
+                    // Stop now and retain nothing from this chunk. `bytes`
+                    // remains honest to the wire bytes actually read.
                     truncated = true;
+                    drain_cap_hit = true;
                     stream_error = Some(format!(
                         "response body exceeded drain cap MAX_DRAINED_BODY_BYTES ({MAX_DRAINED_BODY_BYTES} bytes)"
                     ));
@@ -183,9 +190,15 @@ async fn read_response(mut response: Response) -> HttpOutcome {
         }
         Some(text)
     } else if stream_error.is_some() {
-        Some(format!(
-            "[body not buffered on status {status}]{TRUNCATION_MARKER}"
-        ))
+        if drain_cap_hit {
+            Some(format!(
+                "[body omitted on status {status}: exceeded drain cap {MAX_DRAINED_BODY_BYTES} bytes]{TRUNCATION_MARKER}"
+            ))
+        } else {
+            Some(format!(
+                "[body not buffered on status {status}]{TRUNCATION_MARKER}"
+            ))
+        }
     } else {
         None
     };
@@ -640,6 +653,13 @@ mod tests {
             "bytes delivered up to the crossing chunk stay counted, got {}",
             outcome.bytes
         );
+        assert!(
+            outcome.bytes <= MAX_DRAINED_BODY_BYTES + MAX_DRAIN_CHUNK_ALLOWANCE_BYTES,
+            "honest wire bytes must stop within MAX_DRAIN_CHUNK_ALLOWANCE_BYTES ({}) past the cap ({}), got {}",
+            MAX_DRAIN_CHUNK_ALLOWANCE_BYTES,
+            MAX_DRAINED_BODY_BYTES,
+            outcome.bytes
+        );
         let error = outcome
             .error
             .expect("past the drain cap must record a failure");
@@ -650,6 +670,10 @@ mod tests {
         let body = outcome
             .captured_body
             .expect("an over-cap capture must be retained with its marker");
+        assert!(
+            body.contains("exceeded drain cap"),
+            "drain-cap placeholder must explain why body was omitted, got {body:?}"
+        );
         assert!(body.ends_with(TRUNCATION_MARKER));
 
         handle.abort();

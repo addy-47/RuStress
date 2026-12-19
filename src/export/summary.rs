@@ -207,11 +207,12 @@ pub fn export_summary_with_thresholds(
 
     let text =
         serde_json::to_string_pretty(&summary).map_err(|e| ExportError::Json(e.to_string()))?;
-    std::fs::write(path, text.as_bytes()).map_err(|source| ExportError::Io {
-        path: path.to_string(),
-        source,
-    })?;
-    Ok(())
+    crate::core::persist::atomic_write(std::path::Path::new(path), text.as_bytes(), false).map_err(
+        |source| ExportError::Io {
+            path: path.to_string(),
+            source,
+        },
+    )
 }
 
 #[cfg(test)]

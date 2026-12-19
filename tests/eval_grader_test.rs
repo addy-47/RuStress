@@ -379,6 +379,32 @@ fn infinite_bounded_abort_passes() {
     assert!(overall_pass(&grades), "bounded abort must pass: {grades:?}");
 }
 
+// Boundary check: honest wire bytes within one hyper chunk allowance above
+// MAX_DRAINED_BODY_BYTES pass; one byte past the allowance fails.
+// MUTANT: drop MAX_DRAIN_CHUNK_ALLOWANCE_BYTES_PER_REQUEST from grader bound;
+// the S32-shaped ~8 MiB + 64 KiB trial falsely fails with drain-cap-exceeded.
+#[test]
+fn infinite_drain_cap_chunk_allowance_boundary() {
+    let sc = scenario("S04");
+    let mut within = clean_result("S04", "rustress", "current");
+    within.requests = Some(10);
+    within.success = Some(0);
+    within.failures = Some(10);
+    within.bytes = Some(10 * (8 * 1024 * 1024 + 64 * 1024));
+    within.wall_secs = 5.0;
+    let grades = grader::grade(&sc, &within, &clean_oracle(10));
+    assert!(
+        overall_pass(&grades),
+        "8 MiB + 64 KiB/req must pass within 128 KiB chunk allowance: {grades:?}"
+    );
+
+    let mut over = within;
+    over.bytes = Some(10 * (8 * 1024 * 1024 + 128 * 1024 + 1));
+    let grades = grader::grade(&sc, &over, &clean_oracle(10));
+    assert!(!overall_pass(&grades), "{grades:?}");
+    assert!(has_fail(&grades, "drain-cap-exceeded"), "{grades:?}");
+}
+
 // MUTANT: MemoryRun passes on mere VmHWM sampling (pre-fix); a
 // 200 MiB peak on the 10k run passes because a sample exists.
 #[test]
@@ -1285,5 +1311,139 @@ fn missing_baseline_is_not_evaluated_never_a_silent_pass() {
     assert!(
         !blocked,
         "a non-blocking scope reports missing evidence, it does not block"
+    );
+}
+
+// SCENE: signal-cancelled S23 completes only 1 successful request with a large
+//        CPU µs/succ delta from startup page-fault noise, while S01 completes
+//        300 successful requests with +20% CPU delta.
+// SEAM:  report::ship_gate_verdict -> regression-cpu GateLines.
+// ASSERTS: S23 reports pass: None ("too few successful requests") and does not
+//          block; S01 remains strictly blocking (pass: Some(false)).
+// MUTANT: remove MIN_REQUESTS_FOR_CPU_REGRESSION guard; S23 flips to
+//         Some(false) and blocks on startup noise.
+#[test]
+fn s23_tiny_sample_cpu_regression_is_not_evaluated() {
+    let s23 = scenario("S23");
+    let mut base_s23 = record_with_resources(&s23, "baseline", Some(0.010), Some(14_000));
+    base_s23.result.requests = Some(1);
+    base_s23.result.success = Some(1);
+    base_s23.result.failures = Some(0);
+    let mut cur_s23 = record_with_resources(&s23, "current", Some(0.015), Some(14_000));
+    cur_s23.result.requests = Some(1);
+    cur_s23.result.success = Some(1);
+    cur_s23.result.failures = Some(0);
+    // Mark S23's own safety grade passing so this test isolates regression-cpu.
+    cur_s23.grades = vec![grader::Grade {
+        check: "signal-cancel-fast".to_string(),
+        pass: true,
+        taxonomy: None,
+        detail: "ok".to_string(),
+    }];
+
+    let (lines, blocked) = report::ship_gate_verdict(&[base_s23, cur_s23], &[&s23]);
+    let cpu = gate_line(&lines, "regression-cpu S23");
+    assert_eq!(
+        cpu.pass, None,
+        "tiny-sample S23 must not evaluate CPU regression: {cpu:?}"
+    );
+    assert!(
+        cpu.detail.contains("too few successful requests"),
+        "detail must explain why regression-cpu was skipped: {}",
+        cpu.detail
+    );
+    assert!(
+        !blocked,
+        "tiny-sample S23 CPU noise must not block: {lines:?}"
+    );
+
+    let s01 = scenario("S01");
+    let base_s01 = record_with_resources(&s01, "baseline", Some(1.0), Some(20_000));
+    let cur_s01 = record_with_resources(&s01, "current", Some(1.2), Some(20_000));
+    let (lines, blocked) = report::ship_gate_verdict(&[base_s01, cur_s01], &[&s01]);
+    let cpu = gate_line(&lines, "regression-cpu S01");
+    assert_eq!(
+        cpu.pass,
+        Some(false),
+        "S01 with 300 ok requests must remain strictly blocking: {cpu:?}"
+    );
+    assert!(blocked);
+}
+
+// SCENE: write_report emits a compare/full-style report containing baseline,
+//        current, competitor, and skipped records.
+// SEAM:  report::write_report -> generated markdown layout.
+// ASSERTS: `## Executive Summary` appears before `## Detailed Tables` and
+//          before `### Pillar 1`, and summarizes verdict, blockers/waivers,
+//          baseline delta scorecard, competitor takeaway, and skipped trials.
+// MUTANT: omit Executive Summary or emit Pillar tables before it; ordering
+//         assertions go red.
+#[test]
+fn write_report_puts_executive_summary_before_detailed_tables() {
+    let sc = scenario("S01");
+    let s18 = scenario("S18");
+    let base = record_with_resources(&sc, "baseline", Some(1.0), Some(20_000));
+    let cur = record_with_resources(&sc, "current", Some(1.05), Some(21_000));
+    let comp = {
+        let mut r = clean_result("S01", "vegeta", "vegeta");
+        r.peak_rss_kb = Some(18_000);
+        let o = clean_oracle(300);
+        TrialRecord {
+            grades: grader::grade(&sc, &r, &o),
+            result: r,
+            oracle: o,
+        }
+    };
+    let skipped = TrialRecord {
+        result: TrialResult::skipped(
+            &ctx_for("S18", "rustress", "current"),
+            "skipped-unverified",
+            "no TLS oracle",
+        ),
+        oracle: clean_oracle(0),
+        grades: Vec::new(),
+    };
+    let mut competitor_versions = std::collections::BTreeMap::new();
+    competitor_versions.insert("vegeta".to_string(), Some("12.12.0".to_string()));
+    competitor_versions.insert("k6".to_string(), None);
+    let meta = report::ReportMeta {
+        tier: "full".to_string(),
+        split: "dev".to_string(),
+        trials: 1,
+        competitor_versions,
+        ..Default::default()
+    };
+    let tmp = std::env::temp_dir().join("rustress_eval_exec_summary_test.md");
+    report::write_report(&[base, cur, comp, skipped], &[&sc, &s18], &meta, &tmp)
+        .expect("write report");
+    let content = std::fs::read_to_string(&tmp).expect("read report");
+    let _ = std::fs::remove_file(&tmp);
+
+    let exec_pos = content
+        .find("## Executive Summary")
+        .expect("report must contain Executive Summary");
+    let detail_pos = content
+        .find("## Detailed Tables")
+        .expect("report must contain Detailed Tables");
+    let pillar_pos = content
+        .find("### Pillar 1")
+        .expect("wide pillar tables must live under Detailed Tables");
+    assert!(
+        exec_pos < detail_pos,
+        "Executive Summary must appear before Detailed Tables"
+    );
+    assert!(
+        detail_pos < pillar_pos,
+        "Detailed Tables must appear before Pillar 1"
+    );
+    let summary = &content[exec_pos..detail_pos];
+    assert!(summary.contains("Ship verdict:"), "{summary}");
+    assert!(summary.contains("Blockers / waivers:"), "{summary}");
+    assert!(summary.contains("Baseline delta scorecard"), "{summary}");
+    assert!(summary.contains("vegeta"), "{summary}");
+    assert!(summary.contains("k6"), "{summary}");
+    assert!(
+        summary.contains("S18 current (skipped-unverified)"),
+        "{summary}"
     );
 }

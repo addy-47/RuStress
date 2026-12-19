@@ -84,11 +84,6 @@ impl RunStats {
         self.collector.finalize()
     }
 
-    /// Whether the run's totals were frozen by the drain-grace backstop.
-    pub fn is_finalized(&self) -> bool {
-        self.collector.is_finalized()
-    }
-
     /// Whether per-request result retention is enabled for this run.
     pub fn retains_results(&self) -> bool {
         self.results.is_some()

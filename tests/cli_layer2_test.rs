@@ -864,3 +864,73 @@ fn test_pty_sigkill_restores_terminal() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// SCENE:   operator passes a URL containing userinfo credentials and exports
+//          schema-v2 summary artifacts
+// SEAM:    real binary -> headless run -> export_summary_v2 -> _summary.json
+// ASSERTS: exit 0, schema_version == 2, summary url omits userinfo, and
+//          neither username nor password appears anywhere in _summary.json
+// MUTANT:  serialize raw cfg.url instead of redact_url_userinfo(&cfg.url) in
+//          build_summary_v2_value; the secret leaks into _summary.json and this
+//          end-to-end test goes red
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_summary_v2_redacts_url_userinfo_end_to_end() {
+    let server = dummy_server().await;
+    let clean_url = server.url("/fast");
+    let secret_user = "alice";
+    let secret_pass = "s3cr3t-pass";
+    let cred_url = clean_url.replacen(
+        "http://",
+        &format!("http://{secret_user}:{secret_pass}@"),
+        1,
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let prefix = dir.path().join("run");
+    let prefix_arg = prefix.to_str().expect("utf8 prefix").to_string();
+    let env = IsolatedEnv::new();
+
+    let out = run_async(
+        &env,
+        &[
+            "--url",
+            &cred_url,
+            "--arrival-rate",
+            "5",
+            "--duration",
+            "1",
+            "--out",
+            &prefix_arg,
+            "--quiet",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "run with userinfo URL must succeed: stdout={} stderr={}",
+        stdout_of(&out),
+        stderr_of(&out)
+    );
+
+    let summary_path = one_file(dir.path(), "_summary.json");
+    let summary_text = std::fs::read_to_string(&summary_path).expect("read summary");
+    let summary: serde_json::Value =
+        serde_json::from_str(&summary_text).expect("summary must be valid JSON");
+
+    assert_eq!(summary["schema_version"], 2);
+    assert_eq!(
+        summary["url"],
+        clean_url.as_str(),
+        "exported summary url must strip userinfo credentials: {summary}"
+    );
+    assert!(
+        !summary_text.contains(secret_pass),
+        "password must never appear in exported _summary.json: {summary_text}"
+    );
+    assert!(
+        !summary_text.contains(secret_user),
+        "username must never appear in exported _summary.json: {summary_text}"
+    );
+}

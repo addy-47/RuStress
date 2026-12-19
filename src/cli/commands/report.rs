@@ -79,19 +79,18 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
             .get(success_idx)
             .and_then(|v| v.parse::<bool>().ok())
             .unwrap_or(false);
-        // `failure_message` duplicates `response_message` in every schema;
-        // prefer it and fall back to the message when it is empty.
-        let error = [failure_idx, message_idx]
-            .into_iter()
-            .flatten()
-            .find_map(|idx| {
-                let s = record.get(idx)?.trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            });
+        // `failure_message` holds `r.error`; `response_message` holds the
+        // canonical HTTP reason phrase (e.g. "OK") in CSV v2 and must never
+        // be treated as a failure when `failure_message` is present and empty.
+        let error_idx = failure_idx.or(message_idx);
+        let error = error_idx.and_then(|idx| {
+            let s = record.get(idx)?.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        });
 
         if success_flag && error.is_none() {
             success += 1;

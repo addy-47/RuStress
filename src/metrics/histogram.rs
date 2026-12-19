@@ -4,6 +4,7 @@ use crate::core::constants::{
 use hdrhistogram::Histogram;
 use parking_lot::Mutex;
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Next shard index handed to a thread on its first record.
@@ -45,18 +46,20 @@ struct PaddedShard(Mutex<Histogram<u64>>);
 /// Configured for 1 microsecond to 10 minutes range with 3 significant figures.
 /// Recording folds into one of [`HISTOGRAM_SHARDS`] shards chosen per thread,
 /// so concurrent workers do not serialise on a single mutex per request.
-/// Reads merge the shards by summing counts, which makes every aggregate
-/// (quantiles, mean, min, max, len) identical to a single histogram fed the
-/// same samples.
+/// Both the shards and the snapshot merge scratch buffer allocate lazily on
+/// first use, so an idle histogram holds zero heap-allocated HDR count arrays.
+/// Reads merge only initialized shards by summing counts, which makes every
+/// aggregate (quantiles, mean, min, max, len) identical to a single histogram
+/// fed the same samples.
 #[derive(Debug)]
 pub struct LatencyHistogram {
-    shards: [PaddedShard; HISTOGRAM_SHARDS],
+    shards: [OnceLock<PaddedShard>; HISTOGRAM_SHARDS],
     /// Reused merge target for the snapshot batch read.
     ///
-    /// The snapshot tick runs every 100 ms. Reusing this histogram avoids
-    /// allocating a fresh histogram (its count array) on every tick.
+    /// Allocated lazily on the first non-empty snapshot tick (every 100 ms),
+    /// then reused so subsequent ticks stay allocation-free.
     /// `merged()` does not use it, so per-call merges stay independent.
-    merge_scratch: Mutex<Histogram<u64>>,
+    merge_scratch: Mutex<Option<Histogram<u64>>>,
 }
 
 /// Batch snapshot of a histogram in milliseconds, built from one merge pass.
@@ -74,10 +77,13 @@ pub(crate) struct HistogramSnapshotMs {
 
 impl LatencyHistogram {
     /// Create a new HDR histogram with the standard range.
+    ///
+    /// Allocates zero shards and no merge buffer eagerly; each shard is
+    /// initialized on first record from a thread mapped to it.
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| PaddedShard(Mutex::new(new_hdr_histogram()))),
-            merge_scratch: Mutex::new(new_hdr_histogram()),
+            shards: std::array::from_fn(|_| OnceLock::new()),
+            merge_scratch: Mutex::new(None),
         }
     }
 
@@ -90,18 +96,24 @@ impl LatencyHistogram {
     /// `saturating_record` clamps instead, so the sample survives at the
     /// ceiling and p99/max still see it.
     pub fn record(&self, value_us: u64) {
-        let mut hist = self.shards[shard_index()].0.lock();
+        let shard =
+            self.shards[shard_index()].get_or_init(|| PaddedShard(Mutex::new(new_hdr_histogram())));
+        let mut hist = shard.0.lock();
         hist.saturating_record(value_us);
     }
 
-    /// Merge all shards into `target`, resetting it first.
+    /// Merge all initialized shards into `target`, resetting it first.
     ///
     /// Shards are locked one at a time and dropped before the next, so no
-    /// merge ever holds more than one shard lock.
+    /// merge ever holds more than one shard lock. Untouched shards are skipped
+    /// without allocating.
     fn merge_into(&self, target: &mut Histogram<u64>) {
         target.reset();
         for shard in &self.shards {
-            let hist = shard.0.lock();
+            let Some(padded) = shard.get() else {
+                continue;
+            };
+            let hist = padded.0.lock();
             // Every shard is built with these bounds, so an add can only fail
             // if the constants change under one shard — a construction-time
             // invariant, not a runtime condition.
@@ -135,14 +147,22 @@ impl LatencyHistogram {
     /// continues. Prefer one batch read (`Self::snapshot_percentiles_ms`)
     /// when several percentiles are needed together.
     pub fn value_at_quantile(&self, quantile: f64) -> u64 {
+        if !self.shards.iter().any(|s| s.get().is_some()) {
+            return 0;
+        }
         self.merged().value_at_quantile(quantile)
     }
 
     /// Read min, p50, p90, p95, p99, p99.9, max, and mean (ms) from one merged
-    /// image, reusing `merge_scratch` so snapshot ticks stay allocation-free.
+    /// image, reusing `merge_scratch` so snapshot ticks stay allocation-free
+    /// after the first non-empty read.
     pub(crate) fn snapshot_stats_ms(&self) -> HistogramSnapshotMs {
-        let mut scratch = self.merge_scratch.lock();
-        self.merge_into(&mut scratch);
+        if !self.shards.iter().any(|s| s.get().is_some()) {
+            return HistogramSnapshotMs::default();
+        }
+        let mut scratch_guard = self.merge_scratch.lock();
+        let scratch = scratch_guard.get_or_insert_with(new_hdr_histogram);
+        self.merge_into(scratch);
         if scratch.is_empty() {
             return HistogramSnapshotMs::default();
         }
@@ -160,6 +180,9 @@ impl LatencyHistogram {
 
     /// Get the mean value in microseconds.
     pub fn mean(&self) -> f64 {
+        if !self.shards.iter().any(|s| s.get().is_some()) {
+            return 0.0;
+        }
         self.merged().mean()
     }
 
@@ -167,7 +190,7 @@ impl LatencyHistogram {
     pub fn max(&self) -> u64 {
         self.shards
             .iter()
-            .map(|shard| shard.0.lock().max())
+            .filter_map(|shard| shard.get().map(|p| p.0.lock().max()))
             .max()
             .unwrap_or(0)
     }
@@ -175,11 +198,11 @@ impl LatencyHistogram {
     /// Get the min recorded value in microseconds.
     pub fn min(&self) -> u64 {
         // An empty shard reports min 0, which would falsely win the minimum;
-        // only non-empty shards carry a real minimum.
+        // only initialized, non-empty shards carry a real minimum.
         self.shards
             .iter()
             .filter_map(|shard| {
-                let hist = shard.0.lock();
+                let hist = shard.get()?.0.lock();
                 (!hist.is_empty()).then(|| hist.min())
             })
             .min()
@@ -188,7 +211,10 @@ impl LatencyHistogram {
 
     /// Get the total count of recorded values.
     pub fn len(&self) -> u64 {
-        self.shards.iter().map(|shard| shard.0.lock().len()).sum()
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.get().map(|p| p.0.lock().len()))
+            .sum()
     }
 
     /// Check if no values have been recorded.
@@ -199,7 +225,9 @@ impl LatencyHistogram {
     /// Reset the histogram to empty.
     pub fn reset(&self) {
         for shard in &self.shards {
-            shard.0.lock().reset();
+            if let Some(padded) = shard.get() {
+                padded.0.lock().reset();
+            }
         }
     }
 }
@@ -221,6 +249,46 @@ mod tests {
     use super::*;
     use crate::metrics::percentiles::PercentileExt;
     use std::sync::Arc;
+
+    #[test]
+    fn new_histogram_allocates_zero_shards_until_first_record() {
+        let hist = LatencyHistogram::new();
+        assert_eq!(
+            hist.shards.iter().filter(|s| s.get().is_some()).count(),
+            0,
+            "LatencyHistogram::new() must not allocate any shard eagerly"
+        );
+        assert!(
+            hist.merge_scratch.lock().is_none(),
+            "LatencyHistogram::new() must not allocate merge_scratch eagerly"
+        );
+
+        // Reading an empty histogram must leave shards and merge scratch untouched.
+        let empty = hist.snapshot_stats_ms();
+        assert_eq!(empty.max_ms, 0.0);
+        assert_eq!(hist.value_at_quantile(0.99), 0);
+        assert_eq!(hist.mean(), 0.0);
+        assert_eq!(hist.shards.iter().filter(|s| s.get().is_some()).count(), 0);
+        assert!(hist.merge_scratch.lock().is_none());
+
+        hist.record(1_000);
+        assert_eq!(
+            hist.shards.iter().filter(|s| s.get().is_some()).count(),
+            1,
+            "first record must initialize exactly one shard"
+        );
+        assert!(
+            hist.merge_scratch.lock().is_none(),
+            "recording alone must not allocate merge_scratch"
+        );
+
+        let snap = hist.snapshot_stats_ms();
+        assert!(snap.p50_ms >= 0.9 && snap.p50_ms <= 1.1);
+        assert!(
+            hist.merge_scratch.lock().is_some(),
+            "first non-empty snapshot must initialize merge_scratch"
+        );
+    }
 
     #[test]
     fn a_sample_above_the_ceiling_is_kept_at_the_ceiling() {

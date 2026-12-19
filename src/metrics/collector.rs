@@ -211,11 +211,6 @@ impl StatsCollector {
         abandoned
     }
 
-    /// Whether the run's totals were frozen by the drain-grace backstop.
-    pub(crate) fn is_finalized(&self) -> bool {
-        self.finalized.load(Ordering::Acquire)
-    }
-
     /// Count a request the scheduler admitted to the runtime.
     pub(crate) fn inc_inflight(&self) {
         self.inflight.fetch_add(1, Ordering::SeqCst);

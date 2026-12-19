@@ -62,7 +62,11 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), Export
             .map_err(|e| ExportError::Csv(e.to_string()))?;
         write_ms(&mut latency_buf, r.latency).map_err(|e| ExportError::Csv(e.to_string()))?;
 
-        let message = r.error.as_deref().unwrap_or("");
+        let response_message = reqwest::StatusCode::from_u16(r.status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("");
+        let failure_message = r.error.as_deref().unwrap_or("");
         let success_str = if r.success { "true" } else { "false" };
 
         wtr.write_record([
@@ -70,10 +74,10 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), Export
             service_buf.as_str(),
             r.query.as_str(),
             status_buf.as_str(),
-            message,
+            response_message,
             r.user_id.as_str(),
             success_str,
-            message,
+            failure_message,
             bytes_buf.as_str(),
             latency_buf.as_str(),
         ])
@@ -136,6 +140,33 @@ mod tests {
         assert!(lines[1].contains("200"));
         assert!(lines[2].contains("500"));
         assert!(lines[1].contains("10.000"), "service time is milliseconds");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_csv_separates_response_reason_and_failure_message() {
+        let dir = std::env::temp_dir().join("rustress-export-csv-messages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("messages.csv");
+
+        let mut ok = sample(200, true);
+        ok.error = None;
+        let mut mid_body_fail = sample(500, false);
+        mid_body_fail.error = Some("body stream reset".into());
+        let mut transport_fail = sample(0, false);
+        transport_fail.error = Some("connection refused".into());
+
+        export_csv(&[ok, mid_body_fail, transport_fail], path.to_str().unwrap()).unwrap();
+
+        let mut rdr = csv::Reader::from_path(&path).unwrap();
+        let rows: Vec<csv::StringRecord> = rdr.records().map(Result::unwrap).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(&rows[0][4], "OK");
+        assert_eq!(&rows[0][7], "");
+        assert_eq!(&rows[1][4], "Internal Server Error");
+        assert_eq!(&rows[1][7], "body stream reset");
+        assert_eq!(&rows[2][4], "");
+        assert_eq!(&rows[2][7], "connection refused");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

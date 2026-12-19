@@ -16,6 +16,17 @@ pub const MAX_CAPTURED_BODY_BYTES: usize = 2_048;
 /// Maximum bytes drained from a single response body before the rest is dropped.
 pub const MAX_DRAINED_BODY_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Maximum overshoot above [`MAX_DRAINED_BODY_BYTES`] caused by one hyper
+/// HTTP/1 read chunk arriving before the drain-cap check runs (128 KiB).
+///
+/// The executor counts wire bytes honestly as each `response.chunk().await`
+/// delivers them and stops immediately once `bytes > MAX_DRAINED_BODY_BYTES`.
+/// Because hyper's HTTP/1 decoder emits chunks up to ~64 KiB on loopback
+/// (with headroom for larger coalesced reads up to 128 KiB), reported wire
+/// bytes on a drain-cap breach may exceed `MAX_DRAINED_BODY_BYTES` by at most
+/// one chunk, never by the rest of the stream.
+pub const MAX_DRAIN_CHUNK_ALLOWANCE_BYTES: u64 = 128 * 1024;
+
 /// Marker appended to a captured body or diagnostic sample cut at its cap, so
 /// a truncated text is never mistaken for a complete one. Single source for
 /// the executor capture path and the metrics sample path.
@@ -320,6 +331,14 @@ pub const MAX_HISTORY_ENTRY_BYTES: u64 = 1_048_576;
 
 /// Maximum aggregate size (in bytes) of all files in the local history store.
 pub const MAX_HISTORY_TOTAL_BYTES: u64 = 52_428_800;
+
+/// Maximum replay sparkline points stored per series (`rps`, `p99_ms`) inside
+/// one `HistoryEntry` (ADR-0009).
+///
+/// Worst case raw payload per entry: 2 series x 60 points x 8 bytes = 960 B.
+/// Across `MAX_HISTORY_ENTRIES` (500), worst case is ~500 KiB — well inside
+/// `MAX_HISTORY_TOTAL_BYTES` (50 MiB).
+pub const MAX_HISTORY_SPARKLINE_POINTS: usize = 60;
 
 // ---------------------------------------------------------------------------
 // Local collections store limits (L2-T3)

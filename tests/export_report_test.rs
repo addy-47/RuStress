@@ -233,7 +233,11 @@ async fn a_completed_run_reports_agree_with_its_live_counters() {
         );
         assert_eq!(row[2], result.query);
         assert_eq!(row[3], result.status.to_string());
-        assert_eq!(row[4], result.error.clone().unwrap_or_default());
+        let expected_reason = reqwest::StatusCode::from_u16(result.status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("");
+        assert_eq!(&row[4], expected_reason);
         assert_eq!(row[5], result.user_id);
         assert_eq!(row[6], result.success.to_string());
         assert_eq!(row[7], result.error.clone().unwrap_or_default());

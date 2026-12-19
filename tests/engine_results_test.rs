@@ -10,7 +10,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -28,12 +28,13 @@ use tokio::time::sleep;
 
 use rustress::core::config::{Config, Mode};
 use rustress::core::constants::{
-    MAX_CAPTURED_BODY_BYTES, MAX_DRAINED_BODY_BYTES, MAX_TRACKED_ERROR_KEYS,
-    STATS_CHANNEL_CAPACITY, TRUNCATION_MARKER,
+    MAX_CAPTURED_BODY_BYTES, MAX_DRAIN_CHUNK_ALLOWANCE_BYTES, MAX_DRAINED_BODY_BYTES,
+    MAX_TRACKED_ERROR_KEYS, STATS_CHANNEL_CAPACITY, TRUNCATION_MARKER,
 };
 use rustress::core::result::ExperimentResult;
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::dummy::server::BIG_BODY_BYTES;
+use rustress::metrics::LatencyHistogram;
 use rustress::runner::RunStats;
 
 use common::{Harness, TestServer, cfg_for, dummy_server, serve, serve_capture};
@@ -109,8 +110,45 @@ static DRAIN_CHUNK: [u8; DRAIN_CHUNK_BYTES] = [b'x'; DRAIN_CHUNK_BYTES];
 const SLOW_DRAIN_CHUNK_BYTES: usize = 64 * 1024;
 static SLOW_CHUNK: [u8; SLOW_DRAIN_CHUNK_BYTES] = [b'x'; SLOW_DRAIN_CHUNK_BYTES];
 
+#[derive(Clone, Default)]
+struct DrainProbe {
+    bytes_sent: Arc<AtomicU64>,
+    dropped: Arc<AtomicBool>,
+}
+
+type BoxedByteStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
+struct TrackedStream {
+    inner: BoxedByteStream,
+    bytes_sent: Arc<AtomicU64>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl futures_util::Stream for TrackedStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Ok(chunk))) = &poll {
+            self.bytes_sent
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl Drop for TrackedStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
 /// A finite 16 MiB chunked 200: exactly twice the drain cap.
-async fn handler_finite_oversized() -> Response {
+async fn handler_finite_oversized(State(probe): State<DrainProbe>) -> Response {
     let stream = stream::unfold(0usize, |sent| async move {
         if sent >= FINITE_CHUNKS {
             return None;
@@ -120,15 +158,20 @@ async fn handler_finite_oversized() -> Response {
             sent + 1,
         ))
     });
+    let tracked = TrackedStream {
+        inner: Box::pin(stream),
+        bytes_sent: Arc::clone(&probe.bytes_sent),
+        dropped: Arc::clone(&probe.dropped),
+    };
     Response::builder()
         .status(StatusCode::OK)
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(tracked))
         .expect("a statically-built response cannot fail to build")
 }
 
 /// An endless 200: one 64 KiB chunk every 5 ms, forever. Reading to EOF
 /// never terminates; only the drain cap (or the 30 s request timeout) ends it.
-async fn handler_endless_slow() -> Response {
+async fn handler_endless_slow(State(probe): State<DrainProbe>) -> Response {
     let stream = stream::unfold(0u64, |sent| async move {
         tokio::time::sleep(Duration::from_millis(5)).await;
         Some((
@@ -136,17 +179,23 @@ async fn handler_endless_slow() -> Response {
             sent + 1,
         ))
     });
+    let tracked = TrackedStream {
+        inner: Box::pin(stream),
+        bytes_sent: Arc::clone(&probe.bytes_sent),
+        dropped: Arc::clone(&probe.dropped),
+    };
     Response::builder()
         .status(StatusCode::OK)
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(tracked))
         .expect("a statically-built response cannot fail to build")
 }
 
-async fn oversized_server() -> TestServer {
+async fn oversized_server(probe: DrainProbe) -> TestServer {
     serve(
         Router::new()
             .route("/finite", get(handler_finite_oversized))
-            .route("/endless", get(handler_endless_slow)),
+            .route("/endless", get(handler_endless_slow))
+            .with_state(probe),
     )
     .await
 }
@@ -662,7 +711,8 @@ async fn every_dispatched_request_produces_exactly_one_result() {
 //          success counting all 16 MiB and this test goes red
 #[tokio::test]
 async fn a_body_past_the_drain_cap_is_a_recorded_failure_and_reading_stops() {
-    let server = oversized_server().await;
+    let probe = DrainProbe::default();
+    let server = oversized_server(probe.clone()).await;
     assert_eq!(
         FINITE_TOTAL_BYTES,
         2 * MAX_DRAINED_BODY_BYTES,
@@ -676,7 +726,16 @@ async fn a_body_past_the_drain_cap_is_a_recorded_failure_and_reading_stops() {
         .expect("a finite oversized body must finish well inside the deadline");
 
     let results = harness.results();
-    assert_drain_cap_failure(&results, DRAIN_CHUNK_BYTES as u64);
+    assert_drain_cap_failure(&results, MAX_DRAIN_CHUNK_ALLOWANCE_BYTES);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !probe.dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        probe.dropped.load(Ordering::Acquire),
+        "server stream must be dropped promptly after drain-cap breach closes the socket"
+    );
 
     let snapshot = harness.snapshot();
     assert_eq!(
@@ -692,14 +751,16 @@ async fn a_body_past_the_drain_cap_is_a_recorded_failure_and_reading_stops() {
 
 // SCENE:   target streams an endless body, slowly
 // SEAM:    LoadEngine::run -> executor read_response -> retained ExperimentResult
+//          + server-side stream Drop & bytes-written counter
 // ASSERTS: the run completes by the drain cap in well under the 30 s request
-//          timeout, and each result is the same recorded cap failure
-// MUTANT:  remove the cap check in read_response; the permit stays pinned in
-//          the stream until the 30 s client timeout and the 8 s deadline
-//          below fires instead
+//          timeout, counted bytes stay within MAX_DRAIN_CHUNK_ALLOWANCE_BYTES,
+//          the server stream drops promptly, and server bytes stay bounded
+// MUTANT:  remove the cap check in read_response or keep the socket open; the
+//          deadline fires or server bytes exceed 2 * MAX_DRAINED_BODY_BYTES
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endless_stream_is_cut_at_the_drain_cap_not_by_the_timeout() {
-    let server = oversized_server().await;
+    let probe = DrainProbe::default();
+    let server = oversized_server(probe.clone()).await;
     let harness = Harness::new(one_shot_config(&server.url("/endless"))).expect("engine");
 
     let started = Instant::now();
@@ -716,8 +777,22 @@ async fn an_endless_stream_is_cut_at_the_drain_cap_not_by_the_timeout() {
     );
 
     let results = harness.results();
-    assert_drain_cap_failure(&results, SLOW_DRAIN_CHUNK_BYTES as u64);
+    assert_drain_cap_failure(&results, MAX_DRAIN_CHUNK_ALLOWANCE_BYTES);
     assert_eq!(harness.snapshot().inflight, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !probe.dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        probe.dropped.load(Ordering::Acquire),
+        "server endless stream must be dropped promptly after drain-cap breach closes the socket"
+    );
+    let sent = probe.bytes_sent.load(Ordering::Relaxed);
+    assert!(
+        sent < 2 * MAX_DRAINED_BODY_BYTES,
+        "server must stop emitting bytes promptly after socket close, sent {sent} bytes"
+    );
 }
 
 // SCENE:   a raw socket returns 200 promising 100 bytes, delivers 10, then closes
@@ -1562,4 +1637,52 @@ async fn rps_mode_rows_carry_the_open_loop_thread_name() {
             "every RPS row must name the open-loop thread: {row:?}"
         );
     }
+}
+
+// SCENE:   multiple idle LatencyHistograms are constructed, then a low-request
+//          small-body LoadEngine run executes against /fast
+// SEAM:    LatencyHistogram::new / LoadEngine::run -> /proc/self/status VmRSS
+// ASSERTS: 16 idle histograms fault < 4 MiB (lazy allocation; eager allocates
+//          16 * 17 * ~210 KiB ~= 57 MiB), and the low-req run stays < 20 MiB
+// MUTANT:  allocate all 16 shards + merge_scratch eagerly in
+//          LatencyHistogram::new(); the idle RSS delta jumps past 50 MiB and
+//          this non-ignored ceiling test goes red
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_body_idle_and_low_req_rss_ceiling() {
+    let Some(before_idle) = common::rss_bytes() else {
+        return;
+    };
+    let histograms: Vec<LatencyHistogram> = (0..16).map(|_| LatencyHistogram::new()).collect();
+    std::hint::black_box(&histograms);
+    let after_idle = common::rss_bytes().expect("linux exposes VmRSS");
+    let idle_delta = after_idle.saturating_sub(before_idle);
+    assert!(
+        idle_delta < 4 * 1024 * 1024,
+        "16 idle LatencyHistograms must stay under 4 MiB (lazy allocation), grew by {} KiB",
+        idle_delta / 1024
+    );
+    drop(std::hint::black_box(histograms));
+
+    let server = dummy_server().await;
+    let before_run = common::rss_bytes().expect("linux exposes VmRSS");
+    let mut cfg = cfg_for(&server.url("/fast"));
+    cfg.target_rps = 20;
+    cfg.steady_dur_secs = 1;
+    cfg.max_concurrency = 4;
+    let harness = Harness::new(cfg).expect("engine");
+    harness.run().await;
+    let after_run = common::rss_bytes().expect("linux exposes VmRSS");
+
+    let snap = harness.snapshot();
+    assert!(
+        snap.requests > 0,
+        "positive control: run must send requests"
+    );
+    assert_eq!(snap.fail, 0, "small-body run must succeed cleanly");
+    let run_delta = after_run.saturating_sub(before_run);
+    assert!(
+        run_delta < 20 * 1024 * 1024,
+        "low-request small-body run must stay under 20 MiB RSS delta, grew by {} KiB",
+        run_delta / 1024
+    );
 }

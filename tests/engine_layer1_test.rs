@@ -255,3 +255,95 @@ async fn test_dynamic_template_path_does_not_fail_or_block_concurrent_requests()
         snapshot.error_counts
     );
 }
+
+// SCENE:   closed-loop Users mode runs 20 VUs for 2 s against a 50 ms flat
+//          oracle (S24 profile)
+// SEAM:    LoadEngine::run (Users mode) -> real axum /flat50 oracle ->
+//          StatsSnapshot p50/p95/p99 service and latency percentiles
+// ASSERTS: request count matches oracle exactly, fail == 0, percentile
+//          ordering holds, and p50/p95/p99 match oracle durations within
+//          tolerance (max(5%, 5 ms) for debug-build test runner)
+// MUTANT:  corrupt percentile quantile scale (e.g. 99.0 instead of 0.99),
+//          swap units (us vs ms), or double-count think time; the tolerance
+//          assertions go red
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_mode_flat50_p50_p95_p99_match_oracle_within_tolerance() {
+    let durations_ms: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+    let state = Arc::clone(&durations_ms);
+
+    async fn flat50_handler(State(samples): State<Arc<Mutex<Vec<f64>>>>) -> &'static str {
+        let start = Instant::now();
+        sleep(Duration::from_millis(50)).await;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        samples.lock().expect("oracle lock").push(elapsed_ms);
+        "ok"
+    }
+
+    let server = serve(
+        Router::new()
+            .route("/flat50", get(flat50_handler))
+            .with_state(state),
+    )
+    .await;
+
+    let cfg = Config {
+        url: server.url("/flat50"),
+        mode: Mode::Users,
+        num_users: 20,
+        ramp_up_secs: 0,
+        steady_dur_secs: 2,
+        ramp_down_secs: 0,
+        think_time_ms: 0,
+        timeout_secs: 10,
+        max_concurrency: 20,
+        ..Default::default()
+    };
+    let harness = Harness::new(cfg).expect("config should construct an engine");
+    harness.run().await;
+    let snap = harness.snapshot();
+
+    let mut samples = durations_ms.lock().expect("oracle lock").clone();
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    assert!(
+        samples.len() >= 100,
+        "positive control: 20 users x 2 s at 50 ms should produce many requests, got {}",
+        samples.len()
+    );
+    assert_eq!(
+        snap.requests,
+        samples.len() as u64,
+        "reported request count must match oracle exactly"
+    );
+    assert_eq!(snap.fail, 0, "clean /flat50 run must record zero failures");
+    assert_eq!(snap.success, snap.requests);
+    assert!(snap.p50_service_ms <= snap.p95_service_ms);
+    assert!(snap.p95_service_ms <= snap.p99_service_ms);
+    assert!(snap.p50_latency_ms <= snap.p95_latency_ms);
+    assert!(snap.p95_latency_ms <= snap.p99_latency_ms);
+
+    let quantile = |q: f64| -> f64 {
+        let idx = ((samples.len() as f64 * q).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[idx]
+    };
+    for (label, actual, expected, debug_floor_ms) in [
+        ("p50_service", snap.p50_service_ms, quantile(0.50), 5.0),
+        ("p95_service", snap.p95_service_ms, quantile(0.95), 10.0),
+        ("p99_service", snap.p99_service_ms, quantile(0.99), 15.0),
+        ("p50_latency", snap.p50_latency_ms, quantile(0.50), 5.0),
+        ("p95_latency", snap.p95_latency_ms, quantile(0.95), 10.0),
+        ("p99_latency", snap.p99_latency_ms, quantile(0.99), 15.0),
+    ] {
+        let min_tol = if cfg!(debug_assertions) {
+            debug_floor_ms
+        } else {
+            5.0
+        };
+        let tol = (expected * 0.05).max(min_tol);
+        assert!(
+            (actual - expected).abs() <= tol,
+            "{label}: reported {actual:.2} ms vs oracle {expected:.2} ms (tol {tol:.2} ms)"
+        );
+    }
+}

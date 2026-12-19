@@ -4,8 +4,9 @@
 # Exit 1 if any gate fails. Exceptions are listed per-check with reasons.
 # Gates 18-20 guard the TUI: colour ownership, both-direction view cycling,
 # and history inspect-in-place. Gate 21 guards the async hot path against
-# synchronous std::fs; Gate 22 guards persistence modules against non-atomic
-# fs::write (see each gate).
+# synchronous std::fs; Gate 22 guards persistence/export modules against
+# non-atomic fs::write; Gate 23 checks target/release/rustress version parity
+# against Cargo.toml (see each gate).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -287,11 +288,12 @@ hits=$(awk '
   }' src/cli/args.rs)
 [ -z "$hits" ]; check "no raw -H/--cookie interpolation in CliError" $? "$hits"
 
-# 11. No bare `+` on ramp stage durations in the runner: u64 stage fields
-#     can overflow before validate runs. Use saturating_add or
-#     Config::total_duration(). Scoped to src/runner/ so the descriptive
-#     error string in core/config.rs is not a false positive.
-hits=$(grep -rnE "ramp_(up|down)_secs[[:space:]]*\+|steady_dur_secs[[:space:]]*\+|\+[[:space:]]*(cfg|self)\.(ramp_up_secs|steady_dur_secs|ramp_down_secs)" src/runner/ || true)
+# 11. No bare `+` on ramp stage durations in the runner or TUI: u64 stage
+#     fields can overflow before validate runs. Use saturating_add or
+#     Config::total_duration(). Scoped to src/runner/ and src/tui/ so the
+#     descriptive error string in core/config.rs is not a false positive.
+#     Explicit `as f64` float conversions are excluded.
+hits=$(grep -rnE "ramp_(up|down)_secs[[:space:]]*\+|steady_dur_secs[[:space:]]*\+|\+[[:space:]]*(cfg|self)\.(ramp_up_secs|steady_dur_secs|ramp_down_secs)|\b(ramp_up|ramp_down|steady)[[:space:]]*\+|\+[[:space:]]*(self\.)?(ramp_up|ramp_down|steady)\b" src/runner/ src/tui/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' | grep -vE '\+[[:space:]]*(self\.)?(ramp_up|ramp_down|steady)[[:space:]]+as[[:space:]]+f64' || true)
 [ -z "$hits" ]; check "no bare + on ramp stage durations" $? "$hits"
 
 # 12. Deadline-bounded sleep_until calls; computed in the gate 8/12
@@ -535,12 +537,13 @@ hits=$(no_sync_fs_in_hot_path src/runner/executor.rs src/templates/engine.rs)
 
 # 22. Persistence writes must be atomic (temp file + rename), never a raw
 #     fs::write to the final path: a crash mid-write must not leave a torn
-#     config/history/collection file. Scope: src/history/, src/collections/
-#     (when present), src/tui/theme.rs, and src/cli/. A write whose line names
-#     a tmp/temp path is the allowed first leg of temp+rename; history export
-#     destinations (`dest`) are caller-owned output, not store persistence
-#     (documented exception). #[cfg(test)] mod tests sections are out of
-#     scope; a cfg(test) item elsewhere in the file does not exempt the rest.
+#     config/history/collection/export file. Scope: src/history/,
+#     src/collections/ (when present), src/export/, src/tui/theme.rs, and
+#     src/cli/. A write whose line names a tmp/temp path is the allowed first
+#     leg of temp+rename; history export destinations (`dest`) are caller-owned
+#     output, not store persistence (documented exception). #[cfg(test)] mod
+#     tests sections are out of scope; a cfg(test) item elsewhere in the file
+#     does not exempt the rest.
 raw_fs_write_hits() {
   for file in "$@"; do
     awk '
@@ -563,10 +566,29 @@ raw_fs_write_hits() {
 persistence_files=$( {
   [ -d src/history ] && find src/history -name '*.rs'
   [ -d src/collections ] && find src/collections -name '*.rs'
+  [ -d src/export ] && find src/export -name '*.rs'
   [ -f src/tui/theme.rs ] && echo src/tui/theme.rs
   [ -d src/cli ] && find src/cli -name '*.rs'
 } 2>/dev/null )
 hits=$(raw_fs_write_hits $persistence_files)
 [ -z "$hits" ]; check "no raw fs::write in persistence modules" $? "$hits"
+
+# 23. Stale release binary check: if target/release/rustress exists, its
+#     `--version` token must match `version` in Cargo.toml so pre-release/eval
+#     runs never silently benchmark an outdated binary.
+#     Fix on failure: ./scripts/safe-cargo.sh build --release
+if [ -x target/release/rustress ]; then
+  cargo_version=$(grep -m1 '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+  bin_version=$(./target/release/rustress --version 2>/dev/null | head -n1 || true)
+  bin_tok=$(printf '%s\n' "$bin_version" | awk '{print $2}')
+  if [ "$bin_tok" = "$cargo_version" ]; then
+    check "target/release/rustress version matches Cargo.toml ($cargo_version)" 0 ""
+  else
+    check "target/release/rustress version matches Cargo.toml ($cargo_version)" 1 \
+      "stale release binary: got '${bin_version:-<empty>}', expected 'rustress $cargo_version'. Fix: ./scripts/safe-cargo.sh build --release"
+  fi
+else
+  check "target/release/rustress version matches Cargo.toml (absent, skipped)" 0 ""
+fi
 
 exit $fail
