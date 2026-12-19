@@ -19,7 +19,7 @@
 | **Deployment Target** | Desktop/local binary + crates.io library (`cargo install rustress`) | No servers, no Docker. Build-host safety via `scripts/safe-cargo.sh`. |
 | **Service Identifier** | `rustress` | Binary name, crate name, config/report naming. |
 
-Versioning note: semver is `0.2.0` (hardened platform release; local until approved for push/publish). Production *ceremony* with 0.x *freedom*: breaking flag/API renames are permitted in a minor bump only with visible aliases, deprecation notes, and an ADR (ADR-0002).
+Versioning note: semver is `0.2.0` (hardened platform release; in-tree 0.2.0 is local/unpublished until approved for push/publish — crates.io carries 0.1.3). Production *ceremony* with 0.x *freedom*: breaking flag/API renames are permitted in a minor bump only with visible aliases, deprecation notes, and an ADR (ADR-0002).
 
 ## 3. Target Users & Jobs-to-be-Done (JTBD)
 
@@ -46,7 +46,7 @@ Versioning note: semver is `0.2.0` (hardened platform release; local until appro
 
 - **Not Building (now):** Distributed/multi-host load generation, protocol support beyond HTTP(S) (no WebSocket/gRPC load), a hosted dashboard service, browser scripting (k6/Locust-style JS/Python user scripts).
 - **Not Supporting:** Unbounded operation of any kind — no unbounded retention, channels, maps, task spawns, idle pools, or response reads. Any feature needing unbounded state is out of scope until a bound exists.
-- **Deferred to spec/ADR:** OS-level sandbox enforcement (ADR-0001, 0.1.3), threshold pass/fail gates and multi-stage ramps (0.1.3+ candidates), `--json` summary + `NO_COLOR` (0.1.3 spec).
+- **Deferred (future, not shipped):** `_summary.json` schema v2 and the `ExperimentResult.query` → `origin` rename (export spec EX-1a, core-config CC-17). Sandbox enforcement (ADR-0001), threshold gates, multi-stage `--stage` ramps, `--json`, and `NO_COLOR` shipped in 0.2.0.
 
 ## 7. Authoritative Pointers
 

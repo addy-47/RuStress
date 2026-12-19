@@ -1,6 +1,6 @@
 # ADR-0001 — Resource ceiling: native OS-enforced sandbox on a child worker
 
-- **Status:** Accepted (2026-12-12, owner decision; amended 2026-12-12 and 2026-12-19). Implementation: 0.1.5–0.1.9 → 0.2.0, per `docs/cli-and-sandbox-spec.md`.
+- **Status:** Accepted (2026-12-12, owner decision; amended 2026-12-12 and 2026-12-19). Implementation: 0.1.5–0.1.9 → 0.2.0; contract in `docs/specs/cli-spec.md` ("Native sandbox ceiling" section; folded from `cli-and-sandbox-spec.md` 2026-12-19).
 - **Context:** RuStress bounds *planned* work (concurrency semaphore, pool caps, ring, capture caps), but nothing enforces a hard ceiling at runtime. Peak RSS is a clean linear function of `--max-concurrency` × per-connection read buffer (≈750 KB/in-flight on 8 MB bodies; 1000 in-flight ≈ 750 MB measured). A misconfigured or hostile run can still pressure the host.
 
 ## Decision

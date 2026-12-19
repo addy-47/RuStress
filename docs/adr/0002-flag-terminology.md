@@ -1,6 +1,6 @@
 # ADR-0002 — Flags may be renamed to industry-standard terminology
 
-- **Status:** Accepted (2026-12-12, owner decision; updated 2026-12-19 for 0.2.0 lock). Spec: `docs/cli-and-sandbox-spec.md`, `docs/specs/cli-spec.md`.
+- **Status:** Accepted (2026-12-12, owner decision; updated 2026-12-19 for 0.2.0 lock; amended 2026-12-19 doc-sync: shipped flag is repeatable `--stage`, specs corrected to match). Spec: `docs/specs/cli-spec.md`.
 - **Context:** RuStress is pre-1.0 with Production-tier ceremony and 0.x semver freedom. Its flag vocabulary diverged from cross-tool norms: bare-second durations (k6/wrk/hey/vegeta use Go-style `30s`/`2m`), `--users` where k6 says VUs and the model is closed, `--rate` where k6 says arrival rate. The owner chose rename freedom with visible deprecation aliases over additive-only.
 
 ## Decision
@@ -23,7 +23,7 @@
    - Threshold gates: repeatable `--threshold <metric><op><value>` (exit `1` on breach, exit `2` on malformed).
    - Machine output: `--json` (single JSON document on stdout).
    - TLS & protocol controls: `--insecure`, `--cacert <PATH>`, `--http2` (removing unconditional `danger_accept_invalid_certs(true)` from the default contract).
-   - Multi-stage ramps: `--stages <spec>` (pure-function schedule planned for 0.1.8).
+   - Multi-stage ramps: repeatable `--stage <dur>:<target>` (e.g. `--stage 10s:50 --stage 30s:250`), pure-function schedule. Conflicts with `--duration`/`--ramp-up`/`--ramp-down` and closed-loop flags (exit `2`).
    - Precedence tier: `CLI > env > file > defaults`.
 
 ## Consequences

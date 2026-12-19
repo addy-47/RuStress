@@ -176,7 +176,7 @@ Measured at 500 RPS against the dummy's 8 MB `/big` route, pool settings held co
 
 The same 1000 in-flight run against a small-body route peaks at about 7 MB — the buffer never grows past what a small response needs. The default `--max-concurrency 128` caps the worst case at roughly 96 MB. Raising it is a genuine trade-off: a slow target needs more in-flight requests to sustain a given rate, and when the ceiling binds, RuStress drops and counts instead of queueing (see [Load models](#load-models)). `--pool-max-idle-per-host` is a separate knob: it bounds sockets retained *after* requests finish, which trades handshake overhead against retained memory.
 
-Explore the trend with `cargo run --release --example bounded_memory` (it walks 8 → 32 → 64 in-flight at 400 RPS with the target in the same process, so its figures read high and stop below the table's top rows).
+Explore the trend with `./scripts/safe-cargo.sh run --release --example bounded_memory` (from a source checkout; plain `cargo run` also works on an unconstrained host) (it walks 8 → 32 → 64 in-flight at 400 RPS with the target in the same process, so its figures read high and stop below the table's top rows).
 
 ## Library usage
 
@@ -203,14 +203,7 @@ engine.run(tokio_util::sync::CancellationToken::new()).await;
 
 ## Development
 
-Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the verification gates, and testing conventions. The short version: every cargo command goes through `./scripts/safe-cargo.sh` (it caps build memory so a build cannot take the host with it), and the gates are
-
-```bash
-./scripts/safe-cargo.sh fmt --check
-./scripts/safe-cargo.sh clippy --all-targets -- -D warnings
-./scripts/safe-cargo.sh test --all-targets
-./scripts/safe-cargo.sh test --doc
-```
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing conventions, and the canonical verification-gate list (`AGENTS.md` §3, run as `make check`). The short version: every cargo command goes through `./scripts/safe-cargo.sh` (it caps build memory so a build cannot take the host with it).
 
 Tests run against the real dummy server on real sockets; there are no mocks. Behavioural contracts live in [`docs/specs/`](docs/specs/), decisions in [`docs/adr/`](docs/adr/), and the session ledger in [`docs/work_log.md`](docs/work_log.md).
 

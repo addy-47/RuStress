@@ -26,10 +26,10 @@ A load generator points at servers it does not control. Assume every response is
 
 ## 3. Sandbox / resource ceiling
 
-Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. The 0.1.3 decision (your pick over the recommended watchdog): OS-enforced `rlimit` on a **child worker process** under a terminal-owning supervisor — see ADR-0001 and `docs/cli-and-sandbox-spec.md`. Hard invariants:
+Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a runtime kill-switch. Shipped in 0.2.0 (ADR-0001, contract in `docs/specs/cli-spec.md` "Native sandbox ceiling"): a terminal-owning supervisor re-execs the load engine as a **child worker** under `systemd-run --user --scope` (`MemoryMax`/`CPUQuota`/`RLIMIT_CPU`) on Linux cgroup v2, with an in-process RSS watchdog fallback under `--sandbox=auto`. Hard invariants:
 
 - A limit kill must never skip terminal restoration (`cli-and-tui.md` §5). Never `rlimit` the supervisor process itself.
-- `RLIMIT_RSS` is unenforced on modern Linux. **`RLIMIT_AS` is not an RSS proxy:** it caps virtual address space, and a threaded Rust/Tokio binary reserves large virtual arenas at startup, so a fudge factor either panics the child with `ENOMEM` at ~20 MB RSS or protects nothing (tech-lead review of ADR-0001). Phase 2 design: cgroup v2 `memory.max`/`cpu.max` via `systemd-run --user --scope` (the `safe-cargo.sh` mechanism) as primary; in-process RSS watchdog (`/proc/self/statm`, graceful cancel + drain) as library fallback; `RLIMIT_CPU` on the child (CPU limits are accurate).
+- `RLIMIT_RSS` is unenforced on modern Linux. **`RLIMIT_AS` is not an RSS proxy:** it caps virtual address space, and a threaded Rust/Tokio binary reserves large virtual arenas at startup, so a fudge factor either panics the child with `ENOMEM` at ~20 MB RSS or protects nothing (tech-lead review of ADR-0001). Mechanism: cgroup v2 `MemoryMax`/`CPUQuota` via `systemd-run --user --scope` (the `safe-cargo.sh` mechanism) as primary; in-process RSS watchdog (`/proc/self/statm`, graceful cancel + drain) as library/fallback path; `RLIMIT_CPU` on the child (CPU limits are accurate).
 - Host protection (above) and target protection (error-rate/latency circuit breaker, k6 `abortOnFail` style) are separate concepts. Never merge them into one flag.
 - Library embedders get the in-process watchdog path; the supervisor pattern is a binary concern.
 
@@ -40,4 +40,4 @@ Design bounds (semaphores, pool caps, ring) limit *planned* work; they are not a
 
 ## 5. Release hygiene
 
-`cargo publish` excludes `.agents/`, `docs/` is not shipped either (check `exclude` in `Cargo.toml` when adding top-level paths). `cargo doc --no-deps` warning-free and clippy `-D warnings` clean before publishing (see `stack-conventions.md`).
+`cargo publish` excludes `.agents/` and `/docs/skills` (see `exclude` in `Cargo.toml`); check that list when adding top-level paths. `cargo doc --no-deps` warning-free and clippy `-D warnings` clean before publishing (see `stack-conventions.md`).

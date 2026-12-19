@@ -10,7 +10,7 @@ repository = "https://github.com/addy-47/RuStress"
 documentation = "https://docs.rs/rustress"
 keywords = ["load-testing", "benchmark", "tui", "performance", "http"]
 categories = ["command-line-utilities", "development-tools::profiling"]
-exclude = ["/.agents", "/.github", "/sandbox", "/temp", "/.qwen", "/public", "/rustress", "/scripts", "/.scratch"]
+exclude = ["/.agents", "/.github", "/sandbox", "/temp", "/.qwen", "/public", "/rustress", "/scripts", "/.scratch", "/docs/skills"]
 
 [lib]
 name = "rustress"

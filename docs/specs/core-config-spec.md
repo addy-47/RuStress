@@ -45,7 +45,7 @@
 ### Snapshot and result types
 
 - **CC-16 (MUST)** `StatsSnapshot` carries `measurement_valid`, computed once by the collector (`dropped_scheduled == 0`). Consumers read it; nobody recomputes it.
-- **CC-17 (MUST)** 0.1.3 baseline: `ExperimentResult.query` carries the origin label (`custom`, `script`, or `shell`), exported as the CSV `label` column. **[0.2.0 planned]** Rename to `ExperimentResult.origin` (keeping `#[serde(alias = "query")]` during migration) so the field name matches its meaning.
+- **CC-17 (MUST)** Current shipped behaviour: `ExperimentResult.query` carries the origin label (`custom`, `script`, or `shell`), exported as the CSV `label` column. **[future, not shipped]** Rename to `ExperimentResult.origin` (keeping `#[serde(alias = "query")]` during migration) so the field name matches its meaning.
 
 ## Bounds table (contractual values)
 
@@ -67,8 +67,8 @@
 | `STATS_CHANNEL_CAPACITY` | 64 | Bounded stats-frame channel |
 | `HISTOGRAM_LOW_US` / `HIGH_US` / `SIGFIGS` | 1 / 600,000,000 / 3 | HDR histogram range and precision |
 | `HISTOGRAM_SHARDS` | 16 | Histogram shards merged at snapshot |
-| `MAX_HISTORY_ENTRIES` **[0.2.0 planned]** | 500 | Local TUI history store entry cap (ADR-0009) |
-| `MAX_HISTORY_TOTAL_BYTES` **[0.2.0 planned]** | 50 MiB | Local TUI history store aggregate byte cap (ADR-0009) |
+| `MAX_HISTORY_ENTRIES` | 500 | Local TUI history store entry cap (ADR-0009) |
+| `MAX_HISTORY_TOTAL_BYTES` | 50 MiB | Local TUI history store aggregate byte cap (ADR-0009) |
 
 ## Errors
 
@@ -80,8 +80,7 @@
 - Integration tests at the binary seam for TOML strictness and exit code 2 on invalid configuration.
 - Positive controls: every ceiling accepts its exact maximum and ordinary mid-range workloads.
 
-## Open questions / 0.2.0 planned additions
+## Open questions / future additions
 
-- Environment-variable precedence tier (`CLI > env > file > defaults`) is locked for 0.2.0 (`docs/cli-and-sandbox-spec.md`); 0.1.3 baseline is `CLI > file > defaults`.
-- TLS defaults shift to certificate verification enabled (`--insecure`, `--cacert`, `--http2` opt-in).
-- Multi-stage ramp config (`--stages`) and sandbox ceiling bounds (`--max-rss-mb`, `--max-cpu-secs`, `--cpus`, `--sandbox`) land in 0.1.5–0.1.9.
+- `ExperimentResult.query` → `origin` rename (CC-17) and summary schema v2 (export spec EX-1a) are future work; current behaviour is `query` and `schema_version: 1`.
+- Shipped in 0.2.0: environment precedence tier (`CLI > env > file > defaults`), TLS verification by default (`--insecure`, `--cacert`, `--http2` opt-in), repeatable `--stage`, sandbox ceiling bounds (`--max-rss-mb`, `--max-cpu-secs`, `--cpus`, `--sandbox`).

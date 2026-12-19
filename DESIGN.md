@@ -47,7 +47,7 @@ All foreground and `on_accent` pairings are checked against **WCAG AA >= 4.5:1**
 
 ## Light (`rustress-light`) Tokens — Warm Cream
 
-Opaque warm cream palette with zero `Color::Reset` tokens. Every pairing passes WCAG AA >= 4.5:1.
+Opaque warm cream palette with zero `Color::Reset` tokens. Every pairing passes WCAG AA >= 4.5:1. Token values synced to `src/tui/theme.rs` 2026-12-19 (ratios recomputed from the shipped hex values).
 
 | Token | Hex | Role |
 |---|---|---|
@@ -56,12 +56,12 @@ Opaque warm cream palette with zero `Color::Reset` tokens. Every pairing passes 
 | `highlight` | `#E1DACF` | Selected row / active input background |
 | `border` | `#C4BCAE` | Quiet structural frame |
 | `text` | `#1F1E1C` | Primary foreground |
-| `subtle` | `#546174` | Secondary labels / muted `ru` | 5.91:1 on `bg`, 6.29:1 on `surface`, 5.44:1 on `highlight` |
-| `primary` (ember) | `#B23A12` | Action, focus, `STRESS` | 5.62:1 on `bg`, 5.99:1 on `surface`, 5.18:1 on `highlight` |
-| `secondary` (teal) | `#00695F` | Live data, success state | 6.19:1 on `bg`, 6.59:1 on `surface`, 5.70:1 on `highlight` |
-| `warn` (amber) | `#8A5300` | Warning, draining, degraded state | 5.95:1 on `bg`, 6.33:1 on `surface`, 5.47:1 on `highlight` |
-| `error` (red) | `#B91C2C` | Error, failure, INVALID badge | 6.04:1 on `bg`, 6.43:1 on `surface`, 5.56:1 on `highlight` |
-| `on_accent` | `#FFFFFF` | Text on filled dark accents | >= 5.99:1 on all four accents |
+| `subtle` | `#545048` | Secondary labels / muted `ru` | 7.17:1 on `bg`, 6.51:1 on `surface`, 5.78:1 on `highlight` |
+| `primary` (ember) | `#A6340E` | Action, focus, `Ru` | 6.02:1 on `bg`, 5.46:1 on `surface`, 4.85:1 on `highlight` |
+| `secondary` (teal) | `#005F56` | Live data, success state | 6.78:1 on `bg`, 6.15:1 on `surface`, 5.46:1 on `highlight` |
+| `warn` (amber) | `#7A4800` | Warning, draining, degraded state | 6.82:1 on `bg`, 6.19:1 on `surface`, 5.49:1 on `highlight` |
+| `error` (red) | `#A81826` | Error, failure, INVALID badge | 6.65:1 on `bg`, 6.04:1 on `surface`, 5.36:1 on `highlight` |
+| `on_accent` | `#F5F2EB` | Text on filled dark accents | >= 6.02:1 on all four accents |
 
 ## Semantic Rules
 

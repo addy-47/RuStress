@@ -6,7 +6,7 @@ description: RuStress Rust stack conventions — edition/MSRV, traits, clippy/ru
 
 Ground truth: Rust **edition 2024, MSRV 1.88** (`Cargo.toml`, `rust-toolchain.toml`), `rustfmt.toml`, single crate (lib + bin). Verified 2026-12-12. Do not raise MSRV or job counts casually (`infra-and-security.md` §1).
 
-## 1. Verification gates (all four, sequential, via safe-cargo)
+## 1. Verification gates (canonical list: `AGENTS.md` §3 / `make check`; sequential, via safe-cargo)
 
 ```bash
 ./scripts/safe-cargo.sh fmt --check
@@ -15,7 +15,7 @@ Ground truth: Rust **edition 2024, MSRV 1.88** (`Cargo.toml`, `rust-toolchain.to
 ./scripts/safe-cargo.sh test --doc
 ```
 
-Plus `cargo doc --no-deps` warning-free before publishing. **Zero `#[allow(...)]` suppressions** — fix the lint, don't silence it. Zero warnings left unreviewed.
+Plus `cargo doc --no-deps` warning-free before publishing. **Zero `#[allow(...)]` suppressions in `src/`** — fix the lint, don't silence it (recorded exception: `benches/eval/` `too_many_arguments` allows). Zero warnings left unreviewed.
 
 ## 2. Traits and types
 
@@ -39,7 +39,7 @@ Decide once at construction (`PreparedRequest::new`): method parsing, header val
 - File named after its parent module; catch-all modules (`utils`, `models`, `helpers`).
 - `unsafe` outside `tui/guard.rs` without an ADR; `println!` diagnostics in library code (use `tracing`).
 
-## 6. Mechanical review gates
+## 5. Mechanical review gates
 
 Mechanical checks live in `scripts/lint-gates.sh` (wired into `make check` and CI), not in reviewer memory. Run it on every diff; a FAIL needs a fix or a written, ticketed exception in the script header. The script encodes the old grep table (executor `expect(`, swallowed joins, cache clones, `pub mod cli`, `anyhow` leakage, dead constants, unguarded sleeps, `content_length()`, latency mislabels) plus the 0.1.3 gates: no raw `-H`/`--cookie` interpolation in `CliError` formats (credential leak), no bare `+` on ramp stage durations, and deadline-bounded `sleep_until` calls — extend the script, never a prose checklist, when a new mechanical class appears. Each new gate is proven red-on-seeded-defect and green-on-fix in a scratch copy before it lands.
 
@@ -49,6 +49,6 @@ Reviewer judgment (what scripts cannot check), per `.agents/roles/reviewer.md`:
 3. Hot-path payload sweep: run the diff mentally on 64 B, 4 KB, and 8 MB responses, success and error.
 4. Complexity budget: challenge any new >80-line custom parser/scanner/state machine; prefer platform features.
 
-## 5. File grammar
+## 6. File grammar
 
 `use` (std → external → `crate::` → `super::`) → constants → types → `impl` → helpers → `#[cfg(test)] mod tests`. One responsibility per file; >~600 lines needs justification. Tests/benches/examples carry the standard header block (filename, category, component, prerequisites, exact execution command) — see any file in `tests/`.

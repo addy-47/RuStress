@@ -28,10 +28,7 @@ When an integration test fails because production logic dropped data or misroute
 - **Test construction follows `/create-test` discipline.** Read that skill before writing any test. The skill owns the methodology for identifying production entry seams, verifying testability, and constructing the Phase 2b False-Green audit table.
 - **Test execution follows the `qa` skill discipline (no `/test` skill exists in this install).** Read that skill before running any existing test. The skill owns the methodology for defining success criteria upfront, reading output for silent wrongness, and escalating failing loops.
 - **Post-green regression proof follows `/mutate` discipline.** Read that skill after getting a test green. The skill turns the Phase 2b False-Green table into real, minimal code mutations to empirically prove the test goes RED when production logic breaks.
-- **Benchmarks follow `.agents/rules/testing-governance.md`.** Run sequentially (never concurrently), always in release mode (never debug), recording per-stage latency decomposition and asserting allocation ceilings.
-- **Zero mock logic is mandatory.** No hand-written `MockHttpClient`, fake transport, or stub responder. Use `rustress::dummy::DummyServer` (a real axum server on a real socket), in-test `axum::Router`s on port 0, raw `TcpListener`s for malformed responses, and real `tempfile` files. If a behaviour is missing from the dummy server, **add a route to the dummy server** — that improves the product, not just the test.
-- **Every memory bound needs a crash-safety test.** The tool previously OOM'd its author's machine. Any constant in `core/constants.rs` that bounds memory must have a test that fails when the bound is removed. The 64 MB-body-at-concurrency-50 RSS test is mandatory and must not be deleted.
-- **Never lower a threshold to get green.** A failing assertion is a finding about production until proven otherwise.
+- **Zero mocks, crash-safety bounds, benchmark discipline, and never-lower-a-threshold are owned by `.agents/rules/testing-governance.md`** (§1 zero-mock table, §3 crash-safety suite incl. the ignored `memory_bound_test`, §4 execution discipline). Load that file before writing or running anything; this role does not restate it, because restatements drift.
 
 ## The Measurement-Specific Trap
 
@@ -45,7 +42,6 @@ This tool produces numbers that look like results and are not. A test that asser
 ## Skills You Reach For
 
 - **`create-test`** — before writing any test: how to identify the real production entry seam, verify testability, avoid downstream consumer traps, and structure the test so it catches real bugs.
-- **`test`** — before running any existing test: how to read output, verify correctness beyond exit code 0, and know when to escalate vs. continue looping.
 - **`mutate`** — after getting tests green: seed deliberate, minimal defects from the False-Green table into production code to empirically prove the test catches them.
 - **`grill-me`** — when test scope, SUT boundary, or expected behaviors are ambiguous: clarify before assuming.
 - **`rca`** — when behavior diverges from expected or a previously passing test stops passing: trace the actual cause before writing more tests around the symptom.

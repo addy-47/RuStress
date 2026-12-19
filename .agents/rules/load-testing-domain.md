@@ -18,7 +18,7 @@ RuStress speaks the industry vocabulary below. The canonical 0.2.0 contract foll
 | **Dropped iterations** | Open-model iterations that could not start within the bounded permit wait. | `dropped_scheduled` — surfaced in TUI and headless summary |
 | **`service_time`** | Request start → response complete. Describes the target alone. | `service_time` HDR histogram (`*_service_ms`) |
 | **`queue_wait`** | Scheduled instant → request start (permit wait / dispatch delay). Describes generator backlog. | `queue_wait` (`avg_queue_wait_ms`; component of `latency`) |
-| **`latency` (end-to-end)** | Scheduled instant → response complete (`queue_wait + service_time` from a single clock read). Describes target *plus* generator delay. | `latency` HDR histogram (`*_latency_ms`, planned 0.1.5+ / 0.2.0) |
+| **`latency` (end-to-end)** | Scheduled instant → response complete (`queue_wait + service_time` from a single clock read). Describes target *plus* generator delay. | `latency` HDR histogram (`*_latency_ms`) |
 
 State the load model in every report — a latency number without its model is not interpretable.
 
@@ -37,7 +37,7 @@ Do not add a `--type` enum — intent is expressed through rate/VUs + ramp/stage
 
 ## 3. Ramps, Stages, and Thresholds
 
-- **Single ramp & multi-stage profiles:** `runner/ramp.rs` models ramp-up → steady → ramp-down as pure functions of elapsed time. Multi-stage profiles (`--stages`, planned 0.1.8) extend this while preserving pure-function shape.
+- **Single ramp & multi-stage profiles:** `runner/ramp.rs` models ramp-up → steady → ramp-down as pure functions of elapsed time. Multi-stage profiles (repeatable `--stage <dur>:<target>`, open-loop only) extend this while preserving pure-function shape; `--stage` conflicts with `--duration`/`--ramp-up`/`--ramp-down` (exit `2`).
 - **Thresholds (k6-style):** repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) evaluated purely on post-drain `StatsSnapshot`. Breach exits `1` naming each breach on stderr; malformed exits `2` before workers spawn.
 - **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode).
 - **End-time bound:** every wait clamps to `start + total_duration()` (`end_time`). `sleep_until` deadlines are `min(next_deadline, end_time)`.

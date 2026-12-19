@@ -4,7 +4,7 @@
 
 RuStress is one crate publishing a library (`rustress`) and a binary (`rustress`). The binary is a thin shell; the library is the product. This spec fixes module shape, dependency direction, and cross-seam contracts. Per-seam behaviour lives in the seam specs.
 
-Out of scope: sandbox resource ceilings, flag renames, thresholds, and machine-readable summary mode. Those are future work governed by ADRs and `docs/cli-and-sandbox-spec.md`.
+Sandbox resource ceilings, flag renames, thresholds, and machine-readable summary mode shipped in 0.2.0; their contracts live in `docs/specs/cli-spec.md`.
 
 ## User stories
 
@@ -35,6 +35,7 @@ Out of scope: sandbox resource ceilings, flag renames, thresholds, and machine-r
 | `runner` | Scheduling, execution, client, ramp, retention ring, controller, stats glue | `core`, `metrics`, `templates` |
 | `tui` | Configurator + dashboard, `TerminalGuard` | `core`, `runner` controller/snapshot only |
 | `export` | CSV/JSON/summary writers | `core`, `runner` result types |
+| `history` | Bounded local run-history store (ADR-0009) | `core` |
 | `dummy` | Production axum target server | axum, `core` constants |
 | `cli` | Binary-only clap shell and dispatch | library root and subsystem modules |
 
@@ -62,5 +63,4 @@ Decision records: `docs/adr/0001-sandbox-resource-ceiling.md`, `0002-flag-termin
 
 ## Open questions
 
-- Sandbox enforcement implementation (ADR-0001, locked for 0.1.5–0.1.9 → 0.2.0 in `docs/cli-and-sandbox-spec.md`).
 - Real-time steering of a running load from the TUI (currently observation only).

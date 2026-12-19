@@ -27,8 +27,8 @@
 
 ## Snapshot fields (contract)
 
-- **0.1.3 baseline:** Totals: `requests`, `success`, `failures`, `inflight`, `dropped_scheduled`, `dropped_results` (ring evictions), `bytes`. Percentiles over service time: `p50`/`p90`/`p95`/`p99`/`max`/`mean` (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid` (single-owner on `StatsSnapshot`).
-- **[0.2.0 planned]:** Add a dedicated sharded end-to-end **`latency` histogram** (`queue_wait + service_time`) alongside the `service_time` histogram. Expose **`p99.9`** and **`min`** on both distributions in `StatsSnapshot` with consistent explicit unit suffixes (`_service_ms` vs `_latency_ms`, or `_us` where specified). `measurement_valid` remains single-owner on `StatsSnapshot`.
+- **Active (0.2.0):** Totals: `requests`, `success`, `failures`, `inflight`, `dropped_scheduled`, `dropped_results` (ring evictions), `bytes`. Percentiles over service time: `p50`/`p90`/`p95`/`p99`/`max`/`mean` (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid` (single-owner on `StatsSnapshot`).
+- Sharded end-to-end **`latency` histogram** (`queue_wait + service_time`) ships alongside the `service_time` histogram. Both distributions expose **`p99.9`** and **`min`** in `StatsSnapshot` (`*_service_ms` vs `*_latency_ms`). `measurement_valid` remains single-owner on `StatsSnapshot`.
 
 ## Vocabulary
 
@@ -47,6 +47,6 @@
 - Success-plus-error, error-key budget, sample-marker, and validity unit tests at the collector seam (the only seam that can inject `success=true` with an error).
 - Release aggregation bench with construction-baseline-subtracted allocation deltas.
 
-## Open questions / 0.2.0 planned work
+## Open questions
 
-- Dedicated `latency` histogram (`queue_wait + service_time`) alongside `service_time` histogram, plus `p99.9` and `min`, is locked for 0.1.5–0.1.9 → 0.2.0.
+- None for 0.2.0 surface. Summary-schema unit suffixes (`_us` in `_summary.json` v1) are reconciled under the future schema v2 (export spec EX-1a).

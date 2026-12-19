@@ -30,4 +30,4 @@ Upstream `backend-contracts.md` assumes a server: versioned `/api/<service>/v1` 
 
 ## 5. Breaking changes
 
-Pre-1.0 semver: breaking public-API or flag changes are allowed in a minor bump **only** with a changelog entry and an ADR when the change is architectural (ADR-0002 is the current example). Silent contract changes are banned regardless of version. A contract change propagates in the same change to: TUI, exporters, `tests/`, examples, README flag table.
+Pre-1.0 semver: breaking public-API or flag changes are allowed in a minor bump **only** with visible aliases kept at least one minor release, a deprecation note in `--help`, a changelog entry, and an ADR (ADR-0002 rule — every rename, not only architectural ones). Silent contract changes are banned regardless of version. A contract change propagates in the same change to: TUI, exporters, `tests/`, examples, README flag table.

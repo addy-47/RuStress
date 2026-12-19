@@ -47,7 +47,7 @@ Before publishing, `cargo doc --no-deps` (via the wrapper) must also be warning-
 
 - **Zero mocks.** Tests stand up the real `DummyServer` (production axum code) on real sockets, or a real in-test axum/`TcpListener` server when a fixture needs a shape the dummy server does not have. Missing fixture behaviour means adding a real dummy route.
 - Tests assert on observable exits at the production seam (engine → real socket → `StatsSnapshot` / report files / exit code), never on private state or call counts.
-- Memory regression tests that allocate hundreds of megabytes stay `#[ignore]`d locally; run them explicitly with `cargo test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]`.
+- Memory regression tests that allocate hundreds of megabytes stay `#[ignore]`d locally; run them explicitly with `./scripts/safe-cargo.sh test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]`.
 - Every bound ships with a crash-safety test, and new crash-safety tests are mutation-checked: seed the defect, confirm the test goes red, revert, confirm green.
 - Never lower a threshold to get green. A failing assertion is a finding about production code.
 

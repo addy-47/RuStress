@@ -27,19 +27,16 @@ Before touching anything, ask:
 
 If you cannot answer "what bounds this?" for new per-request state, you are not ready to write it.
 
-## Invariants (do not break these regardless of what the code looks like today)
+## Invariants (owned by the rule files — this role does not restate them)
 
-- **Bounded memory is non-negotiable.** Every per-request structure has a configured ceiling. Aggregate accuracy is O(1) in memory (atomics + HDR histograms); per-request samples exist only for report export and live in a fixed-capacity ring whose evictions are counted and reported.
-- **Target-supplied strings are untrusted.** Response bodies are capped and truncation is marked. Maps keyed by error text have a bounded key space with an overflow bucket. A target that returns a unique error string per request must not be able to grow a map.
-- **Decide once at construction.** Method parsing, header validation, `content-type` detection, `@file` body loading, and template *compilation* belong in `PreparedRequest::new`, not in the per-request path. Never construct a `minijinja::Environment` per request.
-- **Never materialise a full response body.** Stream with `Response::chunk()`. `Response::bytes()` and `Response::text()` are banned in the executor.
-- **Concurrency is bounded at spawn, not just at execution.** A semaphore acquired inside a spawned task bounds concurrent work but not task count. Acquire the permit before spawning; when saturated, drop and count.
-- **Open-loop requests are dropped, never queued, when saturated.** Queueing converts a generator limit into apparent target latency. A non-zero `dropped_scheduled` invalidates the run's latency figures and must be surfaced.
-- **Terminal takeover lives behind `tui::TerminalGuard` and nothing else.** Teardown is in `Drop`. `panic = "abort"` is banned in every profile because it skips destructors.
-- **Execution context is chosen deliberately.** Blocking file I/O goes through `spawn_blocking`; async tasks handle sockets. Never block a runtime worker.
-- **Contract changes are never silent.** Changing `ExperimentResult`, `StatsSnapshot`, a config field, or the report format propagates to the TUI, the exporters, and `tests/`. Flag it before touching it.
-- **Failure is handled, never swallowed.** No `let _ = fallible()`. Errors propagate or are logged with `tracing::`.
-- **No `unwrap()` or `expect()` in production paths,** except where an invariant is enforced at construction from compile-time constants.
+The invariants for this work live in exactly one place each. Load the matching rule before touching code; a restatement here would drift (the ADR-0008 permit-wait omission happened in a restated copy):
+
+- Bounded memory, constant hierarchy, aggregate caps → `.agents/rules/architecture-invariants.md` §3/§6; ADR-0003.
+- Hot path (decide-once-at-construction, streaming, permit-before-spawn, bans) → `.agents/rules/stack-conventions.md` §3/§4.
+- Terminal safety, signal paths, exit precedence → `.agents/rules/cli-and-tui.md` §5; ADR-0006.
+- Measurement validity, snapshot authority → `.agents/rules/telemetry-seams.md`; ADR-0004, ADR-0008 (bounded permit wait).
+- Hostile-target handling → `.agents/rules/infra-and-security.md` §2.
+- Contract changes (never silent; propagation to TUI/exporters/tests) and error discipline (no `unwrap`/`expect`/`let _ =` in production) → `.agents/rules/backend-contracts.md` §5/§1.
 
 ## Code Behavior
 

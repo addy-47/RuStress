@@ -1,6 +1,6 @@
 # Rules
 
-Stable, RuStress-calibrated contracts for agents. Load only the files that match the task. Every file here was rewritten fresh during the 2026-12-12 ai-duct-tape calibration — generic upstream text survives only where it matches this codebase. Hardened 2026-12-12 (Phase 1 retro) against the Phase 1 audit findings (F-01–F-44, recorded in `docs/work_log.md`) and the tech-lead source review: aggregate-byte bounds, mechanical grep gates (`stack-conventions.md` §6), signal-path P0, snapshot single-owner, `measurement_valid` on the snapshot, dead-constant ban, test-first pipeline (`testing-governance.md` §6).
+Stable, RuStress-calibrated contracts for agents. Load only the files that match the task. Every file here was rewritten fresh during the 2026-12-12 ai-duct-tape calibration — generic upstream text survives only where it matches this codebase. Hardened 2026-12-12 (Phase 1 retro) against the Phase 1 audit findings (F-01–F-44, recorded in `docs/work_log.md`) and the tech-lead source review: aggregate-byte bounds, mechanical grep gates (`stack-conventions.md` §5), signal-path P0, snapshot single-owner, `measurement_valid` on the snapshot, dead-constant ban, test-first pipeline (`testing-governance.md` §6).
 
 ## Rule Index
 
@@ -15,4 +15,4 @@ Stable, RuStress-calibrated contracts for agents. Load only the files that match
 | [testing-governance.md](testing-governance.md) | Writing/running tests or benchmarks | Zero mocks, crash-safety tests, mutation lifecycle |
 | [stack-conventions.md](stack-conventions.md) | Writing Rust anywhere | MSRV 1.88, clippy `-D warnings`, hot path, banned antipatterns |
 
-Roles live in `../roles/`; the canonical `rustress` skill lives in `../skills/rustress/` (source of truth; the `~/.gemini/config/skills/rustress/` copy is a mirror). Rules define invariants. Skills define procedure. Roles define ownership.
+Roles live in `../roles/`; the canonical consumer `rustress` skill lives at `docs/skills/rustress/` in the repo root (source of truth for agents in *other* codebases load-testing with this tool; global harness copies are symlinks to it — see `AGENTS.md` §7). It is not a project skill. Rules define invariants. Skills define procedure. Roles define ownership.

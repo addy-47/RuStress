@@ -42,11 +42,12 @@ These exist because the tool OOM'd its author's machine. Every bound needs a tes
 - **Realistic-payload rule (retro):** hot-path tests and bench stages must cross the capture/size thresholds they interact with (64 B, 4 KB, and 8 MB responses) — a bench that only ever sees 64-byte bodies cannot catch capture-allocation bugs.
 - Phase 1 crash-safety additions (0.1.3): signal teardown seam (SIGINT/SIGTERM handler breaks loop and drains — structural grep plus cancellation-token proxy test); `MAX_DRAINED_BODY_BYTES` enforcement on a >8 MiB/streamed body (dummy `/sized` or infinite route); aggregate template-cache byte cap; fast `run_rps` cancellation at low RPS (0.05 RPS must cancel in well under one period); exit `1` on a shed run; `deny_unknown_fields` TOML rejection; checked `total_duration()` at `u64` extremes. Each carries a `MUTANT:` intent line and mutation proof (§5) before its ticket closes.
 
-**Hazard:** the `/big`-route memory tests allocate hundreds of MB and are `#[ignore]`d locally by design. Run explicitly: `cargo test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]` — that decision belongs to the person at the keyboard. CI runs them on a disposable runner.
+**Hazard:** the `/big`-route memory tests allocate hundreds of MB and are `#[ignore]`d locally by design. Run explicitly: `./scripts/safe-cargo.sh test --test memory_bound_test -- --ignored`. Do not remove the `#[ignore]` — that decision belongs to the person at the keyboard. CI runs them on a disposable runner.
 
 ## 4. Execution discipline
 
 - Always through `./scripts/safe-cargo.sh`; sequential only (contention invalidates timing/RSS); benchmarks/perf always `--release`.
+- **Test-data isolation (retro S4, session `b2a4314e`):** tests never write to the developer's real data dir. Anything touching the history store sets `RUSTRESS_DATA_DIR` (or `XDG_DATA_HOME`) to a fresh tempdir first; a test run that leaves files in `~/.local/share/rustress/runs/` is a failing test, not residue to clean up later.
 - Exit code 0 is not evidence. State expected values first; check semantics (p99 ordering, `dropped_scheduled`, bytes on chunked responses), not just "completed".
 - External-target tests are `#[ignore]`d opt-in. Never lower a threshold to get green — a failing assertion is a finding about production.
 
@@ -58,7 +59,7 @@ Roles: Test Engineer produces evidence; QA Engineer audits and gates. Neither ap
 
 ## 6. Phase 1 test-first pipeline (retro, 2026-12-12)
 
-Per ticket: Test Engineer audits existing tests against `create-test`, fixes false-greens, writes new seam tests, publishes baseline → Backend Engineer implements → Reviewer signs off → Architect verifies. **Loop-back rule:** when the Backend Engineer introduces a new heuristic, formula, or concurrency branch that the pre-written tests do not cover, the ticket returns to the Test Engineer for targeted adversarial edge-case tests before Architect sign-off. Test Engineer never edits `src/`; Backend Engineer never edits `tests/` in the same ticket. One incremental commit per ticket, made by the subagent that owns the change. A test that mirrored 0.1.2 broken behaviour (e.g. exit `0` on shed runs, `Latency` label on service time) is rewritten against the Phase 1 spec, not deleted to get green.
+Per ticket: Test Engineer audits existing tests against `create-test`, fixes false-greens, writes new seam tests, publishes baseline → Backend Engineer implements → Reviewer signs off → Architect verifies. **Loop-back rule:** when the Backend Engineer introduces a new heuristic, formula, or concurrency branch that the pre-written tests do not cover, the ticket returns to the Test Engineer for targeted adversarial edge-case tests before Architect sign-off. Test Engineer never edits `src/`; Backend Engineer never edits `tests/` in the same ticket. One incremental commit per ticket, made by the subagent that owns the change. **Retro loop-back (retro S8):** every BLOCKER or user-reported defect becomes a new failing test, a new `lint-gates.sh` gate, or an explicit waiver line in `docs/work_log.md` — no silent fixes, including visual/TUI defects (see `cli-and-tui.md` §7). A test that mirrored 0.1.2 broken behaviour (e.g. exit `0` on shed runs, `Latency` label on service time) is rewritten against the Phase 1 spec, not deleted to get green.
 
 ## 7. Eval harness and forced-drain signal governance (0.1.3 retro)
 

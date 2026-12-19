@@ -7,7 +7,8 @@ description: Load-test HTTP endpoints with the RuStress CLI. Use when asked to b
 
 RuStress is a terminal-native load generator written in Rust. It ships as
 one crate with a library and a binary (`rustress`), version **0.1.3**
-(in-tree `Cargo.toml`; check crates.io before assuming it is published).
+(the released version on crates.io; this skill describes released
+binaries only, never an unreleased source tree).
 It drives HTTP traffic with `tokio`, shows live percentiles in a `ratatui`
 dashboard or a plain-text headless summary, and exports bounded CSV/JSON
 reports.
@@ -34,17 +35,18 @@ a local rehearsal, start the built-in target: `rustress dummy --port 9090`.
 
 Completion: model, URL, and duration are stated before any run starts.
 
-## Step 1 — Install or build
+## Step 1 — Install the released version
+
+This skill describes the **released** version only (0.1.3, on crates.io).
+Install that binary; do not build from any source checkout.
 
 ```bash
-cargo install rustress --locked --force   # once 0.1.3 is published
+cargo install rustress --locked --force
 rustress --version                        # must print rustress 0.1.3
 ```
 
-Until the release lands, build from source. Building requires Rust
-**1.88 or newer**. On a memory-constrained host, build through the repo's
-memory-capped wrapper (`./scripts/safe-cargo.sh build --release`); plain
-parallel codegen has OOM-killed a 15 GB machine.
+If `--version` prints anything else, you are running the wrong binary —
+fix the install before trusting any result below.
 
 `cargo install` writes to `~/.cargo/bin`. If that directory is not on
 `PATH`, add `export PATH="$HOME/.cargo/bin:$PATH"` to the shell profile
