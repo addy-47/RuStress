@@ -1,60 +1,57 @@
-# Backlog — Open Decisions, Future Work, and Unverified Items
+# Backlog — 0.3.0 Handoff & Open Work
 
-> Living document. This is the **only** place open items live. `docs/work_log.md` records what happened (history, append-only); specs in `docs/` record contracts; this file records everything still pending, undecided, or unverified. Add items here, never to the work log. Every item carries its source so it can be traced and closed.
+> Last updated: 2026-12-19 (end of 0.3.0 loop session). **DO NOT publish `0.3.0` yet.** Code/test/doc gates pass (`22/22` lint gates, `clippy` clean, `315` lib tests + all integration tests green), **but** the live `full (k=5)` eval gate is **BLOCK** due to real regressions vs `0.1.3` and unrun `F3` chaos tests.
 
-Last gathered: 2026-12-19 (architect takeover doc-sync). Sources: spec "Open questions" sections, ADRs, `PRODUCT.md`, eval reports, retro on session `b2a4314e`.
+---
 
-## A. Owner decisions pending
+## Next Agent — MANDATORY FIRST TASK (Before Any Fixes)
 
-| # | Item | Source / evidence |
+1. **Conduct an honest retrospective** of why the defects below bypassed **3 review passes** (OpenCode Pass 1, OpenCode Pass 2, blind Gemini Pass 3) and **why no existing test caught them**:
+   - Why did none of the 3 reviewers flag `LatencyHistogram::new()` eagerly allocating `34` `Histogram<u64>` (`~7.1 MiB`!) after `0.2.0` added the second `latency` histogram?
+   - Why did no unit/integration/memory test catch a `+3.5` to `+4.5 MiB` flat RSS regression on small-body runs?
+   - Why did `S32` (`infinite-bytes-capped`) fail `0/5` on **both** `0.1.3` and `0.3.0` without an engine/integration test catching the chunk-overshoot accounting bug in `src/runner/executor.rs:145-153`?
+   - Why did `S23` (`low-rps-cancel`) grade CPU `µs/succ` over **1 successful request** (`9.7 ms → 14.4 ms`), turning startup histogram faulting into a `+47.9%` CPU noise spike?
+   - Why did `benches/eval/report.rs` ship with no plain-English Executive Summary (17-column raw tables only)?
+   - Why did the coordinator wrongly tell `qa-eng` "do NOT enable APIs" when the user explicitly authorized a GCP VM on `vox-agent-001`?
+2. **Spawn a dedicated sub-agent** to execute a **brutal test-design & falsifiability review across all 4 seams** (`engine`, `cli`, `tui`, `eval`), auditing why tests missed these issues and specifying concrete missing tests/gates (per `create-test` / `mutate` standards).
+3. **Only after** the retrospective + seam test audit, execute the **Pending Work** items below directly.
+
+---
+
+## Pending Work & Exact Root Causes (Confirmed in Source / Live JSONL)
+
+| ID | Priority | Item | Root Cause / Exact Evidence | Required Fix |
+|---|---|---|---|---|
+| **R1** | **P0 (BLOCK)** | **RSS regression vs `0.1.3`: `+23%` to `+48%` on 19/25 scenarios** | **NOT TUI coupling** (headless never touches `src/tui/`). `src/metrics/histogram.rs:53,59` eagerly allocates `16` shards + `1` `merge_scratch` = **`17` `Histogram<u64>`** (~210 KiB each). `src/metrics/collector.rs:39-40` constructs **two** (`service_time` + `latency`) = **`34` histograms (~7.1 MiB)** eagerly even on 1-core runs. Small-body deltas: `S01` `+3,472 KiB (+30.0%)`, `S02` `+3,832 KiB (+35.1%)`, `S03` `+4,260 KiB (+35.1%)`, `S12` `+3,956 KiB (+34.0%)`. High-throughput already beats `0.1.3`: `S14` `-7,664 KiB (-14.5%)`, `S15` `-7,380 KiB (-10.5%)`, `S20` `-5,544 KiB (-11.5%)`, `S22` `-6,756 KiB (-12.5%)`. **Also investigate `S26` (`+8,156 KiB`, `+48.2%`)** — double the ~4 MiB flat jump (`23k` reqs, `X-Eval-User: {{ uuid() }}`). | Make `LatencyHistogram` shards lazy (`OnceLock<Mutex<Histogram<u64>>>`) and `merge_scratch` lazy (`Mutex<Option<Histogram<u64>>>`); `merge_into()` skips untouched shards. Expected: `34 → 4` histograms (~0.8 MiB) on 1-core runs. Re-measure `S26` after fix and resolve any remaining delta. |
+| **R2** | **P1 (BLOCK)** | **CPU regressions vs `0.1.3` (`S23 +47.9%`, `S24 +16.5%`, `S25 +15.2%`) & `S24` accuracy (`1/3` in Compare)** | `target/eval/20261219-162132/trials.jsonl`: `S23` completes only **`1` ok request** (`cpu: 9.7 ms → 14.4 ms`, `+4.7 ms` — dominated by startup zeroing/page-faulting 17 extra histograms). `S24` (`1,940` reqs): `cpu: 0.157s → 0.183s` (`+26 ms`), `p99` drifted (`54.0 ms` vs oracle, `1/3` on `0.3.0`, `2/3` on `0.1.3`, `0/3` on `k6`/`oha`, `3/3` on `vegeta`). | Re-measure after `R1` lazy histograms; investigate remaining `S24`/`S25` CPU and `S24` p99 drift if still above threshold. Guard/flag tiny-request-count CPU `µs/succ` scenarios (`S23`). |
+| **R3** | **P1 (BLOCK)** | **`S32` (`infinite-bytes-capped`) fails `0/5` on BOTH `0.1.3` and `0.3.0`** | `src/runner/executor.rs:145-153` adds the full incoming hyper chunk (`~64 KiB`) to `bytes` **before** checking `bytes > MAX_DRAINED_BODY_BYTES` (`8,388,608 B`), yielding `~8,454,090 B/req` on both sides (`drain-cap-exceeded`). | Fix honestly (keep reported `bytes` true to wire bytes read; do not fake-clamp). Either bound chunk read / stop cleanly and define grader bound as `MAX_DRAINED_BODY_BYTES + MAX_CHUNK_BYTES` (with seam test) — verify socket actually closes immediately on breach. |
+| **R4** | **P1 (UX)** | **`docs/eval/report.md` is unreadable (no Executive Summary)** | `benches/eval/report.rs` dumps 17-column raw tables at line 18 with zero plain-English summary, verdict, or competitor takeaway. | Add an auto-generated **Executive Summary** at the top of `docs/eval/report.md`: (1) Ship verdict + blockers, (2) `0.3.0` vs `0.1.3` scorecard, (3) compact 1-line-per-competitor summary, (4) skipped/unverified list. Move wide tables under `## Detailed Tables`. |
+| **F3** | **P1** | **GCP chaos VM not yet run** | `gcloud services list --enabled --project=vox-agent-001` confirmed `compute.googleapis.com` is disabled. Previous coordinator wrongly blocked `qa-eng` from enabling it. No VM exists yet. | Run `gcloud services enable compute.googleapis.com --project=vox-agent-001`, spin up temporary `e2-medium` VM (`rustress-chaos-030`, `us-central1-a`), run `tc netem` (50 ms delay + 5% loss), live cgroup `MemoryMax` kill recovery, and short high-rate sweep; **delete VM immediately after** and confirm deletion with `instances list`. |
+| **R5** | **P1** | **Re-run live Eval + canonical gates + H-REL** | Must run after `R1`–`R4` and `F3`. | Rebuild `--release`, run `smoke`, `full (k=5)`, and `compare (k=3)` vs `~/.cargo/bin/rustress` (`0.1.3`) + `oha`/`vegeta`/`wrk2`/`k6`. Confirm `Ship verdict: PASS` (zero regressions, no unapproved waivers). Re-run `make check` / sequential `safe-cargo.sh` gates. Sync `docs/skills/rustress/SKILL.md` **only after** crates.io publish (`AGENTS.md §7`). |
+| **R6** | **P2 (carryover)** | **Minor review items left unaddressed from Pass 1/2** | `m3` (`EX-1` field names `requests`/`success`/`failures` vs emitted `total_requests`/`total_success`/`total_fail`); `m11` (`csv.rs` puts `r.error` in both `response_message` and `failure_message`); `m13` (unused `is_finalized`, `tui_config_path_from`, `split_config_document`, v1 summary helpers); `m14` (`upsert_tui_key` table scoping/CRLF); Pass 2 #8 (collection row omitting URL vs `SPEC:175`). | Verify against SPECs during test audit and either clean up or explicitly close/waive. |
+
+---
+
+## Completed & Verified in `0.3.0` Loop (Do Not Redo)
+
+| Area | Status | Evidence |
 |---|---|---|
-| A1 | Publish 0.2.0 to crates.io and push? In-tree 0.2.0 is local/unpublished; crates.io serves 0.1.3. Until published, `cargo install rustress` gives 0.1.3 without the 0.2.0 flags. | `PRODUCT.md` versioning note; bump commit `8b1261f` "local only" |
-| A2 | Delete the stale `./rustress` binary (0.1.0) at the repo root? It shadows the real binary in this directory and reports the wrong version. | `ls` + `./rustress --version` → `rustress 0.1.0` |
+| **Version bump & docs** | `Cargo.toml` & `CHANGELOG.md` bumped to `0.3.0` (skipped `0.2.0` publish — `A1`); stale root `./rustress` (`0.1.0`) deleted (`A2`). | `Cargo.toml`, `CHANGELOG.md` |
+| **Layer 1 — Engine** | `C5` (`TaskPanicGuard` + `task_panics` + Users join panics), `C6` (`finalize()` freeze + `abandoned_at_drain`), `C7` (`spawn_blocking` / `block_in_place` dynamic template misses), `C8` (deferred), `C10` (`run_users` `DRAIN_GRACE_SECS` backstop + `current_users()` ramp-down thinning + non-default `max_concurrency` warn), Gate 21. | `tests/engine_layer1_test.rs` (`3/3`), `docs/engine/SPEC.md` |
+| **Layer 2 — CLI / Config / Storage / Schema v2** | `src/core/persist.rs` atomic `0o600`/`0o700` helper + Gate 22; `src/core/config_file.rs` unified `~/.config/rustress/config.toml` + `[tui]` migration + recoverable TUI validation; `src/collections/mod.rs` bounded XDG-only TOML store (`0o600`/`0o700`, FIFO check, credential helper); non-blocking History mtime/size/name cache; sandbox supervisor `stty -g` `Drop` guard + escape-sequence reset (`\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h`); executed-`Config` export; `--command`+`--url` exit `2` across ALL merged tiers; `_summary.json` schema v2 (`_ms` units, URL userinfo redaction); CSV v2 + `report` v2/v1/legacy support; serde `origin` (`alias = "query"`). | `tests/cli_layer2_test.rs` (`8/8` incl. real PTY `SIGKILL`), `tests/export_report_test.rs` (`10/10`), `tests/engine_results_test.rs` (`28/28`) |
+| **Layer 3 — TUI Foundations** | `EnableBracketedPaste`/`DisableBracketedPaste` solely in `src/tui/guard.rs`; `App::handle_event` / `Event::Paste`; locked minimal footer (`Ctrl+R Run`, `Shift+←/→ Views`, clickable `? Help`, global `F1`); `C1` closed observation-only; `D6`/`D7`/`D10` fixed/verified; retro Gates `18–20`. | `tests/tui_layer3_test.rs` (`7/7`), `tests/tui_test.rs` (`22/22`) |
+| **Layer 4 — TUI Workbench & Gate G-V** | `src/tui/curl_import.rs` (`shlex`, zero `pest`), `src/tui/views/headers.rs` (KV editor + 5-preset Quick Picker), `src/tui/views/collections.rs` (26-col collapsible sidebar w/ `▾`/`▸` folder dropdowns, CRUD, credential warn), clickable `LOAD MODEL` radios + non-clipping copy, toggleable right Traffic Schedule drawer w/ collapsed 1-line summary + interactive `--stage` editor. Fixed 5 PNG visual defects (`V1–V5`); **all 6 real-binary PNGs passed Gate G-V**. | `public/screenshots/{setup-80x24,setup-120x34,setup-200x50,setup-light-140x36,dashboard-120x34,history-120x34}.png` |
+| **Layer 5 — Eval Harness & Review Fixes** | `k6` `constant-arrival-rate`, explicit Compare caps/timeouts, dual e2e/service latency, `S17` body drain on all oracle routes (`PASS 5/5`), `S18` local TLS oracle (`TempDir` + `socat` pgid kill + `--http2`, current `PASS 5/5`), `S03`/`S21` in Compare, `wait4` rusage, `0.1.3` baseline default, `+15%` CPU/RSS regression gates + waivers, `UNVERIFIED` exit-1 on empty evidence, `docs/eval/eval-card.md` (Locust exclusion + 1-core framing). Deduped fixes from OpenCode Pass 2 + blind Gemini Pass 3 (Batches A, B, C). | `tests/eval_grader_test.rs` (`56/56`), `target/eval/20261219-{161928,162132,164338}/trials.jsonl` |
+| **Canonical gates (`rustress v0.3.0`)** | `lint-gates.sh` (`22/22`), `fmt --check`, `clippy --all-targets -- -D warnings`, `env -u NO_COLOR test --all-targets` (`315` lib + all integration), `test --doc` (`1/1`), `build --examples`, `doc --no-deps` — all exit `0`. | `docs/work_log.md` |
+| **F4 (HTTP/2 option path RSS)** | Plaintext `/big-ok` 8 MiB, 50 RPS, cap 16: HTTP/1.1 median `20,844 KiB` vs `--http2` median `21,308 KiB` (`+464 KiB`, `+2.2%`, noise; caveat: plaintext dummy did not negotiate h2 wire). | `scratch/qa-f3-f4.md` |
 
-## B. Spec'd future work (locked contract, not shipped)
+---
 
-| # | Item | Contract |
-|---|---|---|
-| B1 | `_summary.json` schema v2: consistent units, run metadata, `thresholds` results. Shipped schema is v1 (latency/`p99.9` fields already ship inside v1). | export spec EX-1a **[future]** |
-| B2 | `ExperimentResult.query` → `origin` rename with `#[serde(alias = "query")]` migration. Shipped field is still `query`. | core-config spec CC-17 **[future]** |
-| B3 | CSV v2 column hygiene (casing/units), paired with B2. `report` keeps accepting prior layouts by header name. | export spec EX-3 **[future]** |
+## Live Compare Snapshot (`k=3`, 144 trials, `target/eval/20261219-164338/trials.jsonl`)
 
-## C. Open questions from specs (behaviour undecided)
-
-| # | Question | Source |
-|---|---|---|
-| C1 | Real-time steering of a running load from the TUI (currently observation only). | engine SPEC Architecture + tui SPEC Decisions |
-| C2 | `--command` + `--url` together: command wins silently today. Tighten to a conflict error (exit 2)? | cli SPEC Open questions |
-| C3 | Streaming export for very long runs (today: bounded-ring window only). | export-spec Open questions |
-| C4 | Summary-schema consumers beyond the bundled `report` subcommand. | export-spec Open questions |
-| C5 | Detached open-loop tasks hold no join handle; panic visibility there is an asymmetry vs Users mode. Accept, or add proof? | engine SPEC Runner Open questions |
-| C6 | Requests abandoned at the drain-grace backstop can record after the final snapshot; no snapshot field marks this yet. | engine SPEC Runner Open questions |
-| C7 | Dynamic-path template cache misses do file IO on the render path; `spawn_blocking` offload unexplored. | engine SPEC Templates Open questions |
-| C8 | Line-offset template representation (single buffer + offsets) would cut per-line overhead structurally. Phase 2 candidate. | engine SPEC Templates Open questions |
-| C9 | Summary unit suffixes (`_us` in v1) reconciled under future schema v2 (B1). | engine SPEC Metrics Open questions |
-
-## D. Follow-up engineering (identified, not yet ticketed)
-
-| # | Item | Source |
-|---|---|---|
-| D1 | Retro gates 18–22 + tests (brief step 3, red-on-defect/green-on-fix proof each): 18–20 opaque-cell paint, both-direction navigation, history-inspect-in-place (sizes 80×24/120×34/200×50); 21 ban sync `std::fs` on Tokio workers/event loop outside construction/`spawn_blocking`; 22 ban raw `fs::write` in persistence modules (shared atomic temp+rename helper, 0600 for credential stores). Plus PTY SIGKILL supervisor-restore test (ADR-0001 amendment). | retro S1/S2; 0.3.0 hardening brief; `docs/tui/RULES.md` visual gate; `docs/eval/RULES.md` §7 |
-| D2 | Live competitor eval campaign for 0.2.0 (requires `k6`/`oha`/`vegeta`/`wrk2` installed). Current `docs/eval/report.md` is a dated 0.1.3 campaign record. | work_log 2026-12-19; docs/eval/SPEC.md |
-| D3 | Eval `S17` body-drain **implementation** (decision locked: ADR-0012 §3 oracle hygiene — every route drains request body to EOF). | ADR-0012; `.scratch/report2.md` Q6 |
-| D4 | Eval slope margin is thin (one-sided bound, allocator-variance-dominated medians). | work_log 2026-12-13 |
-| D5 | `S18` TLS oracle **implementation** (decision locked: ADR-0012 §5 self-signed local oracle + `--insecure/--cacert` plumbing; ship-gate skip outcome pinned by test meanwhile). | ADR-0012; `.scratch/report2.md` Q11/Q12 |
-| D6 | Leader-key timeout refreshes only on next event (reported 2026-12-13; re-verify current behaviour before ticketing). | work_log 2026-12-13 |
-| D7 | Residual review yellows reported 2026-12-13: `dispatch_key` bind literals duplicated from the command registry; dashboard `scroll_offset` state unclamped. Re-verify before ticketing. | work_log 2026-12-13 |
-| D8 | 0.3.0 TUI implementation tickets (decisions locked, code pending): minimal footer per ADR-0009 amendment; LOAD MODEL radio-row mouse toggle; bracketed paste in `TerminalGuard` + multi-line `Event::Paste` handling (ADR-0006 amendment); `--stage` form lock/banner + executed-Config export (`docs/tui/RULES.md` §5). | ADR-0006/0009 amendments; `.scratch/report.md` Q1/Q2/Q4 |
-
-## E. Hygiene
-
-| # | Item | Source |
-|---|---|---|
-| — | (E1 closed 2026-12-19: ADR-0006 amendment records sandbox shipped and closes the stale "future work" text.) | `docs/adr/0006` Amendment |
-
-## F. Unverified claims
-
-| # | Claim | Why unverified |
-|---|---|---|
-| F2 | TUI visual quality at 0.2.0 | No rendered-PNG pass from the real binary has been recorded since the retro gate was added (`docs/tui/RULES.md` visual gate). First pass outstanding. |
-| F3 | Breaking-point / chaos testing (1M RPS sweeps, multi-hour soak, `tc netem` latency/packet-loss/TCP-reset, live cgroup OOM-kill recovery; cloud/VM recommended, generator separated from target) | Moved from `docs/handoff.md` §4 at fold time (2026-12-19); never run. Setup sketch survives only there — recreate from ADR-0001/0012 before scheduling. |
+- **Accuracy (`S01`, `S02`):** RuStress `3/3`, `vegeta` `3/3`, `k6` `3/3`; `oha` `0/3` on `S01`; `wrk2` `0/3` on `S01` (missing p99).
+- **Noise floor (`S12`):** RuStress `3/3` (`1.7 ms` svc p99, `15.6 MB`), `vegeta` `3/3` (`1.3 ms`, `16.9 MB`), `k6` `3/3` (`2.4 ms`, `71.5 MB`), `oha` `2/3` (`1.4 ms`, `10.2 MB`).
+- **1-core 20k ceiling (`S15`):** RuStress `3/3` (`59,985` req, `58.3 MB`, `20.8 µs/ok`, `-15.5%` RSS vs `0.1.3`), `vegeta` `3/3` (`38.7 MB`, `29.2 µs/ok`), `oha` `1/3`, `wrk2` `0/3` (`52.8k` req), `k6` `0/3` (`47.0k` req, `192.7 MB`, `66.9 µs/ok`).
+- **Saturation honesty (`S03`):** RuStress `3/3`, `oha` `3/3`, `vegeta` `1/3`, `k6` `0/3` (`shed-misreported`), `wrk2` `0/3` (`shed-misreported`).
+- **8 MiB big body (`S21`):** RuStress `3/3` (`17.4 MB` RSS) vs `k6` (`89.9 MB`) and `vegeta` (`249.5 MB`).
+- **Closed-loop Users (`S24`):** RuStress `1/3` (`0.1.3` `2/3`, `vegeta` `3/3`, `k6` `0/3`, `oha` `0/3`).

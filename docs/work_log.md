@@ -272,3 +272,102 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Verification:** rule-ID diff old specs vs new SPECs = 130 old / 130 new, missing [], extra []; rule sections missing []; `scripts/lint-gates.sh` exit 0, 17 PASS / 0 FAIL; `fmt --check` PASS; `clippy --all-targets -D warnings` PASS; `test --all-targets` all green except two pre-existing TUI lib tests that fail only when `NO_COLOR=1` is set in the shell (pass with it unset); one `engine_results_test` failure occurred once under the parallel run and passed on isolated re-run (pre-existing flake, cause unverified).
 - **Note:** `.agents/roles/` was renamed to `.agents/rules/` in the working tree outside this session's actions; git still tracks `roles/`. Pending owner decision.
 - **Follow-up (same session):** owner chose to keep `.agents/rules/` for the role files. All references updated (`AGENTS.md`, engine RULES), rename staged (`git add -A .agents` records `roles/*` → `rules/*` as renames). No `.agents/roles` path remains outside history.
+
+## 2026-12-19 — Audit-to-backlog triage (`.scratch/audit.md`)
+
+- Cross-checked every confirmed defect/bottleneck in the audit against the folded SPECs/ADRs/RULES: 16 hardened, 8 uncovered.
+- Added the 8 uncovered items to `docs/backlog.md`: C10 (Users-mode ramp-down thinning), D9 (Headers 1-line vs `\n` parse), D10 (`??` in URL field), D11 (clipped LOAD MODEL copy), D12 (oracle wire-time exclusion + 20k sample cap), D13 (`S15` 1-core framing), D14 (no final `wait4`/`rusage`; unmonitored `vegeta report`), F4 (HTTP/2 memory profile unverified).
+- **Verification:** each entry's source path read directly; no item added that an existing doc already covered (`grep` per item against `docs/{engine,cli,tui,eval}` + `docs/adr`).
+
+## 2026-12-19 — Eval competitor tools installed
+
+- Installed to `~/.local/bin` (no sudo needed): `k6` v2.4.0 (GitHub release tarball), `oha` 1.17.0 (release binary), `vegeta` v12.13.0 (release tarball), `wrk2` built from `giltene/wrk2` source (`make`, OpenSSL headers already present).
+- Locust intentionally not installed: excluded from the automated Compare tier per ADR-0012.
+- **Verification:** `k6 --version`, `oha --version`, `vegeta --version`, `wrk2` each resolve and print their version (commands above).
+
+## 2026-12-19 — Layer 1 TDD RED: drain counters, Users ramp-down, dynamic templates
+
+- Added `tests/engine_layer1_test.rs`: clean-run `task_panics`/`abandoned_at_drain` zeros, Users-mode ramp-down concurrency thinning (real axum 100 ms handler), dynamic `read_file`/`random_line` paths under concurrency (real tempfiles).
+- Added Gate 21 to `scripts/lint-gates.sh`: bans synchronous `std::fs` in `src/runner/executor.rs` / `src/templates/engine.rs` function bodies outside `spawn_blocking` and construction; proven on seeded copies (async hit; `spawn_blocking`, `tokio::fs`, `#[cfg(test)]`, construction clean).
+- **Verification:** `./scripts/safe-cargo.sh test --test engine_layer1_test` fails RED with E0609 (`task_panics`, `abandoned_at_drain` absent from `StatsSnapshot`); with those two fields temporarily stubbed, `test_users_ramp_down_thins_concurrency` fails (steady peak 20, final ramp-down peak 20) while the other two pass. `./scripts/lint-gates.sh` exits 0 with Gate 21 present.
+
+## 2026-12-19 — Layer 1 Engine Hardening (0.3.0 loop, TDD)
+- **Closed:** `A2` (deleted stale root `./rustress` 0.1.0), `C5` (`TaskPanicGuard` + `task_panics`), `C6` (`finalize()` + `abandoned_at_drain` + freeze gate), `C7` (`spawn_blocking`/`block_in_place` for dynamic template cache misses), `C8` (deferred/won't-do in SPEC), `C10` (`run_users` `DRAIN_GRACE_SECS` backstop + `current_users()` ramp-down thinning + non-default `max_concurrency` warning), `D1` Gate 21.
+- **Sessions:** `test-eng` `ses_d71e33c72ffe17ORKK3FfqUnsn` (TDD red + Gate 21); `backend-eng-L1` `ses_d71daeeb8ffeKF0N2CU55GJI8u` (TDD green, +538/-42 LoC across 8 `src/` files).
+- **Verification:** `./scripts/lint-gates.sh` exit 0 (incl. Gate 21), `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `test --test engine_layer1_test` 3/3 passed (4 runs), `env -u NO_COLOR ./scripts/safe-cargo.sh test --all-targets` exit 0, `test --doc` 1/1 passed. (Note: shell sets `NO_COLOR=1`, causing 2 pre-existing TUI lib tests to expect default theme — tracked as environmental.)
+- **Docs:** Amended `docs/engine/SPEC.md` and `docs/engine/RULES.md` §3 to match C5/C6/C7/C8/C10.
+
+## 2026-12-19 — Layer 2 TDD RED: CLI, config, storage, sandbox
+
+- Added `tests/cli_layer2_test.rs`: `--url`/`--command` conflict exit 2, summary + CSV schema v2, `report` v2/v1/legacy header mapping, unified config auto-load + precedence, collections 0600/0700 + traversal + bounds, history corrupt-JSON skip, PTY SIGKILL terminal restore.
+- Added Gate 22 to `scripts/lint-gates.sh`: bans raw `fs::write` in persistence modules (`history`, `collections`, `tui/theme.rs`, `cli`); seeded scratch proof: raw write HIT, temp+rename clean, `#[cfg(test)] mod tests` clean, and a `cfg(test)` item does not exempt later production code.
+- **Verification:** `test --test cli_layer2_test` is RED at compile on `rustress::collections` (module absent); with that one test removed, 5/6 fail and history passes: conflict exits 0 (want 2), summary schema 1 (want 2), v2 report says "missing required column 'elapsed'", user `config.toml` ignored (exit 0, want 2), PTY supervisor exits 1 but echo=0/icanon=0 (terminal not restored). Gate 22 exits 1 today on `src/tui/theme.rs:787` raw `fs::write`.
+
+## 2026-12-19 — Layer 2 CLI, Unified Config, Schema v2 & Storage (0.3.0 loop, TDD)
+- **Implemented:** `L2-T1` (`src/core/persist.rs` atomic `0o600`/`0o700` helper + Gate 22), `L2-T2` (`src/core/config_file.rs` unified `~/.config/rustress/config.toml` + `[tui]` theme migration + recoverable TUI validation), `L2-T3` (`src/collections/mod.rs` bounded XDG-only TOML store w/ `0o600` + `url_has_embedded_credentials`), `L2-T4` (mtime/size/name signature cache in `HistoryStore::list`), `L2-T5` (`stty -g` supervisor restore on child SIGKILL/SIGXCPU + `executed_config` post-TUI export), `L2-T6` (`--url`+`--command` exit 2, `_summary.json` schema v2, CSV v2, `report` v2/v1/legacy support, serde `origin` w/ `alias = "query"`).
+- **Sessions:** `test-eng` `ses_d71e33c72ffe17ORKK3FfqUnsn` (TDD red + Gate 22); `backend-eng-L2` `ses_d71c0cc19ffed8WYwhlr4CEsRv` (TDD green).
+- **Verification:** `lint-gates.sh` 19 PASS / 0 FAIL, `fmt --check` exit 0, `clippy --all-targets -- -D warnings` clean, `cli_layer2_test` 7/7 passed (incl. PTY SIGKILL), `env -u NO_COLOR test --lib` 261/261 passed, `build --examples` ok, `test --doc` 1/1, `tui_test` 22/22, `binary_cli_test` 40/40.
+- **Known follow-up:** 3 stale v1 assertions in `tests/export_report_test.rs` queued for `test-eng` alongside Pass 1 review fixes.
+
+## 2026-12-19 — Layer 2 Pass 1 test fixes + Layer 3 TUI RED
+
+- Updated stale v1 assertions to the v2 contract: `export_report_test.rs` (CSV v2 header, `_ms` service/latency values, summary `schema_version` 2, `thread_name`) and `engine_results_test.rs` (`thread_name`).
+- Added `test_config_command_and_cli_url_conflict_exits_2` to `tests/cli_layer2_test.rs` (config `command` + CLI `--url` exits 2 naming both).
+- Added `tests/tui_layer3_test.rs`: bracketed paste owned by the guard, multi-line paste focus retention, F1 Quick Guide over a focused field, minimal 80x24 footer, opaque dark/light themes, leader timeout (D6), dashboard over-scroll (D7).
+- Added Gates 18-20 to `scripts/lint-gates.sh` (colour ownership, both-direction view cycling, history inspect-in-place), each proven on a seeded scratch tree.
+- **Verification:** `env -u NO_COLOR test --test export_report_test --test engine_results_test --test cli_layer2_test` -> 10 + 28 + 8 passed, 0 failed. `tui_layer3_test` RED: paste test needs `App::handle_event`; with it removed, bracketed-paste and 80x24 footer fail while F1/opaque/D6/D7 pass. `lint-gates.sh` exit 0.
+
+## 2026-12-19 — Layer 3 TUI Foundations (0.3.0 loop, TDD)
+- **Closed:** `C1` (observation-only TUI contract), `D1` Gates 18–20, `D6` (leader timeout cleared on tick + regression test), `D7` (dashboard `scroll_offset` clamped on render + regression test), `D8` (bracketed paste in `TerminalGuard` + `Event::Paste` + locked minimal footer w/ clickable `? Help`), `D10` (global `F1` + clickable `? Help`).
+- **Sessions:** `test-eng` `ses_d71e33c72ffe17ORKK3FfqUnsn` (M1/M2 fixes + Layer 3 TDD red + Gates 18–20); `backend-eng-L3` `ses_d718776acffe7Bm0uyWpITYeGG` (TDD green).
+- **Verification:** `lint-gates.sh` all 22 gates PASS, `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `tui_layer3_test` 7/7, `tui_test` 22/22, `env -u NO_COLOR test --lib` 267/267, `export_report_test` 10/10, `engine_results_test` 28/28, `cli_layer2_test` 8/8.
+
+## 2026-12-19 — Layer 4 TUI Workbench (cURL import, header KV, radios, collections, schedule drawer)
+
+- **Implemented:** `L4-T1` (`src/tui/curl_import.rs`: shlex cURL parser with backslash-newline continuations, `-X/-H/-d/-b/-u/-k/--http2`, Basic auth via local base64, value-free summaries; wired to `RunnerView::handle_paste` outside Body, the `Import cURL` palette prompt, and an auto-expiring non-blocking toast), `L4-T2` (`src/tui/views/headers.rs`: structured `[x] Key: Value` rows with toggle/inline edit/add/delete and a 5-entry preset picker; the old text input stays as a compatibility mirror), `L4-T3` (per-row RPS/VUs radio hit rects + word-aware LOAD MODEL descriptions, verified at 80x24/120x34/200x50), `L4-T4` (`src/tui/views/collections.rs`: responsive sidebar, open by default at >=130 cols, folder tree with ▾/▸ toggles, load/save/new folder/delete/rename, credential warnings), `L4-T5` (toggleable right drawer with a collapsed summary bar, ASCII profile, and a multi-stage `--stage` editor whose edited stages are exported by `get_config`; the banner replaces the simple-ramp fields).
+- **Contract note:** `rustress::collections::Collection` gained optional serde-default load fields (mode/target/duration/ramps/think/stages), as its doc comment anticipated; old files still load and old binaries ignore the new keys.
+- **Session:** `backend-eng-L4` `ses_d717e40c1ffe1Zne5zJFaRaHbq`.
+- **Verification:** `lint-gates.sh` 22 PASS / 0 FAIL (Gate 18 clean), `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `tui_layer3_test` 7/7, `env -u NO_COLOR tui_test` 22/22, `env -u NO_COLOR test --lib` 298/298, `cli_layer2_test` 8/8, `test --doc` 1/1.
+- **Unverified:** the visual gate's real-binary PNG frames at 80x24/120x34/200x50 need a human eyeball; this session verified the frames through `TestBackend` text dumps only.
+
+## 2026-12-19 — Gate G-V TUI visual polish round
+
+- **Fixed:** V1 (spacer row under the toolbar, arrow flipped to `[Schedule ▸]` when open / `[◂ Schedule]` when collapsed, schedule drawer defaults collapsed below 100 cols), V2 (word-boundary ellipsis for INFO/VALIDATION hints and errors), V3 (two-line History empty state that fits the left panel), V4 (opaque `theme.surface` fill for every card inner rect, URL placeholder `https://api.example.com/...`, flat-rate chart now a thin `█` cap over a light `░` fill, unfocused field values no longer paint `highlight` strips), V5 (footer chips ` Ctrl+R ` / ` Run  ` / ` Shift+←/→ ` / ` Views` and ` ? ` / ` Help`), V6 (Gate 18 clean, no `#[allow]`, no emoji).
+- **Focus model:** `focused_field` keeps indexing the full visible list (direct indices stay stable); Tab/Shift+Tab skip fields the collapsed drawer hides.
+- **Session:** `backend-eng-L4` `ses_d717e40c1ffe1Zne5zJFaRaHbq`.
+- **Verification:** `lint-gates.sh` 22 PASS / 0 FAIL, `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `tui_layer3_test` 7/7, `env -u NO_COLOR tui_test` 22/22, `env -u NO_COLOR test --lib` 304/304.
+- **Unverified:** the real-binary PNG captures at 80x24/120x34/140x36/200x50 were checked as `TestBackend` text frames, not images; the human visual sign-off is still owed.
+
+## 2026-12-19 — Layer 4 TUI Workbench & Gate G-V Visual Pass (0.3.0 loop)
+- **Implemented (`L4-T1`–`L4-T5`):** `src/tui/curl_import.rs` (`shlex` cURL import + palette prompt + safe toast), `src/tui/views/headers.rs` (structured KV editor + 5-preset Quick Picker), `src/tui/views/collections.rs` (26-col collapsible sidebar, `▾`/`▸` folder dropdowns, CRUD, credential warning), clickable `LOAD MODEL` radios + non-clipping copy, toggleable right Traffic Schedule drawer w/ 1-line collapsed summary + interactive `--stage` editor, `Cargo.toml` `shlex = "1.3"`.
+- **Gate G-V (real-binary `tmux -L` PNGs at `80×24`, `120×34`, `140×36` light, `200×50`, Dashboard, History):**
+  - Round 1 FAIL: caught `V1` (toolbar/border collision & inverted arrow & open drawer at 80 cols), `V2` (`INFO` clip `(http`), `V3` (History empty state clip `Dashboar`), `V4` (card inner bg bands, bare `...` URL, solid cyan flat chart), `V5` (tight footer chip gap).
+  - Polish round fixed `V1`–`V5`. Round 2 re-capture personally inspected by Architect: **PASS** on all 6 PNGs.
+- **Sessions:** `backend-eng-L4` `ses_d717e40c1ffe1Zne5zJFaRaHbq`.
+- **Verification:** `lint-gates.sh` 22/22 PASS, `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `tui_layer3_test` 7/7, `tui_test` 22/22, `env -u NO_COLOR test --lib` 304/304, release build ok.
+
+## 2026-12-19 — Consolidated review fix round, Batch A
+
+- **Fixed (11):** header paste routed through `HeaderEditor`; terminal mode reset (`?2004l ?1006l ?1000l ?1049l ?25h`) on sandbox restore; `focus_prev` lands on the last *navigable* field; header value hit rect computed from the rendered key width with a cursor guard; Esc cancels inline prompts/row edits before quitting; mouse load warns on embedded URL credentials; synthetic `Unfiled` folder refuses delete/rename; resize drops focus from collapsed panes; hidden ramp fields cannot block a multi-stage start; cURL import assigns `insecure`/`http2` both ways; header errors are rule-only and the collections rename click no longer discards its outcome.
+- **Session:** `backend-eng-L4` `ses_d717e40c1ffe1Zne5zJFaRaHbq`.
+- **Verification:** `lint-gates.sh` 22 PASS / 0 FAIL, `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `tui_layer3_test` 7/7, `env -u NO_COLOR tui_test` 22/22, `env -u NO_COLOR test --lib` 315/315, `cli_layer2_test` 8/8.
+
+## 2026-12-19 — Batch C grader regression pins
+
+- Added to `tests/eval_grader_test.rs`: all-skipped S18 ship-gate pin (NOT-EVALUATED `None`, no empty-denominator block, never a pass), baseline +15% CPU/RSS bounds with the exact +15% RSS boundary, waiver path (`pass` stays false, waiver recorded, blocking suppressed), and missing/skipped baseline as `not evaluated: no baseline side`.
+- **Verification (sequential):** `fmt --check` exit 0, `clippy --all-targets -- -D warnings` exit 0, `test --test eval_grader_test` 56 passed / 0 failed.
+
+## 2026-12-19 — Layer 5 Reviews/Eval Campaign & Layer 6 0.3.0 Release Prep
+- **Reviews:** OpenCode Pass 2 (`ses_d712bbdcbffee1roRm7Ka8JmDY`, `PASS` w/ 3 MAJOR + 15 MINOR) + blind native Gemini Pass 3 (`930f7cc6-5edc-4c1b-acb0-bb0190f1d903`, `FAIL` w/ 3 MAJOR + 3 MINOR). Deduped into Batches A (`src/`, 11 items), B (`benches/eval/`, 4 items), C (`tests/eval_grader_test.rs`, 3 new pins → 56/56). All fixed cleanly.
+- **Layer 5 Live Campaign (`qa-eng`, `ses_d70e87cc2ffeim42yoxOQSwvIn`):**
+  - `smoke`: exit 1 (`BLOCK`), JSONL `target/eval/20261219-161928/trials.jsonl`
+  - `full (k=5)`: exit 1 (`BLOCK`), JSONL `target/eval/20261219-162132/trials.jsonl` — 19 RSS regressions (+23%..+48% vs 0.1.3), 3 CPU regressions (`S23 +47.9%`, `S24 +16.5%`, `S25 +15.2%`), `S17` PASS 5/5 (`CPU -0.3%`), `S18` current PASS 5/5 (baseline skip: no `--http2`), `S32` FAIL 0/5 on both sides (pre-existing ~8.45 MB vs 8 MiB).
+  - `compare (k=3, oha/vegeta/wrk2/k6)`: exit 0, 144 trials, JSONL `target/eval/20261219-164338/trials.jsonl`, regenerated `docs/eval/report.md`.
+  - `F4`: `--http2` vs HTTP/1.1 median peak RSS `21,308` vs `20,844 KiB` (`+2.2%`, plaintext caveat).
+  - `F3`: GCP chaos VM **BLOCKED** (`compute.googleapis.com` disabled on `vox-agent-001`; no VM created).
+- **Layer 6:** Bumped `Cargo.toml` & `CHANGELOG.md` to `0.3.0`, closed `docs/backlog.md`, copied 6 verified real-binary PNGs to `public/screenshots/`.
+
+## 2026-12-19 — Handoff Update (Root Causes Confirmed, NOT Publish-Ready)
+- **Root-cause verification:** Confirmed zero TUI coupling in headless eval. Flat `+3.5` to `+4.5 MiB` RSS regression vs `0.1.3` (`R1`) and `S23` `+47.9%` startup CPU spike (`R2`, `1` ok request) come from eager allocation of `34` `Histogram<u64>` (`16` shards + `1` scratch × `2` histograms in `src/metrics/histogram.rs` / `collector.rs`). `S32` fails `0/5` on both `0.1.3` and `0.3.0` due to adding the full ~64 KiB hyper chunk before checking `bytes > MAX_DRAINED_BODY_BYTES` (`src/runner/executor.rs:145-153`).
+- **GCP API:** Confirmed `compute.googleapis.com` disabled on `vox-agent-001` (previous coordinator wrongly forbade enabling it).
+- **Handoff:** Rewrote `docs/backlog.md` with exact root causes, pending fixes (`R1`–`R6`, `F3`), completed ledger, and mandatory first task for next agent (retrospective + dedicated sub-agent brutal test/falsifiability review across all 4 seams before any fix code).

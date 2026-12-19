@@ -21,7 +21,7 @@ No fixed agent sequence exists in this repo. The user directs orchestration per 
 ## 1. Grounding & Session Continuity
 
 - **`PRODUCT.md` is architect/reviewer reading.** It sets Maturity Tier `Production`, Codebase Mode `Existing Codebase`, CUJs 1–4, non-goals. Implementer roles do not read it; the ticket carries what they need.
-- **Post-task + retro hook:** after any implementation/test batch, append one entry to `docs/work_log.md` (what changed, exact verification command + result); open items go in `docs/backlog.md`, never the log; every BLOCKER/user-reported defect becomes a failing test, a `lint-gates.sh` gate, or a waiver line — no silent fixes (incl. visual defects; `docs/tui/RULES.md` visual gate). User questions are logged and answered one line each before action when the user says "answer first".
+- **Post-task + retro hook:** after any implementation/test batch, append one entry to `docs/work_log.md` (what changed, exact verification command + result) and **commit per completed layer/boundary** (never leave multi-layer work uncommitted); open items go in `docs/backlog.md`, never the log; every BLOCKER/user-reported defect becomes a failing test, a `lint-gates.sh` gate, or a waiver line — no silent fixes (incl. visual defects; `docs/tui/RULES.md` visual gate). User questions are logged and answered one line each before action when the user says "answer first".
 
 ## 2. Boundaries
 

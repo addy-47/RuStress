@@ -5,6 +5,51 @@ All notable changes to RuStress are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0]
+
+Major interactive workbench, unified config, schema v2, terminal-safety, and
+eval-parity release (supersedes unpublished local `0.2.0`; shipped baseline on
+crates.io is `0.1.3`).
+
+### Added
+
+- **TUI Setup Workbench (`ADR-0011`):**
+  - Direct **cURL paste import** (`shlex`, zero `pest` dep): `-X`, `-H`, `-d`/`--data*`, `-b`, `-u`, `-k`, `--http2`, auto-triggered on paste outside Body and via `Ctrl+P → Import cURL`.
+  - **Structured Headers KV editor** (`[x] Key: Value`, add/edit/toggle/delete) + 5-preset **Header Quick Picker**.
+  - **Collapsible left Collections & Folders sidebar** (`▾`/`▸` dropdowns, CRUD, method badges, responsive auto-collapse below 130 cols, embedded-credential warning).
+  - **Toggleable right Traffic Schedule drawer** (1-line summary bar when collapsed, auto-collapsed below 100 cols, interactive multi-stage `--stage <dur>:<target>` editor replacing dead ramp inputs).
+  - Clickable `LOAD MODEL` radio rows with non-clipping copy across `80×24`, `120×34`, and `200×50`.
+- **Bounded Collections store (`rustress::collections`, `ADR-0011`):**
+  - Global XDG-only TOML store (`$XDG_DATA_HOME/rustress/collections/`), `0o600` files / `0o700` dir, atomic temp+rename writes, strict ID validation, FIFO/non-regular file guard, named entry/byte/total bounds.
+- **Unified user config (`ADR-0010`):**
+  - Auto-loads `~/.config/rustress/config.toml` (`CLI > RUSTRESS_* > --config > user config.toml > defaults`); absorbs `tui.toml` theme keys under `[tui]` (read-only legacy fallback).
+  - Shared atomic persistence helper (`src/core/persist.rs`) with Unix `0o600`/`0o700` support.
+  - Recoverable TUI config validation (headless keeps exit `2`).
+- **Schema v2 & CSV v2 (`EX-1a`, `EX-3`, `CC-17`):**
+  - `_summary.json` bumps to `schema_version: 2` with consistent `_ms` units separating `*_service_ms` vs `*_latency_ms`, `task_panics`, `abandoned_at_drain`, `results_evicted_from_ring`, run metadata, thresholds, and URL userinfo redaction.
+  - CSV v2 columns (`timestamp_ms,service_ms,origin,response_code,response_message,thread_name,success,failure_message,bytes,latency_ms`); `report` accepts v2, v1 10-col, and legacy 17-col by header name.
+  - `ExperimentResult` serializes `origin` (keeping `#[serde(alias = "query")]`).
+- **Engine & Eval hardening:**
+  - `TaskPanicGuard` (`task_panics`), drain-grace `finalize()` freeze + `abandoned_at_drain`, `spawn_blocking` offload for dynamic template cache misses, `run_users` `DRAIN_GRACE_SECS` backstop + linear `ramp_down_secs` thinning + non-default `max_concurrency` warning.
+  - Eval harness parity (`ADR-0012`): `k6` `constant-arrival-rate`, explicit Compare caps/timeouts, dual e2e/service columns, `S17` body drain on all oracle routes, `S18` local TLS oracle (`TempDir` + `socat` process-group cleanup + `--http2`), `S03`/`S21` in Compare, `wait4` rusage, `0.1.3` baseline default, `+15%` CPU/RSS regression gates with explicit waivers, `UNVERIFIED` exit-1 on empty evidence.
+  - Retro lint gates `18–22` in `scripts/lint-gates.sh`.
+
+### Fixed
+
+- **Sandbox × TUI `SIGKILL` terminal restoration (`ADR-0001`):** supervisor captures `stty -g` in a `Drop` guard and emits `\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h` on child death (verified by real PTY `SIGKILL` test).
+- **Bracketed paste & locked minimal footer (`ADR-0006`, `ADR-0009`):** `EnableBracketedPaste` owned solely by `TerminalGuard`; `Event::Paste` keeps focus; bottom-left `Ctrl+R Run` / `Shift+←/→ Views`, bottom-right clickable `? Help`, `F1` always active.
+- **`--command` + `--url` conflict:** now exits `2` across ALL merged config tiers (prevents `config.toml` `command` hijacking CLI `--url`).
+- **Post-TUI executed `Config` export:** summary/export uses the edited form `Config`, never the stale launch clone.
+- **Non-blocking History store:** mtime/size/name signature cache avoids full-dir JSON reparsing on tab switch.
+- **Visual & focus polish (Gate G-V + Reviews Pass 1–3):** fixed inline `Esc` cancel-before-quit, HeaderEditor paste routing + dynamic value hit rect + cursor bounds check, `focus_prev` landing on hidden controls, resize focus clearing, hidden ramp blocking `Ctrl+R`, cURL `-k`/`--http2` reset, synthetic `"Unfiled"` refusal, mouse-load credential warning, secret-safe header error messages, and visual clipping/padding/flat-chart defects.
+
+### Known Issues (Honest Eval Findings vs `0.1.3`)
+
+- **Peak RSS delta (+23% to +48% vs `0.1.3`):** systematic ~+3.5 MiB small-body overhead (19/19 scenarios trip the new `+15%` regression gate; e.g. `S01` `11,556 → 15,028 KiB`). Likely from the second sharded `latency` HDR histogram added alongside `service_time` in `0.2.0`.
+- **Closed-loop Users-mode CPU deltas:** `S23 +47.9%`, `S24 +16.5%`, `S25 +15.2%` vs `0.1.3` (`S17` is `-0.3%`).
+- **`S32` (`infinite-bytes-capped`):** fails `0/5` on **both** `0.1.3` and `0.3.0` (~8.45 MB drained vs 8 MiB cap — drain cap + one chunk overshoot, pre-existing).
+- **`F3` GCP chaos VM:** not run (`compute.googleapis.com` API is disabled on project `vox-agent-001`).
+
 ## [0.2.0]
 
 Major pre-1.0 platform release consolidating 0.1.4–0.1.9: industry-standard
