@@ -111,14 +111,14 @@ Reviewer judgment (what scripts cannot check), per `.agents/rules/backend-engine
 ### 1. One authoritative source
 
 - `StatsSnapshot` (from `StatsCollector` atomics + HDR histograms) is the only source for totals, TUI figures, summaries, and `summary.json`. The 50k retention ring is a *sample store for export*, never a source of totals — deriving totals from it previously under-reported by ~50% and disagreed with itself.
-- Counters are O(1) memory in request count. Latency lives in HDR histograms (`HISTOGRAM_LOW_US..HISTOGRAM_HIGH_US`, 3 sig figs); use `saturating_record` so samples above the ceiling saturate instead of vanishing.
+- Counters are O(1) memory in request count. Latency lives in **lazily allocated** sharded HDR histograms (`HISTOGRAM_LOW_US..HISTOGRAM_HIGH_US`, 3 sig figs): untouched shards and merge scratch must not allocate eagerly at construction (`StatsCollector::new()` idle RSS stays `< 1 MiB` on 1-core runs). Use `saturating_record` so samples above the ceiling saturate instead of vanishing.
 - Percentiles take fractions 0.0–1.0 (`value_at_quantile(0.99)`), never `99.0`. Regression test asserts strict increase on a known spread.
 
 ### 2. Validity signalling
 
 - `dropped_scheduled > 0` ⇒ run is measurement-invalid. Surface in TUI (`render_shed_notice`) and headless summary. `--quiet` never suppresses it (`docs/cli/RULES.md` §1).
 - `measurement_valid: bool` is a field on `StatsSnapshot`, set once by the single snapshot owner (F-09/F-11). Exporters and headless read it; nobody recomputes it. A shed run exits `1` (`docs/cli/RULES.md` §2).
-- `summary.json` carries `schema_version: 1`, `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, bytes, means, `status_codes`, `error_counts`. Report consumers branch on these, never on recomputed ring contents.
+- `summary.json` carries `schema_version: 2`, `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, bytes, means, `status_codes`, `error_counts`. Report consumers branch on these, never on recomputed ring contents.
 
 ### 3. Honest accounting
 
@@ -174,7 +174,7 @@ Do not add a `--type` enum — intent is expressed through rate/VUs + ramp/stage
 
 - **Single ramp & multi-stage profiles:** `runner/ramp.rs` models ramp-up → steady → ramp-down as pure functions of elapsed time. Multi-stage profiles (repeatable `--stage <dur>:<target>`, open-loop only) extend this while preserving pure-function shape; `--stage` conflicts with `--duration`/`--ramp-up`/`--ramp-down` (exit `2`).
 - **Thresholds (k6-style):** repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`) evaluated purely on post-drain `StatsSnapshot`. Breach exits `1` naming each breach on stderr; malformed exits `2` before workers spawn.
-- **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode — emits an explicit `tracing::warn!` when configured to a non-default value). Both RPS and Users modes enforce the 30 s `DRAIN_GRACE_SECS` backstop and finalize against late counter writes (RN-6, RN-23). Users mode thins VUs linearly during `ramp_down_secs` via `runner/ramp.rs`.
+- **Saturation honesty:** open mode drops and counts past the bounded permit wait (ADR-0008); closed mode is bounded by `num_users` alone (`max_concurrency` does not apply in Users mode — emits an explicit `tracing::warn!` when configured to a non-default value). Both RPS and Users modes enforce the 30 s `DRAIN_GRACE_SECS` backstop and finalize against late counter writes (RN-6, RN-23). Users mode supports **both** `ramp_up_secs` (`user_spawn_interval`) and `ramp_down_secs` (`current_users`) via `runner/ramp.rs`.
 - **End-time bound:** every wait clamps to `start + total_duration()` (`end_time`). `sleep_until` deadlines are `min(next_deadline, end_time)`.
 - **Ramp sleep slicing:** during ramps the scheduler re-evaluates `current_rps` at least every 50 ms (sleep slices ≤50 ms); steady state uses a single deadline-bounded sleep.
 - **O(1) missed-slot drop:** missed slots are dropped by arithmetic (`record_scheduled_drops`), never by iterating slot-by-slot.

@@ -24,7 +24,13 @@ Folded verbatim from the former CLI/TUI rule file (terminal-safety and visual-ga
 
 A version bump, release claim, or "TUI looks right" sign-off without rendered evidence is fake completion (S1, three recurrences in that session).
 
-- Render the **real binary** (not `TestBackend` alone) to PNG at 80×24, 120×34, and 200×50 before any sign-off. A human/lead eyeballs every frame; text-buffer assertions do not substitute.
+- Render the **real binary** (not `TestBackend` alone) to PNG at 80×24, 120×34, and 200×50 before any sign-off. A human/lead eyeballs every frame against the **mandatory checklist** below; text-buffer assertions alone do not substitute:
+  1. **Binary version parity:** `./target/release/rustress --version` matches `Cargo.toml` before any screenshot or manual QA capture (never judge stale binaries).
+  2. **Inner padding:** every bordered panel across **all 3 views** (`Setup`, `Dashboard`, `History`, incl. Collections sidebar) has `>= 1` column horizontal padding (`>= 1` row vertical on spacious `>= 120×34` frames); zero text touches a border glyph.
+  3. **Zero background bleed:** outside card borders `cell.bg == theme.bg`; inside card inner rects `cell.bg == theme.surface` (no lighter horizontal bands extending past borders).
+  4. **Modal backdrop dimming:** overlays visibly dim rendered cells outside `dialog.area`.
+  5. **Destructive-action safety:** single `d`/`Delete` in Collections or History opens a confirmation modal defaulting to `No`, never deleting immediately.
+  6. **Active graph captures:** before shipping UI/graph changes, capture real-binary PNGs showing non-idle graphs across flat RPS, ramp, multi-stage, closed-loop VUs, error mix, and saturation/shedding (plus History).
 - Opaque themes paint every cell: root canvas `bg = theme.bg`, KPI/card cells `bg = theme.surface`. A KPI card showing wallpaper/transparent background is a P1 defect, not polish.
 - Every advertised key is exercised in both directions where paired (`Shift+Left` **and** `Shift+Right`, leader `Ctrl+B 1/2/3` from every view); history click/`Enter` inspects in place and never jumps views.
 - A user-reported visual defect lands as a failing render/key test or an explicit waiver line in `docs/work_log.md` — never a silent fix (retro S8).
