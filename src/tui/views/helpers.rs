@@ -23,6 +23,10 @@ pub fn render_kpi_card(
         .style(Style::default().bg(theme.surface));
 
     let inner = block.inner(area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.surface)),
+        inner,
+    );
     let top_pad = inner.height.saturating_sub(1) / 2;
     let lines: Vec<ratatui::text::Line> = (0..top_pad)
         .map(|_| ratatui::text::Line::from(""))

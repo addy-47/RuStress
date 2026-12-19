@@ -35,7 +35,7 @@ The TUI is the terminal observation and run-management surface over `RunControll
 
 #### Terminal safety
 
-- **TU-1 (MUST)** All terminal takeover lives behind `TerminalGuard` (`tui/guard.rs`); teardown is in `Drop`. No other module issues raw-mode, alternate-screen, or mouse-capture calls. `panic = "abort"` is banned in every profile.
+- **TU-1 (MUST)** All terminal takeover (raw mode, alternate screen, mouse capture, and `EnableBracketedPaste`/`DisableBracketedPaste`) lives behind `TerminalGuard` (`tui/guard.rs`); teardown is in `Drop`. No other module issues raw-mode, alternate-screen, mouse-capture, or bracketed-paste calls. `panic = "abort"` is banned in every profile.
 - **TU-2 (MUST)** Process signals (SIGINT/SIGTERM) and the Ctrl+C key both break the loop, drain the run through controller shutdown, restore the terminal, and exit 130. Signal handlers register eagerly, before terminal takeover.
 - **TU-3 (MUST)** A second signal during drain force-quits: OS signal or second Ctrl+C key byte (raw mode delivers a byte, not SIGINT). The input task stays alive during shutdown precisely so that key arm exists; it is cancelled only after drain completes. Force-quit drops the guard explicitly before returning.
 - **TU-4 (MUST)** The render/input loop never blocks on network or worker tasks. Input runs on a dedicated thread feeding a bounded channel: a full channel drops one event (input thread survives); a closed channel ends input.
@@ -67,7 +67,7 @@ The TUI is the terminal observation and run-management surface over `RunControll
 - **TU-17 (MUST)** `Ctrl+P` opens a fuzzy command palette over registry commands; `?`/`F1`/`Ctrl+B h` open the filterable Quick Guide/help dialog. Selecting **Quit** via mouse click in the palette must propagate quit cleanly (never swallowed by dialog close).
 - **TU-18 (MUST)** Mouse: form fields, view tabs, dialog rows, and palette/help rows are clickable; wheel scrolls dialogs and dashboard panels. Mouse capture stays behind `TerminalGuard` (TU-1).
 - **TU-19 (MUST)** Themes per docs/tui/SPEC.md (single token source of truth; this spec carries no copy of the hex values): 11 built-ins — `rustress` (default, opaque charcoal), `rustress-light` (opaque warm cream, no `Color::Reset`), `one-dark`, `monokai`, `everforest`, `tokyo-night`, `nord`, `dracula`, `catppuccin`, `terminal` (transparent ANSI 0–15), `mono` (all `Color::Reset`, bold/reverse only for `NO_COLOR`). Selection precedence: `NO_COLOR` (non-empty) → `mono` > persisted picker choice > `RUSTRESS_THEME` > config `theme.name` > `COLORFGBG` > `rustress`. No raw color literals outside `src/tui/theme.rs`. Header wordmark renders `Ru` (ember) + `S` (cyan) + `tress`; `banner.rs` block art must spell `RUSTRESS`.
-- **TU-20 (MUST)** Status bar is always visible and wraps/truncates cleanly at **80×24** without losing quit keys (`Esc`/`Ctrl+C`/`Ctrl+Q`). Displays registry-generated key hints, theme name, and run/validity state (`INVALID` always as text label, never color alone).
+- **TU-20 (MUST)** Status footer is minimal and locked (0.3.0, ADR-0009 amendment): **bottom-left** shows `Ctrl+R Run` and `Shift+←/→ Views` (keeping run/validity state subtle on the meta line; `INVALID` always as text label, never color alone); **bottom-right** shows clickable `? Help`. `F1` opens the Quick Guide even while a text input is focused, and `?` never types into the URL bar unintentionally on launch / stays clickable in the footer. All other key hints live inside the Quick Guide modal. Fits cleanly on one line at **80×24**.
 - **TU-25 (MUST)** Transient `status_msg` overlay must be dismissible via `Esc` and must never permanently cover live sparklines.
 
 #### Configuration honesty
@@ -78,7 +78,7 @@ The TUI is the terminal observation and run-management surface over `RunControll
 
 ### Decisions
 
-- Observation-only steering: the dashboard cannot adjust a running load. Real-time steering is future work.
+- Observation-only steering (`C1` closed as out-of-scope for 0.3.0): the dashboard cannot adjust a running load, preventing mid-run mutation from invalidating latency measurements.
 - Pure Unicode/ASCII glyphs only; austere platform-engineer copy (docs/tui/SPEC.md).
 
 ### Verification
@@ -167,4 +167,13 @@ Opaque warm cream palette with zero `Color::Reset` tokens. Every pairing passes 
 
 - Monospace only. Hierarchy uses weight (`BOLD`), case, and spacing — never fake sizes.
 - Numeric telemetry is right-aligned in fixed columns.
-- Status bar wraps or truncates cleanly at **80×24** without ever dropping quit keys (`Esc`/`Ctrl+C`/`Ctrl+Q`).
+- Status bar fits cleanly on one line at **80×24** per TU-20.
+
+### Setup Workbench (0.3.0, ADR-0011)
+
+- **Three-pane responsive layout** in `[1] Setup`:
+  - **Left — Collections & Folders sidebar (~24–26 cols, toggleable via `[Collections]` / `Ctrl+P`):** default open at `>=130` cols, collapsed at `<130` cols. Displays expandable/collapsible folder dropdowns (`▾` / `▸`) containing multiple saved requests (name, method badge, URL). Backed by `rustress::collections` (`0o600`, global XDG only, no project-local discovery). Supports load, save current, new folder, rename, delete, and warns if URL contains embedded credentials.
+  - **Center — Request Spec (flex):** owns primary focus. Contains URL bar, Method selector, **structured Headers KV editor** (toggle `[x]`, add, edit, delete) + **Header Quick Picker** (`Authorization: Bearer `, `Content-Type: application/json`, `Accept: application/json`, `X-API-Key: `, `Cookie: `), Body editor, and **clickable `LOAD MODEL` radio rows** (`RPS` / `VUs`) with non-clipping copy at `80×24`, `120×34`, and `200×50`.
+  - **Right — Traffic Schedule Drawer (toggleable via `[Schedule ▸]` / `[◂ Schedule]`):** when collapsed, Setup shows a 1-line summary bar (`RPS: N · up/steady/down · [Edit Schedule ▸]`). When open, shows the ASCII traffic profile chart plus simple-ramp controls or an **interactive multi-stage `--stage <dur>:<target>` editor** (add/remove/edit stages with clear active-profile banner — never dead ramp inputs).
+- **Direct cURL paste import:** uses `shlex` (zero `pest` dep) covering `-X`/`--request`, `-H`/`--header`, `-d`/`--data`/`--data-raw`/`--data-binary`, `-b`/`--cookie`, `-u`/`--user`, `-k`/`--insecure`, `--http2`. Auto-parses `curl ` pastes in Setup (outside Body) and via `Ctrl+P → Import cURL`; emits a non-blocking status toast (`Imported cURL: METHOD path · N headers`).
+- **Focus & theme rules:** pane-aware `Tab`/`Shift+Tab` + mouse click focus with `>` / `▶` + border accent indicator; every pane/dropdown/popover paints opaque `theme.*` tokens (zero raw `Color::*`, zero `Color::Reset` on opaque themes).

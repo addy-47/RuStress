@@ -24,6 +24,9 @@ pub enum CommandId {
     OpenPalette,
     CycleTheme,
     OpenThemePicker,
+    ImportCurl,
+    ToggleCollections,
+    ToggleSchedule,
 }
 
 /// Which top-level view a hint/dispatch applies to.
@@ -53,6 +56,8 @@ pub struct KeyCtx {
     pub no_color: bool,
     /// A text field owns printable input (runner form or dialog).
     pub text_field_focused: bool,
+    /// An inline prompt or row edit in a view is open; Esc cancels it first.
+    pub inline_edit_open: bool,
 }
 
 /// One registered command.
@@ -217,6 +222,33 @@ pub static COMMANDS: &[CommandDef] = &[
         leader_key: Some('t'),
         contexts: NON_TEXT_VIEWS,
     },
+    CommandDef {
+        id: CommandId::ImportCurl,
+        title: "Import cURL",
+        short: "curl",
+        group: "Request",
+        keybind: "Paste",
+        leader_key: None,
+        contexts: RUNNER,
+    },
+    CommandDef {
+        id: CommandId::ToggleCollections,
+        title: "Toggle Collections sidebar",
+        short: "collections",
+        group: "Layout",
+        keybind: "Click [Collections]",
+        leader_key: None,
+        contexts: RUNNER,
+    },
+    CommandDef {
+        id: CommandId::ToggleSchedule,
+        title: "Toggle Schedule drawer",
+        short: "schedule",
+        group: "Layout",
+        keybind: "Click [Schedule]",
+        leader_key: None,
+        contexts: RUNNER,
+    },
 ];
 
 pub fn by_leader_key(key: char) -> Option<&'static CommandDef> {
@@ -345,7 +377,7 @@ pub fn dispatch_key(key: KeyEvent, ctx: &KeyCtx) -> Option<Dispatch> {
     {
         return Some(Dispatch::Command(CommandId::SwitchToConfig));
     }
-    if !in_dialog && key.code == KeyCode::Esc {
+    if !in_dialog && key.code == KeyCode::Esc && !ctx.inline_edit_open {
         return Some(Dispatch::Command(CommandId::Quit));
     }
     if !in_dialog && key.code == KeyCode::F(1) {
@@ -375,6 +407,7 @@ mod tests {
             space_toggles: true,
             no_color: false,
             text_field_focused: view == HintContext::Config,
+            inline_edit_open: false,
         }
     }
 
@@ -551,6 +584,22 @@ mod tests {
             Some(Dispatch::Consume)
         );
         assert_eq!(dispatch_key(ctrl('b'), &dash), Some(Dispatch::ArmLeader));
+    }
+
+    #[test]
+    fn esc_cancels_inline_edits_before_quitting() {
+        let mut config = ctx(HintContext::Config);
+        config.inline_edit_open = true;
+        assert_eq!(
+            dispatch_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &config),
+            None,
+            "Esc must fall through so the view can cancel its inline edit"
+        );
+        config.inline_edit_open = false;
+        assert_eq!(
+            dispatch_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &config),
+            Some(Dispatch::Command(CommandId::Quit))
+        );
     }
 
     #[test]

@@ -462,6 +462,10 @@ impl DashboardView {
         render_progress_gauge(frame, bottom_chunks[0], pct, elapsed, phase, self, theme);
         self.max_scroll =
             render_status_codes(frame, bottom_chunks[1], s, theme, self.scroll_offset);
+        // The wheel can queue more offsets than the panel has content (D7).
+        // Rendering already clamps the effective offset; clamp the stored
+        // state too so it never outlives a resize or a new run.
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll);
 
         if show_invalid_strip {
             render_shed_notice(frame, chunks[5], s, theme);

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod banner;
 pub mod commands;
+pub mod curl_import;
 pub mod dialogs;
 pub mod event;
 pub mod fuzzy;

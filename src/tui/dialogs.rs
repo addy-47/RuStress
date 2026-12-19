@@ -223,13 +223,21 @@ impl DialogState {
         match key.code {
             KeyCode::Esc => DialogOutcome::Close,
             KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
+                if self.is_help {
+                    self.scroll = self.scroll.saturating_sub(1);
+                } else {
+                    self.selected = self.selected.saturating_sub(1);
+                }
                 DialogOutcome::None
             }
             KeyCode::Down => {
-                let len = self.filtered_indices().len();
-                if len > 0 {
-                    self.selected = (self.selected + 1).min(len - 1);
+                if self.is_help {
+                    self.scroll += 1;
+                } else {
+                    let len = self.filtered_indices().len();
+                    if len > 0 {
+                        self.selected = (self.selected + 1).min(len - 1);
+                    }
                 }
                 DialogOutcome::None
             }
@@ -484,6 +492,7 @@ impl DialogState {
             Line::from(""),
         ];
         for (key, desc) in [
+            ("Ctrl+B", "Leader chord"),
             ("Ctrl+B 1/2/3", "Switch views"),
             ("Shift+<-/->", "Prev/Next view"),
             ("Tab / S-Tab", "Navigate fields"),
@@ -494,6 +503,7 @@ impl DialogState {
             ("Ctrl+T", "Cycle theme"),
             ("? / F1", "Quick Guide"),
             ("Esc", "Close / Quit"),
+            ("Ctrl+C / Ctrl+Q", "Quit"),
         ] {
             bindings.push(Line::from(vec![
                 Span::styled(format!("{key:<14}"), Style::default().fg(theme.primary)),
@@ -503,6 +513,7 @@ impl DialogState {
 
         let card_style = Style::default().bg(theme.surface).fg(theme.text);
         if rows[0].width >= 90 {
+            self.scroll = 0;
             let cols = Layout::horizontal([
                 Constraint::Percentage(32),
                 Constraint::Percentage(35),
@@ -527,11 +538,23 @@ impl DialogState {
             combined.extend(concepts);
             combined.push(Line::from(""));
             combined.extend(bindings);
-            frame.render_widget(Paragraph::new(combined).style(card_style), rows[0]);
+            // At 80x24 the guide is taller than the popup: keep every hint
+            // reachable with Up/Down instead of clipping the keybindings off
+            // the bottom.
+            let visible = rows[0].height as usize;
+            let max_scroll = combined.len().saturating_sub(visible);
+            self.scroll = self.scroll.min(max_scroll);
+            let shown: Vec<Line> = combined.into_iter().skip(self.scroll).collect();
+            frame.render_widget(Paragraph::new(shown).style(card_style), rows[0]);
         }
 
+        let footer = if rows[0].width >= 90 {
+            "Press Esc or click outside to close · Ctrl+C quits"
+        } else {
+            "Up/Down scroll · Esc close · Ctrl+C quits"
+        };
         frame.render_widget(
-            Paragraph::new("Press Esc or click outside to close · Ctrl+C quits")
+            Paragraph::new(footer)
                 .alignment(ratatui::layout::Alignment::Center)
                 .style(theme.subtle_style().bg(theme.surface)),
             rows[1],

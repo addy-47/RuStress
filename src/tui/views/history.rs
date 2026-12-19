@@ -219,7 +219,11 @@ impl HistoryView {
 
         if self.entries.is_empty() {
             list_lines.push(Line::from(Span::styled(
-                "  No saved runs yet. Complete a run in [2] Dashboard.",
+                "  No saved runs yet.",
+                theme.subtle_style(),
+            )));
+            list_lines.push(Line::from(Span::styled(
+                "  Run one in [2] Dashboard.",
                 theme.subtle_style(),
             )));
         } else {
@@ -498,5 +502,31 @@ mod tests {
         );
         view.delete_selected();
         assert!(view.entries.is_empty());
+    }
+
+    #[test]
+    fn empty_state_fits_the_left_panel_at_120x34() {
+        let mut view = HistoryView::new(None);
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("No saved runs yet."), "{text}");
+        assert!(
+            text.contains("Run one in [2] Dashboard."),
+            "the empty-state copy must fit, not clip mid-word: {text}"
+        );
     }
 }

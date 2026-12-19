@@ -1,5 +1,6 @@
 use std::io::{self, Stdout, Write};
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -26,7 +27,8 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Take over the terminal: raw mode, alternate screen, mouse capture.
+    /// Take over the terminal: raw mode, alternate screen, mouse capture,
+    /// bracketed paste.
     pub fn enter() -> io::Result<Self> {
         let stdout = io::stdout();
         enable_raw_mode()?;
@@ -43,7 +45,8 @@ impl TerminalGuard {
         execute!(
             guard.stdout,
             EnterAlternateScreen,
-            crossterm::event::EnableMouseCapture
+            crossterm::event::EnableMouseCapture,
+            EnableBracketedPaste
         )?;
 
         Ok(guard)
@@ -73,6 +76,7 @@ impl Drop for TerminalGuard {
             self.stdout,
             LeaveAlternateScreen,
             crossterm::event::DisableMouseCapture,
+            DisableBracketedPaste,
             crossterm::cursor::Show
         );
         let _ = self.stdout.flush();

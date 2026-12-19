@@ -701,20 +701,31 @@ pub fn set_test_config_dir(path: Option<PathBuf>) {
     TEST_CONFIG_DIR.with(|cell| *cell.borrow_mut() = path);
 }
 
-/// The live `tui.toml` path from the process environment.
-/// `RUSTRESS_TUI_CONFIG_DIR` overrides the config directory (the file
-/// is `<dir>/tui.toml`).
-pub fn tui_config_path() -> Option<PathBuf> {
+/// Config-directory override from the test seam or `RUSTRESS_TUI_CONFIG_DIR`.
+fn config_dir_override() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TEST_CONFIG_DIR.with(|cell| cell.borrow().clone()) {
-        return Some(dir.join("tui.toml"));
+        return Some(dir);
     }
-    if let Ok(dir) = std::env::var("RUSTRESS_TUI_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir).join("tui.toml"));
-    }
-    tui_config_path_from(
+    std::env::var("RUSTRESS_TUI_CONFIG_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The unified `config.toml` path from the process environment.
+pub fn unified_config_path() -> Option<PathBuf> {
+    crate::core::config_file::config_path_from(
+        config_dir_override().as_ref().and_then(|dir| dir.to_str()),
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// The legacy `tui.toml` path from the process environment.
+pub fn tui_config_path() -> Option<PathBuf> {
+    crate::core::config_file::legacy_tui_path_from(
+        config_dir_override().as_ref().and_then(|dir| dir.to_str()),
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     )
@@ -747,7 +758,29 @@ pub fn format_theme_toml(name: ThemeName) -> String {
     format!("persisted_theme = \"{}\"\n", name.as_str())
 }
 
+/// `[tui]` settings from the unified config file, if it is readable TOML.
+fn unified_tui_settings() -> crate::core::config_file::TuiSettings {
+    let Some(path) = unified_config_path() else {
+        return Default::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Default::default();
+    };
+    crate::core::config_file::parse_tui_settings(&text).unwrap_or_default()
+}
+
 fn load_key(key: &str) -> Option<String> {
+    let unified = unified_tui_settings();
+    let from_unified = match key {
+        "persisted_theme" => unified.persisted_theme,
+        "theme.name" => unified.theme_name,
+        _ => None,
+    };
+    if let Some(value) = from_unified.and_then(|value| ThemeName::parse(&value)) {
+        return Some(value.as_str().to_string());
+    }
+    // Read-only migration: the legacy file is consulted only for a key the
+    // unified file does not carry, and is never rewritten.
     let path = tui_config_path()?;
     let text = std::fs::read_to_string(path).ok()?;
     parse_key(&text, key)
@@ -763,28 +796,79 @@ pub fn load_persisted_theme() -> Option<String> {
     load_key("persisted_theme")
 }
 
-/// Persist a picker choice under the `persisted_theme` key, preserving
-/// any other keys (including a manual `theme.name`) already in the file.
-pub fn persist_theme(name: ThemeName) -> std::io::Result<()> {
-    let path = tui_config_path()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config home"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            match trimmed.strip_prefix("persisted_theme") {
-                Some(rest) => !rest.is_empty() && !rest.starts_with([' ', '\t', '=']),
-                None => true,
+/// Insert or replace one `[tui]` key, preserving every other line (and
+/// comment) of the document.
+fn upsert_tui_key(text: &str, key: &str, assignment: &str) -> String {
+    let dotted_key = format!("tui.{key}");
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_tui = false;
+    let mut inserted = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_tui = trimmed == "[tui]";
+            lines.push(line.to_string());
+            if in_tui && !inserted {
+                lines.push(assignment.to_string());
+                inserted = true;
             }
-        })
-        .map(str::to_string)
-        .collect();
-    lines.push(format!("persisted_theme = \"{}\"", name.as_str()));
-    std::fs::write(path, format!("{}\n", lines.join("\n")))
+            continue;
+        }
+        if in_tui && is_assignment(trimmed, key) {
+            continue;
+        }
+        if !in_tui && is_assignment(trimmed, &dotted_key) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !inserted {
+        if lines.iter().any(|line| !line.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[tui]".to_string());
+        lines.push(assignment.to_string());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn is_assignment(line: &str, key: &str) -> bool {
+    line.strip_prefix(key)
+        .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+/// Persist a picker choice in the unified config file's `[tui]` table,
+/// preserving any other keys already in the file.
+pub fn persist_theme(name: ThemeName) -> std::io::Result<()> {
+    let path = unified_config_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config home"))?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    if !existing.trim().is_empty() {
+        toml::from_str::<toml::Table>(&existing).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing to rewrite invalid config.toml: {e}"),
+            )
+        })?;
+    }
+    let updated = upsert_tui_key(
+        &existing,
+        "persisted_theme",
+        &format!("persisted_theme = \"{}\"", name.as_str()),
+    );
+    toml::from_str::<toml::Table>(&updated).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("theme update would produce invalid TOML: {e}"),
+        )
+    })?;
+    crate::core::persist::atomic_write(&path, updated.as_bytes(), true)
 }
 
 #[cfg(test)]

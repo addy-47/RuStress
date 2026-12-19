@@ -33,6 +33,27 @@ pub enum AppView {
     History,
 }
 
+/// Non-form config problems worth surfacing on TUI entry.
+///
+/// A blank target is the normal starting state of a plain `rustress` launch,
+/// so the "either url or command" rule is omitted; everything else (a zero
+/// rate, stages in Users mode, an invalid header from a config file) is shown
+/// inside the TUI instead of hard-exiting after the terminal was taken over.
+fn startup_notice(cfg: &Config) -> Option<String> {
+    let err = cfg.validate().err()?;
+    let messages: Vec<&str> = err
+        .messages()
+        .iter()
+        .filter(|message| !message.contains("either url or command"))
+        .map(String::as_str)
+        .collect();
+    if messages.is_empty() {
+        None
+    } else {
+        Some(format!("config: {}", messages.join("; ")))
+    }
+}
+
 pub struct App {
     pub view: AppView,
     pub runner_view: RunnerView,
@@ -40,6 +61,8 @@ pub struct App {
     pub history_view: HistoryView,
     pub theme: Theme,
     pub status_msg: Option<String>,
+    /// Transient non-blocking status toast: `(message, deadline)`.
+    pub toast: Option<(String, Instant)>,
     pub run_active: bool,
     pub draining: bool,
     /// Owns the actual load run. The dashboard used to render "RUNNING" with
@@ -61,6 +84,8 @@ pub struct App {
     pub theme_before_picker: Option<ThemeName>,
     /// Header tab hit rects from the last render (TU-18).
     pub tab_rects: Vec<(AppView, Rect)>,
+    /// Footer `? Help` hit rect from the last render.
+    pub help_rect: Rect,
     /// `NO_COLOR` snapshot from process start (forces mono, TU-19).
     pub no_color: bool,
 }
@@ -87,7 +112,8 @@ impl App {
             dash_view,
             history_view,
             theme,
-            status_msg: None,
+            status_msg: startup_notice(&cfg),
+            toast: None,
             run_active: false,
             draining: false,
             controller: RunController::new(),
@@ -99,6 +125,7 @@ impl App {
             leader_until: None,
             theme_before_picker: None,
             tab_rects: Vec::new(),
+            help_rect: Rect::default(),
             no_color: std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()),
         }
     }
@@ -116,6 +143,33 @@ impl App {
         {
             self.leader_until = None;
         }
+    }
+
+    /// Time-driven upkeep between terminal events. Returns true when the
+    /// visible state changed and a redraw is needed.
+    ///
+    /// A leader chord that outlives its deadline must not keep its hint
+    /// painted until the next keypress (D6): the event loop calls this on
+    /// every tick, and `handle_key` also expires before dispatching so a
+    /// stale chord can never consume a key.
+    pub fn tick(&mut self) -> bool {
+        let armed = self.leader_until.is_some();
+        self.expire_leader();
+        let mut dirty = armed && self.leader_until.is_none();
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_message, deadline)| Instant::now() >= *deadline)
+        {
+            self.toast = None;
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Show a transient status toast that never traps input.
+    pub fn set_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now() + Duration::from_secs(4)));
     }
 
     /// Execute a registry command. Returns true when the app should quit.
@@ -219,6 +273,19 @@ impl App {
                 self.open_theme_picker();
                 false
             }
+            CommandId::ImportCurl => {
+                self.view = AppView::Runner;
+                self.runner_view.open_curl_prompt();
+                false
+            }
+            CommandId::ToggleCollections => {
+                self.runner_view.toggle_collections();
+                false
+            }
+            CommandId::ToggleSchedule => {
+                self.runner_view.toggle_schedule();
+                false
+            }
         }
     }
 
@@ -281,6 +348,7 @@ impl App {
             space_toggles: self.runner_view.space_toggles(),
             no_color: self.no_color_active(),
             text_field_focused: self.text_field_focused(),
+            inline_edit_open: self.runner_view.inline_edit_open(),
         }
     }
 
@@ -363,7 +431,7 @@ impl App {
             None => {}
         }
 
-        match self.view {
+        let outcome = match self.view {
             AppView::Runner => self.runner_view.handle_input(key),
             AppView::Dashboard => matches!(key.code, KeyCode::Esc),
             AppView::History => match self.history_view.handle_key(key) {
@@ -388,6 +456,33 @@ impl App {
                 }
                 HistoryAction::None => matches!(key.code, KeyCode::Esc),
             },
+        };
+        if let Some(message) = self.runner_view.take_toast() {
+            self.set_toast(message);
+        }
+        outcome
+    }
+
+    /// Route one terminal event. Returns true when the app should quit.
+    ///
+    /// Pasted text is inserted as data, never replayed as key events: a
+    /// newline inside a paste is not Enter and a tab is not Tab, so a
+    /// multi-line paste cannot jump focus or trigger a quit.
+    pub fn handle_event(&mut self, event: crossterm::event::Event) -> bool {
+        use crossterm::event::Event;
+        match event {
+            Event::Paste(text) => {
+                if !self.dialogs.is_open()
+                    && self.view == AppView::Runner
+                    && let Some(message) = self.runner_view.handle_paste(&text)
+                {
+                    self.set_toast(message);
+                }
+                false
+            }
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => false,
         }
     }
 
@@ -412,7 +507,11 @@ impl App {
                 self.view = AppView::Dashboard;
             }
             Err(errors) => {
+                // Non-form validation failures (stages in Users mode, a bad
+                // header from a config file, target_rps = 0) are recoverable:
+                // stay on the form so the operator can fix or retry Ctrl+R.
                 self.status_msg = Some(format!("cannot start: {errors}"));
+                self.view = AppView::Runner;
             }
         }
     }
@@ -431,6 +530,21 @@ impl App {
                 self.sync_theme_preview();
             }
             return self.apply_dialog_outcome(outcome);
+        }
+        // The footer's `? Help` is clickable in every view: a fresh launch
+        // focuses the URL field, where `?` is field text (D10), so the
+        // pointer is the discoverable path to the Quick Guide.
+        if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        {
+            let help = self.help_rect;
+            let inside = mouse.column >= help.x
+                && mouse.column < help.x.saturating_add(help.width)
+                && mouse.row >= help.y
+                && mouse.row < help.y.saturating_add(help.height);
+            if inside {
+                self.dialogs.push(DialogState::help());
+                return false;
+            }
         }
         // TU-18: header tabs are clickable in every view.
         if mouse.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
@@ -451,7 +565,12 @@ impl App {
             }
         }
         match self.view {
-            AppView::Runner => self.runner_view.handle_mouse(mouse),
+            AppView::Runner => {
+                self.runner_view.handle_mouse(mouse);
+                if let Some(message) = self.runner_view.take_toast() {
+                    self.set_toast(message);
+                }
+            }
             AppView::Dashboard => self.dash_view.handle_mouse(mouse),
             AppView::History => self.history_view.handle_mouse(mouse),
         }
@@ -572,6 +691,10 @@ impl App {
 
         render_status_bar(frame, chunks[2], self);
 
+        if let Some((message, _deadline)) = &self.toast {
+            render_toast(frame, area, message, &self.theme);
+        }
+
         if let Some(ref msg) = self.status_msg {
             render_status_overlay(frame, area, msg, &self.theme);
         }
@@ -667,14 +790,18 @@ fn render_header(
     tab_rects
 }
 
-/// TU-20 status bar: registry-generated contextual hints, current
-/// theme name, and run/measurement-valid state. Validity reads
-/// `snap.measurement_valid` directly and renders as text, never colour alone.
-fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
+/// TU-20 status bar. The root hint line is minimal and locked (ADR-0009
+/// amendment): `Ctrl+R Run` and `Shift+←/→ Views` on the left, a clickable
+/// `? Help` on the right. Every other binding lives in the Quick Guide. A
+/// dialog traps keys, so its own hint line replaces the root one. Validity
+/// reads `snap.measurement_valid` directly and renders as text, never colour
+/// alone.
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let ctx = app.key_ctx();
 
     let mut spans: Vec<Span> = Vec::new();
+    let mut help_rect = Rect::default();
     if app.leader_until.is_some() {
         spans.push(Span::styled(
             " Leader: chord ",
@@ -687,7 +814,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
             leader_hint_line(),
             Style::default().fg(theme.text),
         ));
-    } else {
+    } else if app.dialogs.is_open() {
         for (key, desc) in hints_for(&ctx) {
             let short_desc = match desc {
                 "Start or restart run" => "Run",
@@ -717,6 +844,31 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 Style::default().fg(theme.text),
             ));
         }
+    } else {
+        let key_style = Style::default()
+            .fg(theme.on_accent)
+            .bg(theme.secondary)
+            .add_modifier(Modifier::BOLD);
+        let desc_style = Style::default().fg(theme.text);
+        spans.push(Span::styled(" Ctrl+R ", key_style));
+        spans.push(Span::styled(" Run  ", desc_style));
+        spans.push(Span::styled(" Shift+←/→ ", key_style));
+        spans.push(Span::styled(" Views", desc_style));
+
+        // Right-align the only other advertised root action. At the 80-column
+        // minimum this line is 31 cells, so it fits with room to spare.
+        let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+        let help_w = " ? ".chars().count() + " Help".chars().count();
+        let gap = (area.width as usize).saturating_sub(used + help_w);
+        spans.push(Span::raw(" ".repeat(gap)));
+        help_rect = Rect {
+            x: area.x + (used + gap) as u16,
+            y: area.y + 1,
+            width: help_w as u16,
+            height: 1,
+        };
+        spans.push(Span::styled(" ? ", key_style));
+        spans.push(Span::styled(" Help", desc_style));
     }
 
     let mut meta: Vec<Span> = vec![Span::styled(
@@ -743,6 +895,29 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let para = Paragraph::new(vec![Line::from(spans), Line::from(meta)]).block(block);
     frame.render_widget(para, area);
+    app.help_rect = help_rect;
+}
+
+/// One-line non-blocking toast above the status bar; never traps input.
+fn render_toast(frame: &mut Frame<'_>, area: Rect, message: &str, theme: &Theme) {
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let width = (message.chars().count() as u16 + 4).min(area.width.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(width + 2),
+        y: area.y + area.height.saturating_sub(5),
+        width,
+        height: 1,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {message} "),
+            Style::default().fg(theme.text).bg(theme.highlight),
+        )),
+        rect,
+    );
 }
 
 fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &Theme) {
@@ -804,6 +979,11 @@ fn render_status_overlay(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &T
 pub struct TuiRunOutcome {
     pub stats: Option<std::sync::Arc<RunStats>>,
     pub signalled: bool,
+    /// The Config of the last run actually started from the form.
+    ///
+    /// The launch clone is stale after in-TUI edits; the CLI shell prints and
+    /// exports against this one. `None` when no run started.
+    pub executed_config: Option<Config>,
 }
 
 /// Exit-tail precedence for `run_tui` (B1).
@@ -901,10 +1081,21 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
                 Some(crossterm::event::Event::Resize(..)) => {
                     dirty = true;
                 }
+                Some(event @ crossterm::event::Event::Paste(_)) => {
+                    if app.handle_event(event) {
+                        break;
+                    }
+                    dirty = true;
+                }
                 Some(_) => {}
                 None => break,
             },
             _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+
+        // Expire a stale leader hint even when no key arrives (D6).
+        if app.tick() {
+            dirty = true;
         }
 
         if let Some(snap) = app.controller.poll() {
@@ -1006,7 +1197,11 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
             if let Some(failure) = &app.run_failure {
                 tracing::error!("load run failed before signalled shutdown: {failure}");
             }
-            Ok(TuiRunOutcome { stats, signalled })
+            Ok(TuiRunOutcome {
+                stats,
+                signalled,
+                executed_config: app.last_run_config.clone(),
+            })
         }
         Some(TuiTail::DrawError) => Err(match draw_error {
             Some(e) => e.into(),
@@ -1018,7 +1213,11 @@ pub async fn run_tui(cfg: Config) -> Result<TuiRunOutcome, RunnerError> {
             }
             None => RunnerError::Io(std::io::Error::other("load run failed")),
         }),
-        None => Ok(TuiRunOutcome { stats, signalled }),
+        None => Ok(TuiRunOutcome {
+            stats,
+            signalled,
+            executed_config: app.last_run_config.clone(),
+        }),
     }
 }
 
@@ -1230,20 +1429,20 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(Config::default());
         render_once(&mut app);
-        // Click Target field using its rendered hit rect.
-        let target_rect = app
+        // Click Body using its rendered hit rect.
+        let body_rect = app
             .runner_view
             .field_rects
             .iter()
-            .find(|(f, _)| *f == crate::tui::views::runner::FormField::Target)
+            .find(|(f, _)| *f == crate::tui::views::runner::FormField::Body)
             .map(|(_, r)| *r)
-            .expect("target field rect");
+            .expect("body field rect");
         app.handle_mouse(mouse_at(
             MouseEventKind::Down(MouseButton::Left),
-            target_rect.x + 1,
-            target_rect.y,
+            body_rect.x + 1,
+            body_rect.y,
         ));
-        assert_eq!(app.runner_view.focused_field, 5);
+        assert_eq!(app.runner_view.focused_field, 3);
         // Click each of the 3 tabs using their rendered hit rects.
         let dash_rect = app
             .tab_rects
@@ -1360,7 +1559,19 @@ mod tests {
         let text = render_text(&mut app);
         assert!(text.contains("theme:rustress"), "theme name visible");
         assert!(text.contains("MEASUREMENT VALID"), "validity visible");
-        assert!(text.contains("Esc/Ctrl+C/Ctrl+Q"), "quit hint visible");
+        // ADR-0009 amendment: the root footer is locked to these three hints;
+        // every other binding lives in the Quick Guide.
+        assert!(text.contains("Ctrl+R"), "run hint visible");
+        assert!(text.contains("Shift+←/→"), "view hint visible");
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("? Help"),
+            "help affordance visible: {normalized}"
+        );
+        assert!(
+            !text.contains("Esc/Ctrl+C/Ctrl+Q"),
+            "the full registry line must not be painted in the minimal footer"
+        );
 
         app.dash_view.stats = StatsSnapshot {
             dropped_scheduled: 3,
@@ -1436,5 +1647,76 @@ mod tests {
                 "signalled={signalled} draw_error={draw_error} run_failure={run_failure}"
             );
         }
+    }
+
+    #[test]
+    fn curl_paste_imports_and_sets_a_safe_toast() {
+        let mut app = App::new(Config::default());
+        let quit = app.handle_event(crossterm::event::Event::Paste(
+            "curl -X POST http://127.0.0.1:9/v1/orders -H 'Authorization: Bearer SECRET' -H 'X-Trace: 42'"
+                .to_string(),
+        ));
+        assert!(!quit);
+        let (message, _deadline) = app.toast.clone().expect("toast");
+        assert!(
+            message.starts_with("Imported cURL: POST /v1/orders"),
+            "{message}"
+        );
+        assert!(!message.contains("SECRET"), "{message}");
+        assert_eq!(app.runner_view.inputs[1].1.value(), "POST");
+    }
+
+    #[test]
+    fn palette_import_curl_opens_the_prompt() {
+        let mut app = App::new(Config::default());
+        app.execute_command(CommandId::ImportCurl);
+        assert!(app.runner_view.curl_prompt.is_some());
+    }
+
+    #[test]
+    fn palette_toggles_sidebar_and_schedule() {
+        let mut app = App::new(Config::default());
+        let collections_before = app.runner_view.collections_open_effective();
+        app.execute_command(CommandId::ToggleCollections);
+        assert_ne!(
+            app.runner_view.collections_open_effective(),
+            collections_before
+        );
+        let schedule_before = app.runner_view.schedule_open();
+        app.execute_command(CommandId::ToggleSchedule);
+        assert_ne!(app.runner_view.schedule_open(), schedule_before);
+    }
+
+    #[test]
+    fn esc_cancels_header_editing_instead_of_quitting() {
+        let mut app = App::new(Config::default());
+        app.runner_view.focused_field = 2; // Headers
+        app.runner_view.headers.editing = true;
+        assert!(
+            !app.handle_key(key(KeyCode::Esc)),
+            "the first Esc cancels the inline edit"
+        );
+        assert!(!app.runner_view.headers.editing);
+        assert!(
+            app.handle_key(key(KeyCode::Esc)),
+            "the next Esc quits the app"
+        );
+    }
+
+    #[test]
+    fn esc_cancels_collection_prompt_instead_of_quitting() {
+        let mut app = App::new(Config::default());
+        app.runner_view.collections_focused = true;
+        assert!(!app.handle_key(key(KeyCode::Char('s'))));
+        assert!(app.runner_view.collections.prompt.is_some());
+        assert!(
+            !app.handle_key(key(KeyCode::Esc)),
+            "Esc closes the prompt, not the app"
+        );
+        assert!(app.runner_view.collections.prompt.is_none());
+        assert!(
+            app.handle_key(key(KeyCode::Esc)),
+            "the next Esc quits the app"
+        );
     }
 }
