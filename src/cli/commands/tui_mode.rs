@@ -8,9 +8,12 @@ use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
 /// and printed a summary of zero requests -- the dashboard's "RUNNING" state
 /// had no traffic behind it.
 pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
-    let out_prefix = cfg.out_prefix.clone();
-    let cfg_for_summary = cfg.clone();
+    // The launch config is only a fallback: the form can edit the run before
+    // Ctrl+R, so post-run reporting must describe what actually executed.
+    let launch = cfg.clone();
     let outcome = rustress::tui::run_tui(cfg).await?;
+    let executed = outcome.executed_config.as_ref().unwrap_or(&launch);
+    let out_prefix = executed.out_prefix.clone();
 
     // Report from the authoritative counters. The retention ring holds at most
     // RESULT_RING_CAPACITY samples, so deriving totals from it would print
@@ -22,7 +25,7 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
         let final_snap = stats.snapshot();
         measurement_invalid = !final_snap.measurement_valid;
         if final_snap.requests > 0 {
-            super::headless::print_summary(&final_snap, Some(&cfg_for_summary), &[]);
+            super::headless::print_summary(&final_snap, Some(executed), &[]);
         }
 
         // Same export path headless uses (B7): a TUI-launched run honours
@@ -31,7 +34,7 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
         // reaches here (run_tui returned the marker error instead).
         if let Some(prefix) = out_prefix.as_deref() {
             let results = stats.get_results();
-            super::headless::export_reports(&results, &final_snap, &[], prefix)?;
+            super::headless::export_reports(&results, &final_snap, &[], executed, prefix)?;
         }
     }
 

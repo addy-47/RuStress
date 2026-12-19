@@ -258,7 +258,7 @@ pub async fn run_headless(
     }
 
     if let (Some(prefix), Some(results)) = (cfg.out_prefix.as_ref(), exported_results.as_ref()) {
-        export_reports(results, &final_snap, &threshold_results, prefix)?;
+        export_reports(results, &final_snap, &threshold_results, &cfg, prefix)?;
     }
 
     let any_threshold_failed = threshold_results.iter().any(|r| !r.passed);
@@ -389,6 +389,7 @@ pub(crate) fn export_reports(
     results: &[rustress::core::result::ExperimentResult],
     snap: &StatsSnapshot,
     thresholds: &[ThresholdResult],
+    cfg: &Config,
     prefix: &str,
 ) -> anyhow::Result<()> {
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -404,12 +405,13 @@ pub(crate) fn export_reports(
     rustress::export::export_json(results, &json_path)?;
     eprintln!("  Exported: {}", json_path);
 
-    // Summary
+    // Summary (schema v2: ms units, run metadata, threshold results)
     let summary_path = format!("{}_summary.json", base);
-    rustress::export::summary::export_summary_with_thresholds(
+    rustress::export::summary::export_summary_v2(
         results.len(),
         snap,
         thresholds,
+        cfg,
         &summary_path,
     )?;
     eprintln!("  Exported: {}", summary_path);

@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use rustress::core::config::{Config, Mode, SandboxMode, Stage};
+use rustress::core::config_file::config_path_from;
 use rustress::core::constants::VERSION;
 use rustress::core::duration::{parse_duration_ms, parse_duration_secs};
 use rustress::core::threshold::Threshold;
@@ -311,6 +312,11 @@ impl Cli {
         F: Fn(&str) -> Option<String>,
     {
         // Reject canonical+alias and open+closed conflicts explicitly (never last-one-wins).
+        if self.url.is_some() && self.script_command.is_some() {
+            return Err(CliError::Conflict(
+                "cannot pass both --url and --command: choose one target source".to_string(),
+            ));
+        }
         if self.vus.is_some() && self.users.is_some() {
             return Err(CliError::Conflict(
                 "cannot pass both --vus and deprecated alias --users".to_string(),
@@ -342,11 +348,15 @@ impl Cli {
             ));
         }
 
-        // Tier 1 & 2: defaults -> config file.
-        let mut cfg = match self.config {
-            Some(ref path) => load_config_file(path)?,
-            None => Config::default(),
-        };
+        // Tier 1 & 2: defaults -> unified user config -> explicit --config.
+        // Sources merge per top-level key (explicit wins), then environment
+        // overrides both, and CLI flags override everything.
+        let (mut cfg, load_config_source) = merged_config_from_sources(
+            self.config.as_deref(),
+            env("RUSTRESS_TUI_CONFIG_DIR").as_deref(),
+            env("XDG_CONFIG_HOME").as_deref(),
+            env("HOME").as_deref(),
+        )?;
 
         // Tier 3: environment variables (`RUSTRESS_*`).
         apply_env_overrides(&mut cfg, &env)?;
@@ -455,6 +465,24 @@ impl Cli {
             cfg.headers
                 .retain(|name, _| !name.eq_ignore_ascii_case("cookie"));
             cfg.headers.insert("Cookie".to_string(), pairs.join("; "));
+        }
+
+        // A config file that carries load keys but neither target would
+        // otherwise parse (url has a serde default) and silently drop the
+        // operator into the TUI with those values pre-filled. The target
+        // check runs after CLI flags so `--config partial.toml --url ...`
+        // still works.
+        if let Some(path) = load_config_source.as_deref() {
+            let has_target = !cfg.url.is_empty()
+                || cfg
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| !command.trim().is_empty());
+            if !has_target {
+                return Err(CliError::Config(format!(
+                    "config file '{path}' supplies load options but neither url nor command; add one or remove the load keys"
+                )));
+            }
         }
 
         Ok(cfg)
@@ -723,16 +751,74 @@ fn parse_cookie_header(raw: &str) -> Result<Vec<String>, CliError> {
     Ok(pairs)
 }
 
-/// Load a Config from a TOML file the user named explicitly.
+/// Load and layer the config sources: user `config.toml`, then an explicit
+/// `--config` file, each merged per top-level key with the later source
+/// winning. Missing optional user file = no layer; missing explicit file is
+/// a hard error, never a silent fallback to defaults.
 ///
-/// A missing or malformed file is an error, not a warning. Falling back to
-/// defaults produces an empty `url`, which silently routes the run into the
-/// interactive TUI instead of reporting the typo.
-fn load_config_file(path: &str) -> Result<Config, CliError> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| CliError::Config(format!("failed to read config file '{path}': {e}")))?;
-    toml::from_str::<Config>(&contents)
-        .map_err(|e| CliError::Config(format!("failed to parse config file '{path}': {e}")))
+/// The boolean reports whether any file supplied load options (the `[tui]`
+/// table alone does not count), so the caller can reject a target-less load
+/// config instead of opening the TUI.
+fn merged_config_from_sources(
+    explicit: Option<&str>,
+    config_dir_override: Option<&str>,
+    xdg_config: Option<&str>,
+    home: Option<&str>,
+) -> Result<(Config, Option<String>), CliError> {
+    let mut merged = toml::Table::new();
+    let mut last_source: Option<String> = None;
+    if let Some(path) =
+        config_path_from(config_dir_override, xdg_config, home).filter(|path| path.exists())
+        && let Some(table) = read_config_table(&path, false)?
+    {
+        last_source = Some(path.display().to_string());
+        merged.extend(table);
+    }
+    if let Some(path) = explicit
+        && let Some(table) = read_config_table(std::path::Path::new(path), true)?
+    {
+        last_source = Some(path.to_string());
+        merged.extend(table);
+    }
+    if merged.is_empty() {
+        return Ok((Config::default(), None));
+    }
+    let cfg: Config = toml::Value::Table(merged)
+        .try_into()
+        .map_err(|e: toml::de::Error| match &last_source {
+            Some(path) => CliError::Config(format!("failed to parse config file '{path}': {e}")),
+            None => CliError::Config(format!("failed to assemble config file layers: {e}")),
+        })?;
+    Ok((cfg, last_source))
+}
+
+/// Read one TOML config file into a table, stripping the `[tui]` section.
+///
+/// `required` distinguishes an explicitly named file (missing/unreadable is an
+/// error) from the auto-discovered user file (absent means "no layer").
+fn read_config_table(
+    path: &std::path::Path,
+    required: bool,
+) -> Result<Option<toml::Table>, CliError> {
+    let path = path.display().to_string();
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CliError::Config(format!(
+                "failed to read config file '{path}': {e}"
+            )));
+        }
+    };
+    let mut table: toml::Table = toml::from_str(&contents)
+        .map_err(|e| CliError::Config(format!("failed to parse config file '{path}': {e}")))?;
+    if table.get("tui").is_some_and(|value| !value.is_table()) {
+        return Err(CliError::Config(format!(
+            "failed to parse config file '{path}': 'tui' must be a TOML table"
+        )));
+    }
+    table.remove("tui");
+    Ok(Some(table))
 }
 
 #[cfg(test)]
@@ -972,5 +1058,37 @@ max_concurrency = 32
             err.contains("--stage") && err.contains("--duration"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_load_config_without_a_target_is_an_error_not_a_tui_launch() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("rustress");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(config_dir.join("config.toml"), "target_rps = 5\n")
+            .expect("write user config");
+        let xdg = dir.path().to_str().expect("utf8").to_string();
+
+        let cli = super::Cli::try_parse_from(["rustress"]).unwrap();
+        let err = cli
+            .build_config_with_env(|key| match key {
+                "XDG_CONFIG_HOME" => Some(xdg.clone()),
+                _ => None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("url") && err.contains("command"), "{err}");
+
+        // A CLI target rescues the same partial file.
+        let cli =
+            super::Cli::try_parse_from(["rustress", "--url", "http://127.0.0.1:1/x"]).unwrap();
+        let cfg = cli
+            .build_config_with_env(|key| match key {
+                "XDG_CONFIG_HOME" => Some(xdg.clone()),
+                _ => None,
+            })
+            .expect("--url supplies the missing target");
+        assert_eq!(cfg.target_rps, 5, "the file still contributes its keys");
     }
 }

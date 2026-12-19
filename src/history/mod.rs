@@ -7,15 +7,18 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::config::{Config, Mode};
 use crate::core::constants::{
     MAX_HISTORY_ENTRIES, MAX_HISTORY_ENTRY_BYTES, MAX_HISTORY_TOTAL_BYTES,
 };
+use crate::core::persist::atomic_write;
 use crate::core::snapshot::StatsSnapshot;
 
 /// Validate a history entry id so it can never escape the store directory
@@ -174,6 +177,18 @@ pub struct HistoryStore {
     dir: PathBuf,
     max_entries: usize,
     max_total_bytes: u64,
+    /// Last parsed listing plus the file signature it was parsed from.
+    ///
+    /// Every tab switch used to re-read and re-parse every JSON file. The
+    /// signature (name, length, mtime) is cheap to rebuild; only a real file
+    /// change invalidates the parsed entries.
+    cache: Arc<Mutex<Option<CachedHistory>>>,
+}
+
+#[derive(Debug)]
+struct CachedHistory {
+    signature: Vec<(String, u64, u128)>,
+    entries: Vec<HistoryEntry>,
 }
 
 impl HistoryStore {
@@ -183,6 +198,7 @@ impl HistoryStore {
             dir,
             max_entries: MAX_HISTORY_ENTRIES,
             max_total_bytes: MAX_HISTORY_TOTAL_BYTES,
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -192,6 +208,7 @@ impl HistoryStore {
             dir,
             max_entries,
             max_total_bytes,
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -228,26 +245,75 @@ impl HistoryStore {
                 format!("history entry exceeds size limit ({byte_len} bytes)"),
             ));
         }
-        std::fs::create_dir_all(&self.dir)?;
         let path = self.entry_path(valid_id)?;
-        let tmp_path = self
-            .dir
-            .join(format!(".{valid_id}.{}.tmp", std::process::id()));
-        if let Err(err) = std::fs::write(&tmp_path, &bytes) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, &path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        atomic_write(&path, &bytes, true)?;
         let _removed = self.prune()?;
         Ok(path)
     }
 
+    /// Signature of the store's JSON files: name, length, mtime (nanos).
+    ///
+    /// Rebuilt on every [`Self::list`] call; it costs one `stat` per file and
+    /// keeps a parsed listing valid until a file actually changes.
+    fn store_signature(&self) -> Vec<(String, u64, u128)> {
+        let Ok(read_dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut signature = Vec::new();
+        for item in read_dir.flatten() {
+            if !item.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(metadata) = item.metadata() else {
+                continue;
+            };
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            signature.push((name, metadata.len(), modified));
+        }
+        signature.sort();
+        signature
+    }
+
     /// Load valid regular-file history entries (bounded per-file read),
     /// sorted newest first and capped at `self.max_entries`.
+    ///
+    /// The parsed result is cached against the file signature, so switching
+    /// to the History tab does not synchronously re-parse every JSON file.
     pub fn list(&self) -> Vec<HistoryEntry> {
+        let signature = self.store_signature();
+        let cached = self
+            .cache
+            .lock()
+            .as_ref()
+            .filter(|cached| cached.signature == signature)
+            .map(|cached| cached.entries.clone());
+        if let Some(entries) = cached {
+            return entries;
+        }
+
+        let entries = self.load_entries();
+        *self.cache.lock() = Some(CachedHistory {
+            signature,
+            entries: entries.clone(),
+        });
+        entries
+    }
+
+    /// Parse the store from disk (the uncached half of [`Self::list`]).
+    fn load_entries(&self) -> Vec<HistoryEntry> {
         let Ok(read_dir) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -293,11 +359,16 @@ impl HistoryStore {
     }
 
     /// Export one history entry as pretty JSON to `dest`.
+    ///
+    /// The destination is an ordinary user-readable file, so URL userinfo is
+    /// stripped first. The stored entry (written 0600) keeps the full URL.
     pub fn export_entry(&self, entry: &HistoryEntry, dest: &Path) -> std::io::Result<()> {
         let _valid = validate_id(&entry.id)?;
-        let bytes = serde_json::to_vec_pretty(entry)
+        let mut redacted = entry.clone();
+        redacted.url = crate::core::config::redact_url_userinfo(&entry.url);
+        let bytes = serde_json::to_vec_pretty(&redacted)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(dest, bytes)
+        atomic_write(dest, &bytes, false)
     }
 
     /// Enforce entry-count and aggregate-byte bounds by removing oldest
@@ -545,5 +616,50 @@ mod tests {
         std::fs::write(runs.join("huge.json"), big).expect("write huge");
         let store = HistoryStore::new(runs);
         assert!(store.list().is_empty(), "oversized file must be skipped");
+    }
+
+    #[test]
+    fn list_cache_is_reused_until_a_file_changes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runs = dir.path().join("runs");
+        let store = HistoryStore::new(runs.clone());
+        let first = sample_entry("1000-000000001", 1000, "http://127.0.0.1/a");
+        store.save(&first).expect("save first");
+
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        // A second call hits the cache and returns the same parsed entry.
+        let again = store.list();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, first.id);
+
+        // Rewriting the file with a longer URL must invalidate the cache.
+        let second = sample_entry("2000-000000002", 2000, "http://127.0.0.1/longer/path");
+        let path = runs.join(format!("{}.json", first.id));
+        std::fs::write(&path, serde_json::to_vec(&second).expect("serialize"))
+            .expect("rewrite file");
+        let refreshed = store.list();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].id, second.id, "cache must follow the file");
+    }
+
+    #[test]
+    fn export_entry_strips_url_userinfo_from_the_written_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = HistoryStore::new(dir.path().join("runs"));
+        let entry = sample_entry("1000-000000001", 1000, "http://user:pass@host/x");
+        let dest = dir.path().join("export.json");
+        store.export_entry(&entry, &dest).expect("export");
+
+        let text = String::from_utf8(std::fs::read(&dest).expect("read export")).expect("utf8");
+        assert!(
+            !text.contains("pass"),
+            "the exported file must not carry credentials: {text}"
+        );
+        assert!(text.contains("http://host/x"), "{text}");
+
+        // The store file itself is 0600 and keeps the full URL for the TUI.
+        store.save(&entry).expect("save");
+        assert_eq!(store.list()[0].url, "http://user:pass@host/x");
     }
 }

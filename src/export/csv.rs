@@ -5,21 +5,30 @@ use std::io::BufWriter;
 use crate::core::error::ExportError;
 use crate::core::result::ExperimentResult;
 
-/// CSV column order. Every column carries a value from the result row;
-/// columns with no per-result source (URL, sent bytes, thread counts,
-/// idle/connect times, data type) are absent rather than constant-filled.
+/// CSV v2 column order.
+///
+/// `_ms` suffixes are milliseconds for both service time and end-to-end
+/// latency; `origin` is the request label. Every column carries a value from
+/// the result row; columns with no per-result source (URL, sent bytes, thread
+/// counts, idle/connect times, data type) are absent rather than
+/// constant-filled.
 const CSV_HEADER: [&str; 10] = [
-    "timeStamp",
-    "elapsed",
-    "label",
-    "responseCode",
-    "responseMessage",
-    "threadName",
+    "timestamp_ms",
+    "service_ms",
+    "origin",
+    "response_code",
+    "response_message",
+    "thread_name",
     "success",
-    "failureMessage",
+    "failure_message",
     "bytes",
-    "Latency",
+    "latency_ms",
 ];
+
+/// Format a duration as milliseconds with microsecond precision.
+fn write_ms(buf: &mut String, duration: std::time::Duration) -> std::fmt::Result {
+    write!(buf, "{:.3}", duration.as_micros() as f64 / 1000.0)
+}
 
 /// Write results to a CSV file, one row per result, reusing formatting buffers
 /// so exporting 50k rows avoids redundant per-row String allocations.
@@ -33,34 +42,32 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), Export
         .map_err(|e| ExportError::Csv(e.to_string()))?;
 
     let mut ts_buf = String::with_capacity(24);
-    let mut elapsed_buf = String::with_capacity(16);
+    let mut service_buf = String::with_capacity(16);
     let mut status_buf = String::with_capacity(8);
     let mut bytes_buf = String::with_capacity(16);
     let mut latency_buf = String::with_capacity(16);
 
     for r in results {
         ts_buf.clear();
-        elapsed_buf.clear();
+        service_buf.clear();
         status_buf.clear();
         bytes_buf.clear();
         latency_buf.clear();
 
         write!(&mut ts_buf, "{}", r.timestamp.timestamp_millis())
             .map_err(|e| ExportError::Csv(e.to_string()))?;
-        write!(&mut elapsed_buf, "{}", r.service_time.as_micros())
-            .map_err(|e| ExportError::Csv(e.to_string()))?;
+        write_ms(&mut service_buf, r.service_time).map_err(|e| ExportError::Csv(e.to_string()))?;
         write!(&mut status_buf, "{}", r.status).map_err(|e| ExportError::Csv(e.to_string()))?;
         write!(&mut bytes_buf, "{}", r.bytes.max(0))
             .map_err(|e| ExportError::Csv(e.to_string()))?;
-        write!(&mut latency_buf, "{}", r.latency.as_micros())
-            .map_err(|e| ExportError::Csv(e.to_string()))?;
+        write_ms(&mut latency_buf, r.latency).map_err(|e| ExportError::Csv(e.to_string()))?;
 
         let message = r.error.as_deref().unwrap_or("");
         let success_str = if r.success { "true" } else { "false" };
 
         wtr.write_record([
             ts_buf.as_str(),
-            elapsed_buf.as_str(),
+            service_buf.as_str(),
             r.query.as_str(),
             status_buf.as_str(),
             message,
@@ -128,6 +135,7 @@ mod tests {
         assert_eq!(lines.len(), 3, "expected header + 2 rows");
         assert!(lines[1].contains("200"));
         assert!(lines[2].contains("500"));
+        assert!(lines[1].contains("10.000"), "service time is milliseconds");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

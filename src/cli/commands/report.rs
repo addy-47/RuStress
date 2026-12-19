@@ -21,9 +21,9 @@ pub fn run(input: &str) -> anyhow::Result<()> {
 
 fn report_from_csv(path: &str) -> anyhow::Result<()> {
     let mut rdr = csv::Reader::from_path(path)?;
-    // Columns are located by header name, not position: the 17-column legacy
-    // schema and the 10-column schema place `success`/`failureMessage` at
-    // different indices, but both name them identically.
+    // Columns are located by header name, not position: the v2 header, the
+    // 10-column v1 schema, and the 17-column legacy schema place the same
+    // facts at different indices under different spellings.
     let headers = rdr.headers()?.clone();
     let column = |name: &str| {
         headers
@@ -31,15 +31,21 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
             .position(|header| header.trim() == name)
             .ok_or_else(|| anyhow::anyhow!("CSV is missing required column '{name}'"))
     };
-    let elapsed_idx = column("elapsed")?;
-    let status_idx = column("responseCode")?;
+    let any_column = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| headers.iter().position(|header| header.trim() == *name))
+    };
+    // v2 exports milliseconds, v1/legacy export microseconds under `elapsed`.
+    let (service_idx, service_is_ms) = match any_column(&["service_ms"]) {
+        Some(idx) => (idx, true),
+        None => (column("elapsed")?, false),
+    };
+    let status_idx = any_column(&["response_code", "responseCode"])
+        .ok_or_else(|| anyhow::anyhow!("CSV is missing required column 'response_code'"))?;
     let success_idx = column("success")?;
-    let failure_idx = headers
-        .iter()
-        .position(|header| header.trim() == "failureMessage");
-    let message_idx = headers
-        .iter()
-        .position(|header| header.trim() == "responseMessage");
+    let failure_idx = any_column(&["failure_message", "failureMessage"]);
+    let message_idx = any_column(&["response_message", "responseMessage"]);
 
     let mut total: u64 = 0;
     let mut success: u64 = 0;
@@ -52,9 +58,18 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
         let record = result?;
         total += 1;
 
-        let elapsed_us: u64 = record
-            .get(elapsed_idx)
-            .and_then(|v| v.parse().ok())
+        // Parsed as f64 so v2's fractional milliseconds and v1's integer
+        // microseconds both read; everything is normalised to microseconds.
+        let service_us: u64 = record
+            .get(service_idx)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .map(|v| {
+                if service_is_ms {
+                    (v * 1000.0).round().max(0.0) as u64
+                } else {
+                    v.max(0.0).round() as u64
+                }
+            })
             .unwrap_or(0);
         let status: u16 = record
             .get(status_idx)
@@ -64,8 +79,8 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
             .get(success_idx)
             .and_then(|v| v.parse::<bool>().ok())
             .unwrap_or(false);
-        // `failureMessage` duplicates `responseMessage` in both schemas;
-        // prefer it and fall back to `responseMessage` when it is empty.
+        // `failure_message` duplicates `response_message` in every schema;
+        // prefer it and fall back to the message when it is empty.
         let error = [failure_idx, message_idx]
             .into_iter()
             .flatten()
@@ -84,7 +99,7 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
             fail += 1;
         }
 
-        latencies.push(elapsed_us);
+        latencies.push(service_us);
         *status_codes.entry(status).or_insert(0) += 1;
         if let Some(err) = error {
             *error_counts.entry(err).or_insert(0) += 1;

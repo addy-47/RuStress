@@ -186,16 +186,16 @@ async fn a_completed_run_reports_agree_with_its_live_counters() {
     let mut reader = csv::Reader::from_reader(csv.as_bytes());
     let headers = reader.headers().expect("csv must have a header");
     let expected_columns = [
-        "timeStamp",
-        "elapsed",
-        "label",
-        "responseCode",
-        "responseMessage",
-        "threadName",
+        "timestamp_ms",
+        "service_ms",
+        "origin",
+        "response_code",
+        "response_message",
+        "thread_name",
         "success",
-        "failureMessage",
+        "failure_message",
         "bytes",
-        "Latency",
+        "latency_ms",
     ];
     assert_eq!(
         headers.iter().collect::<Vec<_>>(),
@@ -227,7 +227,10 @@ async fn a_completed_run_reports_agree_with_its_live_counters() {
     );
     for (row, result) in rows.iter().zip(&results) {
         assert_eq!(row[0], result.timestamp.timestamp_millis().to_string());
-        assert_eq!(row[1], result.service_time.as_micros().to_string());
+        assert_eq!(
+            row[1],
+            format!("{:.3}", result.service_time.as_micros() as f64 / 1000.0)
+        );
         assert_eq!(row[2], result.query);
         assert_eq!(row[3], result.status.to_string());
         assert_eq!(row[4], result.error.clone().unwrap_or_default());
@@ -235,7 +238,10 @@ async fn a_completed_run_reports_agree_with_its_live_counters() {
         assert_eq!(row[6], result.success.to_string());
         assert_eq!(row[7], result.error.clone().unwrap_or_default());
         assert_eq!(row[8], result.bytes.max(0).to_string());
-        assert_eq!(row[9], result.latency.as_micros().to_string());
+        assert_eq!(
+            row[9],
+            format!("{:.3}", result.latency.as_micros() as f64 / 1000.0)
+        );
     }
 
     let json_text = std::fs::read_to_string(&json_path).expect("read json back");
@@ -461,8 +467,8 @@ async fn the_written_summary_is_versioned_and_complete() {
             .expect("summary must be valid JSON");
 
     assert_eq!(
-        summary["schema_version"], 1,
-        "summary.json must carry schema_version 1: {summary}"
+        summary["schema_version"], 2,
+        "summary.json must carry schema_version 2: {summary}"
     );
     let total_requests = summary["total_requests"]
         .as_u64()
@@ -735,8 +741,8 @@ async fn users_mode_csv_rows_have_a_non_empty_thread_name() {
     let headers = reader.headers().expect("csv header").clone();
     let thread_idx = headers
         .iter()
-        .position(|h| h == "threadName")
-        .expect("csv must carry a threadName column");
+        .position(|h| h == "thread_name")
+        .expect("csv must carry a thread_name column");
     let rows: Vec<csv::StringRecord> = reader
         .records()
         .collect::<Result<_, _>>()

@@ -8,7 +8,11 @@
 //! `RLIMIT_RSS` (unenforced on Linux since 2.6.24) and `RLIMIT_AS` (caps
 //! virtual arenas, not RSS) are **strictly banned** and never used here.
 
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 use rustress::core::config::{Config, SandboxMode};
 use rustress::runner::controller::ShutdownSignals;
@@ -198,6 +202,15 @@ fn run_supervised_child(cfg: &Config) -> i32 {
     let scope_args =
         build_systemd_scope_args(&exe, &raw_args, cfg.max_rss_mb, cfg.max_cpu_secs, cfg.cpus);
 
+    // Capture the host terminal BEFORE the worker can take it raw. A worker
+    // killed by a resource limit (SIGKILL/SIGXCPU) never runs its own Drop
+    // guard, so the supervisor is the last process that can restore ECHO and
+    // ICANON. Captured as `stty -g` text: no unsafe libc in the CLI layer.
+    // The guard restores on Drop too, so a panic in the wait path cannot
+    // leave the terminal raw.
+    #[cfg(unix)]
+    let terminal = TerminalRestore::capture();
+
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -247,6 +260,12 @@ fn run_supervised_child(cfg: &Config) -> i32 {
             }
         };
 
+        // Restore before any ceiling-breach diagnostic is printed, on every
+        // child exit path (normal, signalled, killed). The Drop guard covers
+        // a panic between here and the end of the async block.
+        #[cfg(unix)]
+        drop(terminal);
+
         match status {
             Ok(st) => map_child_exit(st, cfg),
             Err(e) => {
@@ -255,6 +274,82 @@ fn run_supervised_child(cfg: &Config) -> i32 {
             }
         }
     })
+}
+
+/// Restores captured terminal line settings on Drop, panic paths included.
+#[cfg(unix)]
+struct TerminalRestore(Option<String>);
+
+#[cfg(unix)]
+impl TerminalRestore {
+    fn capture() -> Self {
+        Self(capture_terminal_state())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalRestore {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            restore_terminal_state(&state);
+        }
+    }
+}
+
+/// Snapshot the terminal line settings as `stty -g` text.
+///
+/// `None` when stdin is not a terminal or `stty` is unavailable; the
+/// supervisor then has nothing to restore and leaves the terminal alone.
+#[cfg(unix)]
+fn capture_terminal_state() -> Option<String> {
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let output = Command::new("stty")
+        .arg("-g")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if state.is_empty() { None } else { Some(state) }
+}
+
+/// Restore terminal line settings captured by [`capture_terminal_state`],
+/// then emit the mode resets a killed child can leave behind: bracketed
+/// paste, mouse capture (SGR and legacy), alternate screen, cursor visible.
+#[cfg(unix)]
+fn restore_terminal_state(state: &str) {
+    use std::io::Write;
+
+    const RESET_MODES: &str = "\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+
+    match Command::new("stty")
+        .arg(state)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(?status, "stty could not restore the terminal"),
+        Err(e) => tracing::warn!("failed to run stty to restore the terminal: {e}"),
+    }
+
+    let mut stderr = std::io::stderr();
+    if let Err(e) = stderr
+        .write_all(RESET_MODES.as_bytes())
+        .and_then(|()| stderr.flush())
+    {
+        tracing::warn!("failed to reset terminal modes after child exit: {e}");
+    }
+    if let Err(e) = std::io::stdout().flush() {
+        tracing::warn!("failed to flush stdout after terminal restore: {e}");
+    }
 }
 
 fn forward_signal(pid: Option<u32>, signal: &str) {

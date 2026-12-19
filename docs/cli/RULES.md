@@ -46,5 +46,5 @@ Canonical order: **CLI flags > environment > config file > built-in defaults.**
 
 ### 3. Report contract
 
-- Outputs: `<prefix>_<timestamp>.csv` (sample window from the bounded ring), `.json`, and `_summary.json` (authoritative `StatsSnapshot` counters + `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, `schema_version: 1`, bytes, means, status and error breakdowns). `measurement_valid` lives on `StatsSnapshot`; exporters read it, never recompute it.
+- Outputs: `<prefix>_<timestamp>.csv` (sample window from the bounded ring, CSV v2 columns `timestamp_ms, service_ms, origin, response_code, response_message, thread_name, success, failure_message, bytes, latency_ms`; `report` reads v2, v1 10-col, and legacy 17-col by header name), `.json`, and `_summary.json` (authoritative `StatsSnapshot` counters + `task_panics`, `abandoned_at_drain`, `dropped_scheduled`, `results_evicted_from_ring`, `measurement_valid`, `schema_version: 2`, consistent `_ms` units separating `_service_ms` vs `_latency_ms`, run metadata, `thresholds`). `measurement_valid` lives on `StatsSnapshot`; exporters read it, never recompute it.
 - Totals come from counters, never from the ring (`docs/engine/RULES.md` §1). Schema changes are versioned and announced; adding fields is compatible, renaming/removing is breaking.

@@ -35,7 +35,7 @@ The binary is a thin clap shell over the library: parse, merge config, dispatch,
 
 - **CL-1 (MUST)** Precedence: `CLI > env > file > defaults` (`env` tier via `RUSTRESS_*` variables, active in 0.2.0). A flag overrides only values actually passed; an unset flag never erases a lower-tier value (body and `out_prefix` included). An explicitly named `--config` that is missing/unreadable is exit `2`, never silent defaults.
 - **CL-2 (MUST)** Canonical 0.2.0 flags (ADR-0002): `--arrival-rate` (visible alias `--rate`/`-r`) forces open-loop mode; `--vus` (visible alias `--users`/`-n`) forces closed-loop mode. Open- and closed-model flags conflict (exit `2`). Passing both a canonical flag and its deprecated alias is also a **conflict error (exit `2`)** naming both — never last-one-wins.
-- **CL-3 (MUST)** Every `Config` field is CLI-exposed, including `--think-time` (duration-parsed in 0.2.0; bare-ms/seconds back-compat per plan, default 0, max 300000 ms) and `--command <CMD>`. `--command` takes precedence over `--url` when both are present.
+- **CL-3 (MUST)** Every `Config` field is CLI-exposed, including `--think-time` (duration-parsed in 0.2.0; bare-ms/seconds back-compat per plan, default 0, max 300000 ms) and `--command <CMD>`. Passing both `--command` and `--url` is a **conflict error (exit `2`)** naming both.
 - **CL-13 (MUST)** Go-style durations (`30s`, `2m`, `1h30m`, `500ms`) are accepted on all duration flags with bare-number seconds retained for back-compat. Invalid unit ⇒ exit `2` naming the flag and expected forms.
 - **CL-14 (MUST)** Threshold gates: repeatable `--threshold <metric><op><value>` (e.g. `p95<500ms`, `errors<1%`, `dropped=0`). Evaluated purely on post-drain `StatsSnapshot`. Breach ⇒ exit `1` naming each breach on stderr. Malformed ⇒ exit `2` before workers spawn.
 - **CL-15 (MUST)** TLS & HTTP/2 flags: default client verifies TLS certificates (unconditional `danger_accept_invalid_certs(true)` removed from default contract). Opt-in flags: `--insecure`, `--cacert <PATH>`, `--http2`.
@@ -49,7 +49,7 @@ The binary is a thin clap shell over the library: parse, merge config, dispatch,
 
 - **CL-7 (MUST)** stdout carries the final summary (and clap help/version). With `--json`, stdout carries a single JSON document (summary fields + `thresholds` results); `--quiet --json` emits only that JSON. Banner, preamble, progress, export notices, and diagnostics go to stderr.
 - **CL-8 (MUST)** ANSI is emitted only when the destination stream is a TTY and `NO_COLOR` is unset or empty (`NO_COLOR=""` means unset). Clap errors go to stderr with exit 2; help goes to stdout with exit 0, ANSI stripped when piped.
-- **Theme precedence (MUST)** TUI theme: `NO_COLOR` set to a non-empty value → `mono` (empty `NO_COLOR=""` means unset) > picker-persisted `persisted_theme` in `tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG` background index (0–6 → `rustress`, 7 → `rustress-light`) > default `rustress`.
+- **Theme precedence (MUST)** TUI theme: `NO_COLOR` set to a non-empty value → `mono` (empty `NO_COLOR=""` means unset) > picker-persisted `persisted_theme` in `~/.config/rustress/config.toml` `[tui]` (migrated read-only from legacy `tui.toml` if absent) > `RUSTRESS_THEME` (a theme name; unknown values ignored) > manual `theme.name` in `config.toml` `[tui]` (or legacy `tui.toml`) > `COLORFGBG` background index (0–6 → `rustress`, 7 → `rustress-light`) > default `rustress`.
 - **CL-9 (MUST)** `--quiet`/`--no-progress` suppress banner, preamble, and progress only. The summary and the measurement-invalid warning are never suppressed.
 
 #### Dispatch and guard
@@ -99,7 +99,7 @@ Always-on native OS isolation — **not Docker** (avoids daemon requirement, NAT
 
 ### Open questions
 
-- `--command` + `--url` together: command wins silently today; a conflict error is a possible tightening.
+- None for 0.3.0 (`--command` + `--url` closed as exit `2` conflict per CL-3).
 
 ## Export contract
 
@@ -112,16 +112,13 @@ Exports turn a run into durable evidence: per-request CSV/JSON from the bounded 
 
 #### Summary export
 
-- **EX-1 (MUST)** `_summary.json` carries `schema_version: 1` and authoritative fields: totals (requests, success, failures, bytes), `mean_service_ms`, `avg_queue_wait_ms`, percentiles, `status_codes`, `error_counts`, `dropped_scheduled`, `results_evicted_from_ring` (retained-window size is reported, never used as a total), and `measurement_valid` read from the snapshot.
-- **EX-1a (MUST) [future, not shipped]** `_summary.json` bumps to **`schema_version: 2`** (current shipped schema is v1; latency/`p99.9` fields already ship inside v1):
-  - Explicit, consistent units (`_ms` or `_us`) on every timing field, clearly separating **`_service_`** (target) from **`_latency_`** (end-to-end: `queue_wait + service_time`).
-  - Exposes `min` and `p99.9` alongside `p50`/`p90`/`p95`/`p99`/`max`/`mean`.
-  - Includes run metadata: `url`, `method`, `load_model`, `target`, `duration`, `timestamp`, and `thresholds` evaluation results.
+- **EX-1 (MUST)** `_summary.json` (0.3.0) carries **`schema_version: 2`** and authoritative fields: totals (`requests`, `success`, `failures`, `bytes`, `task_panics`, `abandoned_at_drain`), explicit consistent `_ms` units separating `_service_ms` (target) from `_latency_ms` (end-to-end: `queue_wait + service_time`), `min`/`p50`/`p90`/`p95`/`p99`/`p99_9`/`max`/`mean`, `avg_queue_wait_ms`, `status_codes`, `error_counts`, `dropped_scheduled`, `results_evicted_from_ring` (retained-window size reported explicitly, never used as a total), `measurement_valid` read from the snapshot, and run metadata (`url`, `method`, `load_model`, `target`, `duration_secs`, `timestamp`, `thresholds`).
+- **EX-1a (MUST)** Schema v2 is the public machine-readable contract for 0.3.0 (replaces v1 `_us` ambiguity); `report` and downstream consumers read by field name and check `schema_version`.
 - **EX-2 (MUST)** Adding summary fields is compatible; renaming or removing is breaking and requires a schema version bump.
 
 #### CSV / JSON export
 
-- **EX-3 (MUST)** CSV columns are: `timeStamp, elapsed, label, responseCode, responseMessage, threadName, success, failureMessage, bytes, Latency`. `elapsed` is service time; `Latency` is scheduled-to-complete latency. Every column carries a real per-row value; no placeholder columns exist. **[future]** CSV v2 column hygiene normalizes casing/units and pairs with the `ExperimentResult.query` → `ExperimentResult.origin` rename (`docs/engine/SPEC.md` CC-17), while `report` continues to accept prior layouts by header name.
+- **EX-3 (MUST)** CSV v2 columns are: `timestamp_ms, service_ms, origin, response_code, response_message, thread_name, success, failure_message, bytes, latency_ms` (paired with `ExperimentResult.origin`, keeping `#[serde(alias = "query")]`). Every column carries a real per-row value; no placeholder columns exist. `report` accepts v2, v1 10-column, and legacy 17-column layouts by header name.
 - **EX-4 (MUST)** The `report` subcommand reads CSV columns **by header name** and accepts both the current 10-column layout and the legacy 17-column layout. A missing required column is an error, never a silent misread.
 - **EX-5 (MUST)** Per-request exports draw only from the bounded retention ring (50,000 entries). A longer run exports its most recent window and says so via the eviction count in the summary. Totals never derive from the ring.
 - **EX-6 (MUST)** File naming is `<prefix>_<timestamp>.csv`, `.json`, `_summary.json`, decided by the CLI caller; exporters take explicit paths.
@@ -141,5 +138,4 @@ Exports turn a run into durable evidence: per-request CSV/JSON from the bounded 
 
 ### Open questions (export)
 
-- Streaming export for very long runs (today: ring window only).
-- Summary schema consumers beyond the bundled `report` subcommand.
+- None for 0.3.0: streaming export (`C3`) stays bounded-ring window with explicit `results_evicted_from_ring` reporting (preserving bounded-memory invariant); `summary.json` v2 (`C4`) is the public machine-readable contract.
