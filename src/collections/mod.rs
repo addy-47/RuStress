@@ -23,6 +23,10 @@ use crate::core::constants::{
 };
 use crate::core::persist::atomic_write;
 
+pub mod bruno;
+
+pub use bruno::{BrunoImportReport, import_bruno_dir};
+
 /// Validate a collection id so it can never escape the store directory.
 ///
 /// Only ASCII alphanumerics, `-`, and `_` are accepted; `..`, `/`, `\`, and

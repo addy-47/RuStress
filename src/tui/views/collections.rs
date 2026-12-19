@@ -6,6 +6,8 @@
 //! are credentials and are never shown or logged: rows show the method and
 //! the saved name only, and credential warnings name no value.
 
+use std::path::{Path, PathBuf};
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -41,6 +43,7 @@ pub enum PromptKind {
     SaveFolder,
     NewFolder,
     Rename,
+    ImportBruno,
 }
 
 /// One inline prompt row.
@@ -75,6 +78,7 @@ pub enum CollAction {
     Delete,
     Rename,
     Load,
+    ImportBruno,
 }
 
 /// What a sidebar key asks the owning view to do.
@@ -438,6 +442,13 @@ impl CollectionsPane {
                 }
                 CollectionsOutcome::None
             }
+            PromptKind::ImportBruno => {
+                self.prompt = None;
+                if !text.is_empty() {
+                    self.import_bruno(&text);
+                }
+                CollectionsOutcome::None
+            }
         }
     }
 
@@ -519,6 +530,38 @@ impl CollectionsPane {
             Err(_) => self.notice = Some(("save failed".to_string(), true)),
         }
         self.refresh();
+    }
+
+    /// Open the Bruno directory import prompt.
+    pub fn open_import_prompt(&mut self) {
+        self.open_prompt(PromptKind::ImportBruno, "", None, false);
+    }
+
+    /// Import a Bruno collection directory into the global store and refresh.
+    fn import_bruno(&mut self, raw_path: &str) {
+        let Some(store) = self.store.clone() else {
+            self.notice = Some(("collections store unavailable".to_string(), true));
+            return;
+        };
+        let path = expand_home(raw_path);
+        match crate::collections::import_bruno_dir(&path, &store) {
+            Ok(report) => {
+                let mut message = format!(
+                    "Imported {} requests ({} skipped)",
+                    report.imported, report.skipped
+                );
+                if let Some(warning) = report.warnings.first() {
+                    message.push_str(" - ");
+                    message.push_str(warning);
+                }
+                let warning = report.skipped > 0 || !report.warnings.is_empty();
+                self.notice = Some((message, warning));
+                self.refresh();
+            }
+            Err(_) => {
+                self.notice = Some(("Bruno import failed".to_string(), true));
+            }
+        }
     }
 
     /// Load the selected request, warning first when its URL embeds
@@ -685,6 +728,7 @@ impl CollectionsPane {
             KeyCode::Char('n') => self.open_new_choice(),
             KeyCode::Char('d') | KeyCode::Delete => self.request_delete_selected(),
             KeyCode::Char('r') => self.open_rename_prompt(),
+            KeyCode::Char('i') => self.open_import_prompt(),
             _ => {}
         }
         CollectionsOutcome::None
@@ -756,6 +800,7 @@ impl CollectionsPane {
                     CollAction::Delete => self.request_delete_selected(),
                     CollAction::Rename => self.open_rename_prompt(),
                     CollAction::Load => return self.load_selected(),
+                    CollAction::ImportBruno => self.open_import_prompt(),
                 },
                 CollHit::PromptCommit => return self.commit_prompt(),
                 CollHit::PromptCancel => self.prompt = None,
@@ -969,6 +1014,7 @@ impl CollectionsPane {
                 PromptKind::SaveFolder => "Folder: ",
                 PromptKind::NewFolder => "New folder: ",
                 PromptKind::Rename => "Rename: ",
+                PromptKind::ImportBruno => "Bruno dir: ",
             };
             let shown = prompt.input.value();
             let cursor = prompt.input.visual_cursor();
@@ -1017,9 +1063,12 @@ impl CollectionsPane {
             y += 1;
         }
 
-        // Action chips.
+        // Action chips. Import sits second so it stays visible in the
+        // narrow sidebar; its label shortens when the frame is not spacious.
+        let import_chip = if spacious { "[Import]" } else { "[Imp]" };
         let chips = [
             ("[Save]", CollAction::Save),
+            (import_chip, CollAction::ImportBruno),
             ("[+ New]", CollAction::NewFolder),
             ("[Del]", CollAction::Delete),
             ("[Ren]", CollAction::Rename),
@@ -1222,6 +1271,27 @@ pub fn sanitize_id(raw: &str) -> String {
     out
 }
 
+/// Expand a leading `~` or `~/` from `HOME`; other paths pass through.
+fn expand_home(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    expand_home_with(raw, home.as_deref())
+}
+
+fn expand_home_with(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
 fn clip(text: &str, width: usize) -> String {
     text.chars().take(width).collect()
 }
@@ -1342,6 +1412,78 @@ mod tests {
         assert_eq!(sanitize_id("my req/../x"), "my-req-x");
         assert_eq!(sanitize_id("???"), "request");
         assert_eq!(sanitize_id("--a--"), "a");
+    }
+
+    #[test]
+    fn import_prompt_saves_a_bruno_directory_and_refreshes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("bruno");
+        std::fs::create_dir_all(root.join("team")).expect("mkdir");
+        std::fs::write(
+            root.join("opencollection.yml"),
+            "opencollection: 1.0.0\ninfo:\n  name: auth\n",
+        )
+        .expect("marker");
+        std::fs::write(
+            root.join("team/health.yml"),
+            "info:\n  name: health\nhttp:\n  method: GET\n  url: '{{local_url}}/health'\n",
+        )
+        .expect("request");
+        let store = CollectionStore::new(dir.path().join("store"));
+        let mut pane = CollectionsPane::new(Some(store));
+
+        pane.handle_key(key(KeyCode::Char('i')));
+        assert!(
+            matches!(
+                pane.prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::ImportBruno)
+            ),
+            "i opens the Bruno import prompt"
+        );
+        for ch in root.to_string_lossy().chars() {
+            pane.handle_key(key(KeyCode::Char(ch)));
+        }
+        pane.handle_key(key(KeyCode::Enter));
+
+        assert!(pane.prompt.is_none(), "Enter closes the prompt");
+        assert_eq!(pane.entries.len(), 1, "the list refreshes after import");
+        assert_eq!(pane.entries[0].folder.as_deref(), Some("team"));
+        let (message, warning) = pane.notice.clone().expect("notice");
+        assert!(!warning, "{message}");
+        assert_eq!(message, "Imported 1 requests (0 skipped)");
+    }
+
+    #[test]
+    fn import_prompt_reports_a_bad_directory_without_panicking() {
+        let (_dir, store) = temp_store();
+        let mut pane = CollectionsPane::new(Some(store));
+        pane.handle_key(key(KeyCode::Char('i')));
+        for ch in "/definitely/not/a/bruno/collection".chars() {
+            pane.handle_key(key(KeyCode::Char(ch)));
+        }
+        pane.handle_key(key(KeyCode::Enter));
+        let (message, warning) = pane.notice.clone().expect("notice");
+        assert!(warning);
+        assert_eq!(message, "Bruno import failed");
+    }
+
+    #[test]
+    fn home_expansion_only_touches_a_leading_tilde() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            expand_home_with("~/bruno", Some(home)),
+            PathBuf::from("/home/u/bruno")
+        );
+        assert_eq!(expand_home_with("~", Some(home)), PathBuf::from("/home/u"));
+        assert_eq!(
+            expand_home_with("/tmp/~/x", Some(home)),
+            PathBuf::from("/tmp/~/x")
+        );
+        assert_eq!(
+            expand_home_with("~/x", None),
+            PathBuf::from("~/x"),
+            "no HOME means the path is unchanged"
+        );
     }
 
     #[test]

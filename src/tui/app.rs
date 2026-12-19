@@ -281,6 +281,11 @@ impl App {
                 self.runner_view.open_curl_prompt();
                 false
             }
+            CommandId::ImportBruno => {
+                self.view = AppView::Runner;
+                self.runner_view.open_bruno_import_prompt();
+                false
+            }
             CommandId::ToggleCollections => {
                 self.runner_view.toggle_collections();
                 false
@@ -1771,6 +1776,22 @@ mod tests {
         let mut app = App::new(Config::default());
         app.execute_command(CommandId::ImportCurl);
         assert!(app.runner_view.curl_prompt.is_some());
+    }
+
+    #[test]
+    fn palette_import_bruno_opens_the_collections_prompt() {
+        let mut app = App::new(Config::default());
+        app.execute_command(CommandId::ImportBruno);
+        assert_eq!(app.view, AppView::Runner);
+        assert!(app.runner_view.collections_open_effective());
+        assert!(matches!(
+            app.runner_view
+                .collections
+                .prompt
+                .as_ref()
+                .map(|prompt| prompt.kind),
+            Some(crate::tui::views::collections::PromptKind::ImportBruno)
+        ));
     }
 
     #[test]

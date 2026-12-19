@@ -1101,6 +1101,24 @@ impl RunnerView {
         self.stages_focused = false;
     }
 
+    /// Open the Bruno import prompt, revealing the Collections sidebar first.
+    pub fn open_bruno_import_prompt(&mut self) {
+        if !self.collections_open_effective() {
+            self.collections.open_override = Some(true);
+            self.collections.refresh();
+            // At narrow widths the sidebar and the schedule drawer cannot
+            // both fit without crushing the Request Spec: fold the drawer.
+            if self.width < 110 {
+                self.schedule_open_override = Some(false);
+            }
+        }
+        self.collections_focused = true;
+        self.curl_prompt = None;
+        self.stages_focused = false;
+        self.collections.modal = None;
+        self.collections.open_import_prompt();
+    }
+
     /// True while an inline prompt or row edit owns Esc.
     pub fn inline_edit_open(&self) -> bool {
         self.collections.has_overlay()

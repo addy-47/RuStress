@@ -25,6 +25,7 @@ pub enum CommandId {
     CycleTheme,
     OpenThemePicker,
     ImportCurl,
+    ImportBruno,
     ToggleCollections,
     ToggleSchedule,
 }
@@ -230,6 +231,15 @@ pub static COMMANDS: &[CommandDef] = &[
         keybind: "Paste",
         leader_key: None,
         contexts: RUNNER,
+    },
+    CommandDef {
+        id: CommandId::ImportBruno,
+        title: "Import Bruno Collection",
+        short: "bruno",
+        group: "Request",
+        keybind: "Ctrl+B i",
+        leader_key: Some('i'),
+        contexts: ALL_VIEWS,
     },
     CommandDef {
         id: CommandId::ToggleCollections,
