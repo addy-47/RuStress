@@ -1662,3 +1662,221 @@ fn a_header_value_with_control_bytes_exits_2_before_any_run() {
         "the diagnostic must name the header problem: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn json_quiet_emits_single_json_document_with_thresholds() {
+    let server = dummy_server().await;
+    let out = binary_output(binary().args([
+        "--url",
+        &server.url("/fast"),
+        "--arrival-rate",
+        "10",
+        "--duration",
+        "1s",
+        "--threshold",
+        "dropped=0",
+        "--json",
+        "--quiet",
+    ]))
+    .await;
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let doc: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("--json --quiet stdout must be valid JSON");
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["measurement_valid"], true);
+    assert_eq!(doc["thresholds"][0]["passed"], true);
+    assert!(doc["total_requests"].as_u64().unwrap_or(0) > 0);
+}
+
+#[tokio::test]
+async fn threshold_breach_exits_1_and_names_breach_on_stderr() {
+    let server = dummy_server().await;
+    let out = binary_output(binary().args([
+        "--url",
+        &server.url("/fast"),
+        "--arrival-rate",
+        "10",
+        "--duration",
+        "1s",
+        "--threshold",
+        "p50<0ms",
+        "--quiet",
+    ]))
+    .await;
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("threshold breached") && stderr.contains("p50<0ms"),
+        "stderr must name the breached threshold: {stderr}"
+    );
+}
+
+#[test]
+fn malformed_threshold_exits_2_before_spawning() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "--threshold",
+            "not-a-threshold",
+            "--duration",
+            "1s",
+            "--quiet",
+        ])
+        .output()
+        .expect("spawn the CLI");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn canonical_and_deprecated_alias_flags_conflict_with_exit_2() {
+    for (a, b) in [("--vus", "--users"), ("--arrival-rate", "--rate")] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+            .args([
+                "--url",
+                "http://127.0.0.1:9/x",
+                a,
+                "5",
+                b,
+                "10",
+                "--duration",
+                "1s",
+            ])
+            .output()
+            .expect("spawn the CLI");
+        assert_eq!(out.status.code(), Some(2), "{a} + {b} must exit 2");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(a) && stderr.contains(b),
+            "stderr must name both {a} and {b}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn invalid_duration_unit_exits_2_naming_flag() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args([
+            "--url",
+            "http://127.0.0.1:9/x",
+            "--duration",
+            "10fortnights",
+        ])
+        .output()
+        .expect("spawn the CLI");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--duration"), "stderr={stderr}");
+}
+
+#[tokio::test]
+async fn cpus_and_watchdog_positive_control_exit_0() {
+    let server = dummy_server().await;
+    let out = binary_output(binary().args([
+        "--url",
+        &server.url("/fast"),
+        "--vus",
+        "2",
+        "--duration",
+        "1s",
+        "--cpus",
+        "1",
+        "--max-rss-mb",
+        "2048",
+        "--sandbox",
+        "off",
+        "--quiet",
+    ]))
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rss_watchdog_cancels_run_and_exits_1_when_limit_exceeded() {
+    let server = dummy_server().await;
+    // 1 MiB is always below a running rustress binary's RSS, so the
+    // in-process watchdog trips deterministically on the first tick.
+    let out = binary_output(binary().args([
+        "--url",
+        &server.url("/fast"),
+        "--arrival-rate",
+        "5",
+        "--duration",
+        "10s",
+        "--max-rss-mb",
+        "1",
+        "--sandbox",
+        "off",
+        "--quiet",
+    ]))
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "watchdog breach must exit 1: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RSS watchdog") || stderr.contains("resource ceiling"),
+        "stderr must report ceiling breach: {stderr}"
+    );
+}
+
+#[test]
+fn report_from_json_counts_success_with_error_as_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("results.json");
+    let sample = serde_json::json!([
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "latency": 1000,
+            "service_time": 1000,
+            "queue_wait": 0,
+            "status": 200,
+            "success": true,
+            "bytes": 10,
+            "user_id": "u1",
+            "query": "custom",
+            "error": null,
+            "response_body": null
+        },
+        {
+            "timestamp": "2026-01-01T00:00:01Z",
+            "latency": 2000,
+            "service_time": 2000,
+            "queue_wait": 0,
+            "status": 200,
+            "success": true,
+            "bytes": 10,
+            "user_id": "u2",
+            "query": "custom",
+            "error": "mid-body reset",
+            "response_body": null
+        }
+    ]);
+    std::fs::write(&path, serde_json::to_string(&sample).unwrap()).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustress"))
+        .args(["report", "-i", path.to_str().unwrap()])
+        .output()
+        .expect("spawn rustress report");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Success:        1"), "stdout={stdout}");
+    assert!(stdout.contains("Failed:         1"), "stdout={stdout}");
+}

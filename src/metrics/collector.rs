@@ -28,6 +28,7 @@ pub(crate) struct StatsCollector {
     inflight: AtomicI64,
     dropped_scheduled: AtomicU64,
     dropped_results: AtomicU64,
+    rss_breach_mb: AtomicU64,
 
     // Histograms — mutex-protected.
     service_time: LatencyHistogram,
@@ -69,6 +70,7 @@ impl StatsCollector {
             inflight: AtomicI64::new(0),
             dropped_scheduled: AtomicU64::new(0),
             dropped_results: AtomicU64::new(0),
+            rss_breach_mb: AtomicU64::new(0),
             service_time: LatencyHistogram::new(),
             http_status_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             other_status_codes: Mutex::new(IndexMap::new()),
@@ -196,6 +198,18 @@ impl StatsCollector {
         self.dropped_results.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record that the in-process RSS watchdog tripped at `observed_mb` MiB.
+    pub(crate) fn record_rss_breach(&self, observed_mb: u64) {
+        self.rss_breach_mb
+            .store(observed_mb.max(1), Ordering::Release);
+    }
+
+    /// Observed RSS in MiB if the watchdog tripped (`None` otherwise).
+    pub(crate) fn rss_breach_mb(&self) -> Option<u64> {
+        let mb = self.rss_breach_mb.load(Ordering::Acquire);
+        (mb > 0).then_some(mb)
+    }
+
     /// Get a snapshot of current stats for the TUI.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
         let (
@@ -207,6 +221,7 @@ impl StatsCollector {
             mean_service_ms,
         ) = self.service_time.snapshot_percentiles_ms();
         let dropped_scheduled = self.dropped_scheduled.load(Ordering::Relaxed);
+        let rss_breach_mb = self.rss_breach_mb();
         StatsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             success: self.success.load(Ordering::Relaxed),
@@ -222,7 +237,8 @@ impl StatsCollector {
             avg_queue_wait_ms: self.avg_queue_wait_ms(),
             dropped_scheduled,
             dropped_results: self.dropped_results.load(Ordering::Relaxed),
-            measurement_valid: dropped_scheduled == 0,
+            measurement_valid: dropped_scheduled == 0 && rss_breach_mb.is_none(),
+            rss_breach_mb,
             status_codes: self.status_codes_snapshot(),
             error_counts: self.error_counts.lock().clone(),
             response_samples: self.response_samples.lock().clone(),

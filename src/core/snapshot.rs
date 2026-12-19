@@ -19,10 +19,13 @@ pub struct StatsSnapshot {
 
     /// Whether the run's latency figures describe the target.
     ///
-    /// Set once by the single snapshot owner from `dropped_scheduled == 0`.
-    /// A non-zero value means the generator shed work, so the percentiles
-    /// measure the generator as much as the target.
+    /// Set once by the single snapshot owner from
+    /// `dropped_scheduled == 0 && rss_breach_mb.is_none()`.
     pub measurement_valid: bool,
+
+    /// Observed RSS in MiB when the in-process RSS watchdog cancelled the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_breach_mb: Option<u64>,
 
     /// Pre-calculated service-time percentiles, in milliseconds.
     pub p50_service_ms: f64,
@@ -56,6 +59,7 @@ impl Default for StatsSnapshot {
             dropped_scheduled: 0,
             dropped_results: 0,
             measurement_valid: true,
+            rss_breach_mb: None,
             p50_service_ms: 0.0,
             p90_service_ms: 0.0,
             p95_service_ms: 0.0,

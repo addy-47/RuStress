@@ -2,5 +2,6 @@
 
 pub mod args;
 pub mod commands;
+pub mod sandbox;
 
 pub use args::{Cli, Commands};

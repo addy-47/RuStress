@@ -122,9 +122,21 @@ impl LoadEngine {
         &self.stats
     }
 
-    /// Generate load until the run duration elapses or `cancel` fires.
+    /// If the in-process RSS watchdog cancelled this run, returns the observed
+    /// resident memory in MiB at the time of the breach.
+    pub fn rss_breach_mb(&self) -> Option<u64> {
+        self.stats.rss_breach_mb()
+    }
+
+    /// Generate load until the run duration elapses, `cancel` fires, or the
+    /// in-process RSS watchdog trips (`--max-rss-mb`).
     pub async fn run(&self, cancel: CancellationToken) {
         let ticker = self.spawn_stats_ticker(cancel.clone());
+        let watchdog = if self.cfg.max_rss_mb > 0 {
+            Some(self.spawn_rss_watchdog(cancel.clone()))
+        } else {
+            None
+        };
 
         match self.cfg.mode {
             Mode::Users => self.run_users(cancel.clone()).await,
@@ -141,6 +153,47 @@ impl LoadEngine {
         {
             tracing::error!("stats ticker task failed: {e}");
         }
+        if let Some(watchdog) = watchdog {
+            watchdog.abort();
+            if let Err(e) = watchdog.await
+                && !e.is_cancelled()
+            {
+                tracing::error!("rss watchdog task failed: {e}");
+            }
+        }
+    }
+
+    /// Sample resident memory at the stats cadence and cancel the run if it
+    /// exceeds `cfg.max_rss_mb`. Library embedders rely on this when no binary
+    /// supervisor is present (ADR-0001).
+    fn spawn_rss_watchdog(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let limit_mb = self.cfg.max_rss_mb;
+        let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+        let stats = Arc::clone(&self.stats);
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_millis(STATS_UPDATE_INTERVAL_MS));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if let Some(bytes) = current_rss_bytes()
+                            && bytes > limit_bytes
+                        {
+                            let observed_mb = bytes.div_ceil(1024 * 1024).max(1);
+                            stats.record_rss_breach(observed_mb);
+                            tracing::warn!(
+                                observed_mb,
+                                limit_mb,
+                                "RSS watchdog ceiling exceeded; cancelling run"
+                            );
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    _ = cancel.cancelled() => break,
+                }
+            }
+        })
     }
 
     /// Emit a stats snapshot on a fixed cadence for the lifetime of the run.
@@ -322,6 +375,29 @@ impl LoadEngine {
 /// Whether the script command needs per-request rendering.
 fn command_is_templated(cfg: &Config) -> bool {
     cfg.command.as_deref().is_some_and(|c| c.contains("{{"))
+}
+
+/// Read the current process resident set size (RSS) in bytes.
+///
+/// On Linux, parses `VmRSS:` (reported directly in KiB) from
+/// `/proc/self/status` so no page-size assumption or `unsafe` FFI is needed.
+/// Returns `None` on platforms where procfs is unavailable.
+pub fn current_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]

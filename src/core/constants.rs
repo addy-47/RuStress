@@ -290,3 +290,16 @@ pub const HTTP_STATUS_MIN: u16 = 100;
 
 /// Number of lock-free HTTP status counters (codes 100..=599).
 pub const HTTP_STATUS_COUNT: usize = 500;
+
+// ---------------------------------------------------------------------------
+// Sandbox resource-ceiling limits (ADR-0001)
+// ---------------------------------------------------------------------------
+
+/// Highest accepted value for `max_rss_mb` (1 TiB). Zero disables the ceiling.
+pub const MAX_RSS_MB_LIMIT: u64 = 1_048_576;
+
+/// Highest accepted value for `max_cpu_secs` (7 days). Zero disables the ceiling.
+pub const MAX_CPU_SECS_LIMIT: u64 = MAX_DURATION_SECS;
+
+/// Highest accepted value for `cpus` (Tokio worker / quota cap). Zero = auto.
+pub const MAX_CPUS_LIMIT: u32 = 4_096;

@@ -561,6 +561,7 @@ impl RunnerView {
             max_concurrency: self.max_concurrency,
             pool_max_idle_per_host: self.pool_max_idle_per_host,
             pool_idle_timeout_secs: self.pool_idle_timeout_secs,
+            ..Config::default()
         })
     }
 

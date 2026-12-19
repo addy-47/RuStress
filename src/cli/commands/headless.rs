@@ -1,7 +1,8 @@
 use indicatif::{ProgressBar, ProgressStyle};
-use rustress::core::config::Config;
+use rustress::core::config::{Config, Mode};
 use rustress::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
 use rustress::core::snapshot::StatsSnapshot;
+use rustress::core::threshold::{Threshold, ThresholdResult, evaluate_thresholds};
 use rustress::runner::LoadEngine;
 use rustress::runner::controller::{MeasurementInvalid, ShutdownSignals, SignalShutdown};
 use std::io::IsTerminal;
@@ -10,12 +11,32 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Marker returned when one or more `--threshold` gates failed.
+///
+/// The binary maps this to exit `1` without printing a redundant `Error:` line
+/// after each breach has already been written to stderr.
+#[derive(Debug)]
+pub struct ThresholdBreached;
+
+impl std::fmt::Display for ThresholdBreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("one or more thresholds breached")
+    }
+}
+
+impl std::error::Error for ThresholdBreached {}
+
 /// Run in headless (non-TUI) mode.
 ///
 /// `quiet` suppresses the banner, preamble and progress bar. It never gates
 /// the final summary: the counters and the measurement-validity warning are
 /// results, not progress, and must reach a script's log.
-pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
+pub async fn run_headless(
+    cfg: Config,
+    quiet: bool,
+    json_output: bool,
+    thresholds: &[Threshold],
+) -> anyhow::Result<()> {
     // Register the process-signal streams eagerly, before the engine is
     // spawned: on Unix, `signal()` installs the handler at creation, so a
     // signal arriving during startup is captured, not fatal.
@@ -30,10 +51,14 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
         } else {
             eprintln!("{}", crate::cli::args::strip_ansi(&banner));
         }
-        eprintln!("  URL:          {}", cfg.url);
-        eprintln!("  Method:       {}", cfg.method);
+        if cfg.command.is_none() {
+            eprintln!("  URL:          {}", cfg.url);
+            eprintln!("  Method:       {}", cfg.method);
+        } else if let Some(ref cmd) = cfg.command {
+            eprintln!("  Command:      {}", cmd);
+        }
         eprintln!("  Mode:         {:?}", cfg.mode);
-        if cfg.mode == rustress::core::config::Mode::Rps {
+        if cfg.mode == Mode::Rps {
             eprintln!("  Target RPS:   {}", cfg.target_rps);
         } else {
             eprintln!("  Users:        {}", cfg.num_users);
@@ -49,15 +74,16 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     }
 
     let (tx, rx) = mpsc::channel(STATS_CHANNEL_CAPACITY);
-    let engine = LoadEngine::new(cfg.clone(), tx)?;
+    let engine = Arc::new(LoadEngine::new(cfg.clone(), tx)?);
     let stats = Arc::clone(engine.stats());
 
     let cancel = CancellationToken::new();
     let engine_cancel = cancel.clone();
 
     // Run engine in background
+    let engine_task = Arc::clone(&engine);
     let mut engine_handle = tokio::spawn(async move {
-        engine.run(engine_cancel).await;
+        engine_task.run(engine_cancel).await;
     });
 
     let total_dur = cfg.total_duration();
@@ -194,13 +220,43 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
     }
 
     // Print summary from the authoritative counters. Never gated by `quiet`.
+    let elapsed_secs = start.elapsed().as_secs_f64();
     let final_snap = stats.snapshot();
-    print_summary(&final_snap);
+    if let Some(observed_mb) = final_snap.rss_breach_mb {
+        eprintln!(
+            "resource ceiling reached: RSS watchdog tripped at {observed_mb} MiB \
+             (limit {} MiB); lower --max-concurrency/--arrival-rate or raise --max-rss-mb",
+            cfg.max_rss_mb
+        );
+    }
+
+    let threshold_results = evaluate_thresholds(thresholds, &final_snap, elapsed_secs);
 
     // Only materialise the retention ring when an export actually needs it.
-    if let Some(ref prefix) = cfg.out_prefix {
-        let results = stats.get_results();
-        export_reports(&results, &final_snap, prefix)?;
+    let exported_results = cfg.out_prefix.as_ref().map(|_| stats.get_results());
+    let retained_len = exported_results.as_ref().map_or(0, Vec::len);
+
+    if json_output {
+        let doc = rustress::export::summary::build_summary_value(
+            retained_len,
+            &final_snap,
+            &threshold_results,
+        );
+        let text = serde_json::to_string_pretty(&doc)?;
+        println!("{text}");
+    } else {
+        print_summary(&final_snap, Some(&cfg), &threshold_results);
+    }
+
+    if let (Some(prefix), Some(results)) = (cfg.out_prefix.as_ref(), exported_results.as_ref()) {
+        export_reports(results, &final_snap, &threshold_results, prefix)?;
+    }
+
+    let any_threshold_failed = threshold_results.iter().any(|r| !r.passed);
+    if any_threshold_failed {
+        for r in threshold_results.iter().filter(|r| !r.passed) {
+            eprintln!("threshold breached: {}", r.message);
+        }
     }
 
     // The partial summary above is already flushed. Report the signal marker
@@ -215,25 +271,38 @@ pub async fn run_headless(cfg: Config, quiet: bool) -> anyhow::Result<()> {
         return Err(e.into());
     }
 
-    // A shed run is a completed run with numbers that do not describe the
-    // target. Report the typed marker (not a plain error) so the entry point
-    // maps it to exit 1 without printing an `Error:` line after the summary.
     if !final_snap.measurement_valid {
         return Err(MeasurementInvalid.into());
+    }
+
+    if any_threshold_failed {
+        return Err(ThresholdBreached.into());
     }
 
     Ok(())
 }
 
-fn print_summary(snap: &StatsSnapshot) {
+/// Unified post-run summary printer shared by headless and TUI modes.
+pub(crate) fn print_summary(
+    snap: &StatsSnapshot,
+    cfg: Option<&Config>,
+    thresholds: &[ThresholdResult],
+) {
     let total = snap.requests;
     let success = snap.success;
     let fail = snap.fail;
 
     println!();
     println!("{}", "═".repeat(60));
-    println!("  RESULTS");
+    println!("  RESULTS SUMMARY");
     println!("{}", "═".repeat(60));
+    if let Some(cfg) = cfg {
+        let model = match cfg.mode {
+            Mode::Rps => format!("open-loop (arrival-rate: {} rps)", cfg.target_rps),
+            Mode::Users => format!("closed-loop (vus: {})", cfg.num_users),
+        };
+        println!("  Load Model:     {}", model);
+    }
     println!("  Requests:       {}", total);
     println!("  Success:        {}", success);
     println!("  Failed:         {}", fail);
@@ -243,6 +312,7 @@ fn print_summary(snap: &StatsSnapshot) {
             success as f64 / total as f64 * 100.0
         );
     }
+    println!("  Bytes:          {}", snap.bytes);
     println!("  P50 Service Time: {:.1}ms", snap.p50_service_ms);
     println!("  P90 Service Time: {:.1}ms", snap.p90_service_ms);
     println!("  P95 Service Time: {:.1}ms", snap.p95_service_ms);
@@ -258,13 +328,17 @@ fn print_summary(snap: &StatsSnapshot) {
         let scheduled = total + snap.dropped_scheduled;
         println!();
         println!("  ⚠ MEASUREMENT INVALID");
-        println!(
-            "    {} of {} scheduled requests were shed because the",
-            snap.dropped_scheduled, scheduled
-        );
-        println!("    concurrency ceiling was saturated. The generator was the");
-        println!("    bottleneck, not the target. Raise --max-concurrency or");
-        println!("    lower --rate, then re-run.");
+        if snap.dropped_scheduled > 0 {
+            println!(
+                "    {} of {} scheduled requests were shed because the",
+                snap.dropped_scheduled, scheduled
+            );
+            println!("    concurrency ceiling was saturated. The generator was the");
+            println!("    bottleneck, not the target. Raise --max-concurrency or");
+            println!("    lower --arrival-rate, then re-run.");
+        } else {
+            println!("    The run exceeded a configured resource ceiling before completing.");
+        }
     }
     if snap.dropped_results > 0 {
         println!();
@@ -273,6 +347,14 @@ fn print_summary(snap: &StatsSnapshot) {
             snap.dropped_results
         );
         println!("    (report contains only the most recent samples)");
+    }
+
+    if !thresholds.is_empty() {
+        println!();
+        println!("  Thresholds:");
+        for r in thresholds {
+            println!("    {}", r.message);
+        }
     }
 
     if !snap.error_counts.is_empty() {
@@ -297,6 +379,7 @@ fn print_summary(snap: &StatsSnapshot) {
 pub(crate) fn export_reports(
     results: &[rustress::core::result::ExperimentResult],
     snap: &StatsSnapshot,
+    thresholds: &[ThresholdResult],
     prefix: &str,
 ) -> anyhow::Result<()> {
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -314,7 +397,12 @@ pub(crate) fn export_reports(
 
     // Summary
     let summary_path = format!("{}_summary.json", base);
-    rustress::export::export_summary(results.len(), snap, &summary_path)?;
+    rustress::export::summary::export_summary_with_thresholds(
+        results.len(),
+        snap,
+        thresholds,
+        &summary_path,
+    )?;
     eprintln!("  Exported: {}", summary_path);
 
     Ok(())

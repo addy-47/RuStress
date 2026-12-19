@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
-use rustress::core::config::{Config, Mode};
+use rustress::core::config::{Config, Mode, SandboxMode};
 use rustress::core::constants::VERSION;
+use rustress::core::duration::{parse_duration_ms, parse_duration_secs};
+use rustress::core::threshold::Threshold;
 
 /// Typed parser-layer errors. The parser never exits the process; `main`
 /// prints the message on stderr and exits 2.
@@ -15,6 +17,16 @@ pub enum CliError {
     // Carries the rejection reason only, never the raw `--cookie` argument.
     #[error("invalid --cookie: {0}")]
     InvalidCookie(String),
+    #[error("conflicting flags: {0}")]
+    Conflict(String),
+    #[error("invalid {flag}: {message}")]
+    InvalidDuration { flag: &'static str, message: String },
+    #[error("{0}")]
+    InvalidThreshold(String),
+    #[error("invalid environment variable {var}: {message}")]
+    InvalidEnv { var: &'static str, message: String },
+    #[error("{0}")]
+    InvalidSandbox(String),
 }
 
 /// True when ANSI colour may be emitted: the destination is a terminal and
@@ -54,15 +66,15 @@ pub fn strip_ansi(text: &str) -> String {
 const HELP_QUICKSTART: &str = concat!(
     "\n",
     "🚀 Quick Start:\n",
-    "  rustress --url http://localhost:8080 --rate 100 --duration 30    # RPS mode\n",
-    "  rustress --url http://localhost:8080 --users 50 --duration 30   # Users mode\n",
+    "  rustress --url http://localhost:8080 --arrival-rate 100 --duration 30s  # Open-loop RPS mode\n",
+    "  rustress --url http://localhost:8080 --vus 50 --duration 30s            # Closed-loop VUs mode\n",
     "\n",
     "💡 Examples:\n",
-    "  rustress                              # Launch interactive TUI\n",
-    "  rustress -u http://localhost:8080     # TUI with pre-filled URL\n",
-    "  rustress -u http://localhost:8080 -r 1000 -d 60  # Headless: 1000 RPS for 60s\n",
-    "  rustress dummy --port 9090            # Start test server on port 9090\n",
-    "  rustress report -i results.csv        # Show summary from CSV\n",
+    "  rustress                                        # Launch interactive TUI\n",
+    "  rustress -u http://localhost:8080               # TUI with pre-filled URL\n",
+    "  rustress -u http://localhost:8080 -r 1000 -d 1m # Headless: 1000 RPS for 1m\n",
+    "  rustress dummy --port 9090                      # Start test server on port 9090\n",
+    "  rustress report -i results.csv                  # Show summary from CSV\n",
 );
 
 /// The `--help` banner: the themed banner from `tui::banner` (the single
@@ -102,49 +114,61 @@ pub struct Cli {
     #[arg(short, long)]
     pub body: Option<String>,
 
-    /// Target RPS (open loop)
+    /// Target arrival rate in requests per second (open loop, canonical)
     ///
     /// Default 100; maximum 1000000. Must be greater than 0 in RPS mode.
-    #[arg(short, long, conflicts_with = "users")]
+    #[arg(long = "arrival-rate")]
+    pub arrival_rate: Option<u32>,
+
+    /// [deprecated: use --arrival-rate] Target RPS (open loop)
+    ///
+    /// Default 100; maximum 1000000. Must be greater than 0 in RPS mode.
+    #[arg(short = 'r', long = "rate")]
     pub rate: Option<u32>,
 
-    /// Number of virtual users (closed loop)
+    /// Number of virtual users (closed loop, canonical)
     ///
     /// Default 10; maximum 100000. Must be greater than 0 in Users mode.
-    #[arg(short = 'n', long)]
+    #[arg(long = "vus")]
+    pub vus: Option<u32>,
+
+    /// [deprecated: use --vus] Number of virtual users (closed loop)
+    ///
+    /// Default 10; maximum 100000. Must be greater than 0 in Users mode.
+    #[arg(short = 'n', long = "users")]
     pub users: Option<u32>,
 
-    /// Think time between iterations in milliseconds (closed loop)
+    /// Think time between iterations (closed loop; Go duration or bare ms)
     ///
-    /// Default 0; maximum 300000.
+    /// Default 0; maximum 300000ms (5m).
     #[arg(long = "think-time")]
-    pub think_time: Option<u64>,
+    pub think_time: Option<String>,
 
-    /// Test duration in seconds
+    /// Test steady-state duration (Go duration e.g. 30s, 2m, 1h30m, or bare seconds)
     ///
-    /// Default 30; maximum 604800.
+    /// Default 30s; maximum 604800s (7d).
     #[arg(short, long)]
-    pub duration: Option<u64>,
+    pub duration: Option<String>,
 
-    /// Ramp-up duration in seconds
+    /// Ramp-up duration (Go duration or bare seconds)
     ///
-    /// Default 0; maximum 604800.
+    /// Default 0; maximum 604800s (7d).
     #[arg(long)]
-    pub ramp_up: Option<u64>,
+    pub ramp_up: Option<String>,
 
-    /// Ramp-down duration in seconds
+    /// Ramp-down duration (Go duration or bare seconds)
     ///
-    /// Default 0; maximum 604800.
+    /// Default 0; maximum 604800s (7d).
     #[arg(long)]
-    pub ramp_down: Option<u64>,
+    pub ramp_down: Option<String>,
 
-    /// Request timeout in seconds
+    /// Request timeout (Go duration or bare seconds)
     ///
-    /// Default 30; maximum 300. A longer timeout holds in-flight permits
+    /// Default 30s; maximum 300s (5m). A longer timeout holds in-flight permits
     /// (and their per-request buffers) resident for longer, and delays the
     /// drain barrier on shutdown.
     #[arg(long)]
-    pub timeout: Option<u64>,
+    pub timeout: Option<String>,
 
     /// HTTP header (Key: Value), repeatable
     #[arg(short = 'H', long, action = clap::ArgAction::Append)]
@@ -154,11 +178,26 @@ pub struct Cli {
     #[arg(long)]
     pub cookie: Vec<String>,
 
+    /// Pass/fail threshold gate (`<metric><op><value>`), repeatable
+    ///
+    /// Example: `--threshold p95<500ms --threshold errors<1% --threshold dropped=0`.
+    /// Evaluated against the authoritative post-drain snapshot. Breach exits 1;
+    /// malformed expression exits 2 before workers spawn.
+    #[arg(long = "threshold", action = clap::ArgAction::Append)]
+    pub threshold: Vec<String>,
+
     /// Suppress the banner, progress bar and configuration preamble
     ///
     /// The final summary and the measurement-validity warning are still printed.
     #[arg(short, long, visible_alias = "no-progress")]
     pub quiet: bool,
+
+    /// Emit the final summary as a single JSON document on stdout
+    ///
+    /// Banner and progress remain stderr/TTY-only. Combine with `--quiet` to
+    /// emit only the JSON document.
+    #[arg(long)]
+    pub json: bool,
 
     /// Output file prefix for reports
     #[arg(long)]
@@ -183,13 +222,46 @@ pub struct Cli {
     #[arg(long)]
     pub pool_max_idle_per_host: Option<u32>,
 
-    /// Seconds an unused connection is kept warm
+    /// Idle connection keep-alive timeout (Go duration or bare seconds)
     ///
-    /// Default 15; maximum 300. A longer value keeps idle sockets (and their
+    /// Default 15s; maximum 300s. A longer value keeps idle sockets (and their
     /// read buffers) resident longer after a burst; this is secondary to
     /// `--max-concurrency`.
     #[arg(long)]
-    pub pool_idle_timeout: Option<u64>,
+    pub pool_idle_timeout: Option<String>,
+
+    /// Skip TLS certificate verification (opt-in; default verifies certificates)
+    #[arg(long)]
+    pub insecure: bool,
+
+    /// Path to a PEM CA certificate bundle for TLS verification
+    #[arg(long)]
+    pub cacert: Option<String>,
+
+    /// Enable HTTP/2 negotiation and adaptive flow control
+    #[arg(long)]
+    pub http2: bool,
+
+    /// Resident-memory ceiling in MiB (0 = off; maximum 1048576)
+    ///
+    /// Enforced via cgroup v2 `MemoryMax` under the Linux supervisor, or by
+    /// the in-process RSS watchdog fallback. Never uses RLIMIT_AS/RLIMIT_RSS.
+    #[arg(long)]
+    pub max_rss_mb: Option<u64>,
+
+    /// CPU-time ceiling in seconds (0 = off; maximum 604800)
+    ///
+    /// Enforced via `RLIMIT_CPU` on the supervised worker child.
+    #[arg(long)]
+    pub max_cpu_secs: Option<u64>,
+
+    /// Tokio worker thread / CPU quota cap (0 = auto/unpinned; maximum 4096)
+    #[arg(long)]
+    pub cpus: Option<u32>,
+
+    /// Native OS sandbox mode: `auto` (default), `strict`, or `off`
+    #[arg(long)]
+    pub sandbox: Option<String>,
 
     /// Config file path (TOML)
     #[arg(long)]
@@ -221,23 +293,49 @@ pub enum Commands {
 }
 
 impl Cli {
-    /// Load config from file if specified, then override with CLI flags.
+    /// Load config with precedence `CLI > env > file > defaults`.
     pub fn build_config(&self) -> Result<Config, CliError> {
-        // Start with defaults or load from file
+        self.build_config_with_env(|key| std::env::var(key).ok())
+    }
+
+    /// Pure config builder taking an environment lookup closure for unit tests.
+    pub fn build_config_with_env<F>(&self, env: F) -> Result<Config, CliError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        // Reject canonical+alias and open+closed conflicts explicitly (never last-one-wins).
+        if self.vus.is_some() && self.users.is_some() {
+            return Err(CliError::Conflict(
+                "cannot pass both --vus and deprecated alias --users".to_string(),
+            ));
+        }
+        if self.arrival_rate.is_some() && self.rate.is_some() {
+            return Err(CliError::Conflict(
+                "cannot pass both --arrival-rate and deprecated alias --rate".to_string(),
+            ));
+        }
+        let has_open = self.arrival_rate.is_some() || self.rate.is_some();
+        let has_closed = self.vus.is_some() || self.users.is_some();
+        if has_open && has_closed {
+            return Err(CliError::Conflict(
+                "cannot mix open-loop (--arrival-rate/--rate) and closed-loop (--vus/--users) flags"
+                    .to_string(),
+            ));
+        }
+
+        // Tier 1 & 2: defaults -> config file.
         let mut cfg = match self.config {
             Some(ref path) => load_config_file(path)?,
             None => Config::default(),
         };
 
-        // CLI flags override file config
+        // Tier 3: environment variables (`RUSTRESS_*`).
+        apply_env_overrides(&mut cfg, &env)?;
+
+        // Tier 4: CLI flags override env and file config.
         if let Some(ref url) = self.url {
             cfg.url = url.clone();
         }
-
-        // Only override what the user actually passed. Assigning these
-        // unconditionally erased the config file's body and output prefix, so
-        // `--config load.toml` silently sent bodyless requests and exported
-        // nothing while reporting a clean run.
         if let Some(ref method) = self.method {
             cfg.method = method.clone();
         }
@@ -247,32 +345,31 @@ impl Cli {
         if let Some(ref out) = self.out {
             cfg.out_prefix = Some(out.clone());
         }
-
         if let Some(ref command) = self.script_command {
             cfg.command = Some(command.clone());
         }
-        if let Some(rate) = self.rate {
+        if let Some(rate) = self.arrival_rate.or(self.rate) {
             cfg.target_rps = rate;
             cfg.mode = Mode::Rps;
         }
-        if let Some(users) = self.users {
+        if let Some(users) = self.vus.or(self.users) {
             cfg.num_users = users;
             cfg.mode = Mode::Users;
         }
-        if let Some(think_time) = self.think_time {
-            cfg.think_time_ms = think_time;
+        if let Some(ref think_time) = self.think_time {
+            cfg.think_time_ms = parse_cli_duration_ms("--think-time", think_time)?;
         }
-        if let Some(dur) = self.duration {
-            cfg.steady_dur_secs = dur;
+        if let Some(ref dur) = self.duration {
+            cfg.steady_dur_secs = parse_cli_duration_secs("--duration", dur)?;
         }
-        if let Some(ramp) = self.ramp_up {
-            cfg.ramp_up_secs = ramp;
+        if let Some(ref ramp) = self.ramp_up {
+            cfg.ramp_up_secs = parse_cli_duration_secs("--ramp-up", ramp)?;
         }
-        if let Some(ramp) = self.ramp_down {
-            cfg.ramp_down_secs = ramp;
+        if let Some(ref ramp) = self.ramp_down {
+            cfg.ramp_down_secs = parse_cli_duration_secs("--ramp-down", ramp)?;
         }
-        if let Some(timeout) = self.timeout {
-            cfg.timeout_secs = timeout;
+        if let Some(ref timeout) = self.timeout {
+            cfg.timeout_secs = parse_cli_duration_secs("--timeout", timeout)?;
         }
         if let Some(mc) = self.max_concurrency {
             cfg.max_concurrency = mc;
@@ -280,8 +377,29 @@ impl Cli {
         if let Some(p) = self.pool_max_idle_per_host {
             cfg.pool_max_idle_per_host = p;
         }
-        if let Some(t) = self.pool_idle_timeout {
-            cfg.pool_idle_timeout_secs = t;
+        if let Some(ref t) = self.pool_idle_timeout {
+            cfg.pool_idle_timeout_secs = parse_cli_duration_secs("--pool-idle-timeout", t)?;
+        }
+        if self.insecure {
+            cfg.insecure = true;
+        }
+        if let Some(ref cacert) = self.cacert {
+            cfg.cacert = Some(cacert.clone());
+        }
+        if self.http2 {
+            cfg.http2 = true;
+        }
+        if let Some(rss) = self.max_rss_mb {
+            cfg.max_rss_mb = rss;
+        }
+        if let Some(cpu) = self.max_cpu_secs {
+            cfg.max_cpu_secs = cpu;
+        }
+        if let Some(cpus) = self.cpus {
+            cfg.cpus = cpus;
+        }
+        if let Some(ref sandbox) = self.sandbox {
+            cfg.sandbox = parse_sandbox_mode(sandbox).map_err(CliError::InvalidSandbox)?;
         }
 
         // Parse headers. A header without ':' is a hard error, never a
@@ -315,6 +433,210 @@ impl Cli {
 
         Ok(cfg)
     }
+
+    /// Parse all repeatable `--threshold` expressions before workers spawn.
+    pub fn parse_thresholds(&self) -> Result<Vec<Threshold>, CliError> {
+        self.threshold
+            .iter()
+            .map(|raw| Threshold::parse(raw).map_err(CliError::InvalidThreshold))
+            .collect()
+    }
+}
+
+fn parse_cli_duration_secs(flag: &'static str, raw: &str) -> Result<u64, CliError> {
+    let dur =
+        parse_duration_secs(raw).map_err(|message| CliError::InvalidDuration { flag, message })?;
+    if dur.subsec_nanos() != 0 {
+        return Err(CliError::InvalidDuration {
+            flag,
+            message: format!(
+                "'{raw}' has a sub-second remainder; expected whole seconds (e.g. 1s, 30s, 2m, 1h30m)"
+            ),
+        });
+    }
+    Ok(dur.as_secs())
+}
+
+fn parse_cli_duration_ms(flag: &'static str, raw: &str) -> Result<u64, CliError> {
+    let dur =
+        parse_duration_ms(raw).map_err(|message| CliError::InvalidDuration { flag, message })?;
+    let ms = u64::try_from(dur.as_millis()).map_err(|_| CliError::InvalidDuration {
+        flag,
+        message: format!("duration '{raw}' overflows milliseconds"),
+    })?;
+    Ok(ms)
+}
+
+fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SandboxMode::Auto),
+        "strict" => Ok(SandboxMode::Strict),
+        "off" => Ok(SandboxMode::Off),
+        other => Err(format!(
+            "invalid --sandbox value '{other}' (expected auto, strict, or off)"
+        )),
+    }
+}
+
+fn parse_env_bool(var: &'static str, raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        other => Err(CliError::InvalidEnv {
+            var,
+            message: format!("invalid boolean '{other}' (expected true/false/1/0)"),
+        }),
+    }
+}
+
+fn parse_env_secs(var: &'static str, raw: &str) -> Result<u64, CliError> {
+    let dur = parse_duration_secs(raw).map_err(|message| CliError::InvalidEnv { var, message })?;
+    if dur.subsec_nanos() != 0 {
+        return Err(CliError::InvalidEnv {
+            var,
+            message: format!("'{raw}' must be a whole number of seconds"),
+        });
+    }
+    Ok(dur.as_secs())
+}
+
+fn parse_env_ms(var: &'static str, raw: &str) -> Result<u64, CliError> {
+    let dur = parse_duration_ms(raw).map_err(|message| CliError::InvalidEnv { var, message })?;
+    u64::try_from(dur.as_millis()).map_err(|_| CliError::InvalidEnv {
+        var,
+        message: format!("'{raw}' overflows milliseconds"),
+    })
+}
+
+fn apply_env_overrides<F>(cfg: &mut Config, env: &F) -> Result<(), CliError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
+
+    if let Some(v) = non_empty("RUSTRESS_URL") {
+        cfg.url = v;
+    }
+    if let Some(v) = non_empty("RUSTRESS_COMMAND") {
+        cfg.command = Some(v);
+    }
+    if let Some(v) = non_empty("RUSTRESS_METHOD") {
+        cfg.method = v;
+    }
+    if let Some(v) = non_empty("RUSTRESS_BODY") {
+        cfg.body = Some(v);
+    }
+    if let Some(v) = non_empty("RUSTRESS_OUT") {
+        cfg.out_prefix = Some(v);
+    }
+    let env_arrival_rate = non_empty("RUSTRESS_ARRIVAL_RATE");
+    let env_rate = non_empty("RUSTRESS_RATE");
+    let env_vus = non_empty("RUSTRESS_VUS");
+    let env_users = non_empty("RUSTRESS_USERS");
+
+    if env_arrival_rate.is_some() && env_rate.is_some() {
+        return Err(CliError::Conflict(
+            "cannot set both RUSTRESS_ARRIVAL_RATE and deprecated alias RUSTRESS_RATE".to_string(),
+        ));
+    }
+    if env_vus.is_some() && env_users.is_some() {
+        return Err(CliError::Conflict(
+            "cannot set both RUSTRESS_VUS and deprecated alias RUSTRESS_USERS".to_string(),
+        ));
+    }
+    let env_has_open = env_arrival_rate.is_some() || env_rate.is_some();
+    let env_has_closed = env_vus.is_some() || env_users.is_some();
+    if env_has_open && env_has_closed {
+        return Err(CliError::Conflict(
+            "cannot mix open-loop (RUSTRESS_ARRIVAL_RATE/RUSTRESS_RATE) and closed-loop (RUSTRESS_VUS/RUSTRESS_USERS) environment variables".to_string(),
+        ));
+    }
+
+    if let Some((var, v)) = env_arrival_rate
+        .map(|v| ("RUSTRESS_ARRIVAL_RATE", v))
+        .or_else(|| env_rate.map(|v| ("RUSTRESS_RATE", v)))
+    {
+        cfg.target_rps = v.parse::<u32>().map_err(|e| CliError::InvalidEnv {
+            var,
+            message: e.to_string(),
+        })?;
+        cfg.mode = Mode::Rps;
+    }
+    if let Some((var, v)) = env_vus
+        .map(|v| ("RUSTRESS_VUS", v))
+        .or_else(|| env_users.map(|v| ("RUSTRESS_USERS", v)))
+    {
+        cfg.num_users = v.parse::<u32>().map_err(|e| CliError::InvalidEnv {
+            var,
+            message: e.to_string(),
+        })?;
+        cfg.mode = Mode::Users;
+    }
+    if let Some(v) = non_empty("RUSTRESS_THINK_TIME") {
+        cfg.think_time_ms = parse_env_ms("RUSTRESS_THINK_TIME", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_DURATION") {
+        cfg.steady_dur_secs = parse_env_secs("RUSTRESS_DURATION", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_RAMP_UP") {
+        cfg.ramp_up_secs = parse_env_secs("RUSTRESS_RAMP_UP", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_RAMP_DOWN") {
+        cfg.ramp_down_secs = parse_env_secs("RUSTRESS_RAMP_DOWN", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_TIMEOUT") {
+        cfg.timeout_secs = parse_env_secs("RUSTRESS_TIMEOUT", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_MAX_CONCURRENCY") {
+        cfg.max_concurrency = v.parse::<u32>().map_err(|e| CliError::InvalidEnv {
+            var: "RUSTRESS_MAX_CONCURRENCY",
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_POOL_MAX_IDLE_PER_HOST") {
+        cfg.pool_max_idle_per_host = v.parse::<u32>().map_err(|e| CliError::InvalidEnv {
+            var: "RUSTRESS_POOL_MAX_IDLE_PER_HOST",
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_POOL_IDLE_TIMEOUT") {
+        cfg.pool_idle_timeout_secs = parse_env_secs("RUSTRESS_POOL_IDLE_TIMEOUT", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_INSECURE") {
+        cfg.insecure = parse_env_bool("RUSTRESS_INSECURE", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_CACERT") {
+        cfg.cacert = Some(v);
+    }
+    if let Some(v) = non_empty("RUSTRESS_HTTP2") {
+        cfg.http2 = parse_env_bool("RUSTRESS_HTTP2", &v)?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_MAX_RSS_MB") {
+        cfg.max_rss_mb = v.parse::<u64>().map_err(|e| CliError::InvalidEnv {
+            var: "RUSTRESS_MAX_RSS_MB",
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_MAX_CPU_SECS") {
+        cfg.max_cpu_secs = v.parse::<u64>().map_err(|e| CliError::InvalidEnv {
+            var: "RUSTRESS_MAX_CPU_SECS",
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_CPUS") {
+        cfg.cpus = v.parse::<u32>().map_err(|e| CliError::InvalidEnv {
+            var: "RUSTRESS_CPUS",
+            message: e.to_string(),
+        })?;
+    }
+    if let Some(v) = non_empty("RUSTRESS_SANDBOX") {
+        cfg.sandbox = parse_sandbox_mode(&v).map_err(|message| CliError::InvalidEnv {
+            var: "RUSTRESS_SANDBOX",
+            message,
+        })?;
+    }
+
+    Ok(())
 }
 
 /// Parse one `--cookie` argument into validated `name=value` pairs.
@@ -403,5 +725,165 @@ mod tests {
     fn control_characters_are_rejected_before_reach_reqwest() {
         assert!(parse_cookie_header("name=va\rlue").is_err());
         assert!(parse_cookie_header("na\nme=value").is_err());
+    }
+
+    #[test]
+    fn canonical_and_alias_conflicts_name_both_flags() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["rustress", "--vus", "10", "--users", "20"]).unwrap();
+        let err = cli.build_config_with_env(|_| None).unwrap_err().to_string();
+        assert!(err.contains("--vus") && err.contains("--users"), "{err}");
+
+        let cli = super::Cli::try_parse_from(["rustress", "--arrival-rate", "10", "--rate", "20"])
+            .unwrap();
+        let err = cli.build_config_with_env(|_| None).unwrap_err().to_string();
+        assert!(
+            err.contains("--arrival-rate") && err.contains("--rate"),
+            "{err}"
+        );
+
+        let cli =
+            super::Cli::try_parse_from(["rustress", "--arrival-rate", "10", "--vus", "5"]).unwrap();
+        let err = cli.build_config_with_env(|_| None).unwrap_err().to_string();
+        assert!(
+            err.contains("--arrival-rate") && err.contains("--vus"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duration_flags_accept_go_style_and_bare_numbers() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from([
+            "rustress",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--duration",
+            "1m30s",
+            "--timeout",
+            "45",
+            "--think-time",
+            "250ms",
+        ])
+        .unwrap();
+        let cfg = cli.build_config_with_env(|_| None).unwrap();
+        assert_eq!(cfg.steady_dur_secs, 90);
+        assert_eq!(cfg.timeout_secs, 45);
+        assert_eq!(cfg.think_time_ms, 250);
+
+        let bad = super::Cli::try_parse_from([
+            "rustress",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--duration",
+            "50x",
+        ])
+        .unwrap();
+        let err = bad.build_config_with_env(|_| None).unwrap_err().to_string();
+        assert!(err.contains("--duration"), "{err}");
+
+        let subsec = super::Cli::try_parse_from([
+            "rustress",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--duration",
+            "500ms",
+        ])
+        .unwrap();
+        let err = subsec
+            .build_config_with_env(|_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--duration"), "{err}");
+    }
+
+    #[test]
+    fn env_tier_sits_between_file_and_cli() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("load.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+url = "http://file.local"
+method = "POST"
+target_rps = 15
+steady_dur_secs = 60
+max_concurrency = 32
+"#,
+        )
+        .expect("write config file");
+
+        let cli = super::Cli::try_parse_from([
+            "rustress",
+            "--config",
+            cfg_path.to_str().expect("utf8 path"),
+            "--url",
+            "http://cli.local",
+            "--duration",
+            "10s",
+        ])
+        .unwrap();
+        let cfg = cli
+            .build_config_with_env(|k| match k {
+                "RUSTRESS_URL" => Some("http://env.local".to_string()),
+                "RUSTRESS_ARRIVAL_RATE" => Some("42".to_string()),
+                "RUSTRESS_DURATION" => Some("2m".to_string()),
+                "RUSTRESS_INSECURE" => Some("true".to_string()),
+                "RUSTRESS_MAX_RSS_MB" => Some("256".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        // CLI overrides env and file
+        assert_eq!(cfg.url, "http://cli.local");
+        assert_eq!(cfg.steady_dur_secs, 10);
+        // env overrides file and defaults
+        assert_eq!(cfg.target_rps, 42);
+        assert!(cfg.insecure);
+        assert_eq!(cfg.max_rss_mb, 256);
+        // file overrides defaults when env and CLI are unset
+        assert_eq!(cfg.method, "POST");
+        assert_eq!(cfg.max_concurrency, 32);
+    }
+
+    #[test]
+    fn env_alias_preserves_var_name_and_rejects_conflicts() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["rustress"]).unwrap();
+
+        let err = cli
+            .build_config_with_env(|k| match k {
+                "RUSTRESS_RATE" => Some("not-a-number".to_string()),
+                _ => None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RUSTRESS_RATE"), "{err}");
+
+        let err = cli
+            .build_config_with_env(|k| match k {
+                "RUSTRESS_ARRIVAL_RATE" => Some("10".to_string()),
+                "RUSTRESS_RATE" => Some("20".to_string()),
+                _ => None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("RUSTRESS_ARRIVAL_RATE") && err.contains("RUSTRESS_RATE"),
+            "{err}"
+        );
+
+        let err = cli
+            .build_config_with_env(|k| match k {
+                "RUSTRESS_RATE" => Some("10".to_string()),
+                "RUSTRESS_VUS" => Some("5".to_string()),
+                _ => None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("RUSTRESS_RATE") && err.contains("RUSTRESS_VUS"),
+            "{err}"
+        );
     }
 }

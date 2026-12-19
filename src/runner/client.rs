@@ -31,13 +31,11 @@ use crate::core::error::RunnerError;
 ///
 /// # TLS
 ///
-/// Certificate verification is **disabled unconditionally**. That is the right
-/// default for a load generator pointed at staging targets with self-signed or
-/// expired certificates, and it is why the tool can measure a service whose
-/// TLS a real client would reject. The consequence to be aware of: the tool
-/// cannot measure TLS handshake rejection, and a target with an expired
-/// certificate reports 200s here. Expose this as a flag rather than leaving it
-/// implicit when adding a TLS-sensitive measurement mode.
+/// Certificate verification is **enabled by default**. Callers may opt out
+/// explicitly with `--insecure` / `cfg.insecure = true` for self-signed or
+/// expired staging targets, or supply a custom CA bundle with `--cacert` /
+/// `cfg.cacert`. HTTP/2 negotiation and adaptive flow control are enabled
+/// when `--http2` / `cfg.http2 = true`.
 pub fn build_client(cfg: &Config) -> Result<Client, RunnerError> {
     let timeout = if cfg.timeout_secs > 0 {
         Duration::from_secs(cfg.timeout_secs)
@@ -48,15 +46,41 @@ pub fn build_client(cfg: &Config) -> Result<Client, RunnerError> {
     let idle_per_host = cfg.pool_max_idle_per_host.max(1) as usize;
     let idle_timeout = Duration::from_secs(cfg.pool_idle_timeout_secs);
 
-    Client::builder()
+    let mut builder = Client::builder()
         .pool_max_idle_per_host(idle_per_host.min(MAX_IDLE_CONNS_PER_HOST))
         .pool_idle_timeout(Some(idle_timeout))
         .tcp_keepalive(Duration::from_secs(60))
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .danger_accept_invalid_certs(true)
         .gzip(true)
-        .brotli(true)
+        .brotli(true);
+
+    if cfg.insecure {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    if let Some(ref cacert_path) = cfg.cacert {
+        let pem = std::fs::read(cacert_path).map_err(|e| {
+            RunnerError::ClientBuild(format!("failed to read --cacert '{cacert_path}': {e}"))
+        })?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+            RunnerError::ClientBuild(format!("failed to parse --cacert '{cacert_path}': {e}"))
+        })?;
+        if certs.is_empty() {
+            return Err(RunnerError::ClientBuild(format!(
+                "no certificates found in --cacert '{cacert_path}'"
+            )));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    if cfg.http2 {
+        builder = builder.http2_adaptive_window(true);
+    }
+
+    builder
         .build()
         .map_err(|e| RunnerError::ClientBuild(e.to_string()))
 }

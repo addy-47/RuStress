@@ -77,6 +77,17 @@ impl RunStats {
         self.collector.dropped_scheduled_count()
     }
 
+    /// Record that the in-process RSS watchdog tripped at `observed_mb` MiB.
+    /// Once recorded, `snapshot().measurement_valid` becomes `false`.
+    pub fn record_rss_breach(&self, observed_mb: u64) {
+        self.collector.record_rss_breach(observed_mb);
+    }
+
+    /// Observed RSS in MiB if the watchdog tripped (`None` otherwise).
+    pub fn rss_breach_mb(&self) -> Option<u64> {
+        self.collector.rss_breach_mb()
+    }
+
     /// Fold a completed request into the aggregate counters, and into the
     /// retention ring when one was requested. With retention off this takes
     /// no ring lock and clones nothing.

@@ -62,7 +62,7 @@ pub struct MeasurementInvalid;
 
 impl std::fmt::Display for MeasurementInvalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("measurement invalid: generator shed scheduled requests")
+        f.write_str("measurement invalid: generator shed work or exceeded a resource ceiling")
     }
 }
 

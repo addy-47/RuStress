@@ -56,7 +56,8 @@ mod duration_serde {
     where
         S: Serializer,
     {
-        dur.as_micros().serialize(serializer)
+        let micros = u64::try_from(dur.as_micros()).unwrap_or(u64::MAX);
+        micros.serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>

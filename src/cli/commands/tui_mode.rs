@@ -1,5 +1,4 @@
 use rustress::core::config::Config;
-use rustress::core::snapshot::StatsSnapshot;
 use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
 
 /// Run the interactive TUI.
@@ -10,6 +9,7 @@ use rustress::runner::controller::{MeasurementInvalid, SignalShutdown};
 /// had no traffic behind it.
 pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
     let out_prefix = cfg.out_prefix.clone();
+    let cfg_for_summary = cfg.clone();
     let outcome = rustress::tui::run_tui(cfg).await?;
 
     // Report from the authoritative counters. The retention ring holds at most
@@ -22,7 +22,7 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
         let final_snap = stats.snapshot();
         measurement_invalid = !final_snap.measurement_valid;
         if final_snap.requests > 0 {
-            print_summary(&final_snap);
+            super::headless::print_summary(&final_snap, Some(&cfg_for_summary), &[]);
         }
 
         // Same export path headless uses (B7): a TUI-launched run honours
@@ -31,7 +31,7 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
         // reaches here (run_tui returned the marker error instead).
         if let Some(prefix) = out_prefix.as_deref() {
             let results = stats.get_results();
-            super::headless::export_reports(&results, &final_snap, prefix)?;
+            super::headless::export_reports(&results, &final_snap, &[], prefix)?;
         }
     }
 
@@ -47,47 +47,4 @@ pub async fn run_tui(cfg: Config) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// Print a post-run summary from a stats snapshot.
-fn print_summary(snap: &StatsSnapshot) {
-    let total = snap.requests;
-
-    println!("\n{}", "═".repeat(60));
-    println!("  SUMMARY");
-    println!("{}", "═".repeat(60));
-    println!("  Total:     {}", total);
-    println!("  Success:   {}", snap.success);
-    println!("  Failed:    {}", snap.fail);
-    if total > 0 {
-        println!(
-            "  Rate:      {:.1}%",
-            snap.success as f64 / total as f64 * 100.0
-        );
-    }
-    println!("  P50:       {:.1}ms", snap.p50_service_ms);
-    println!("  P90:       {:.1}ms", snap.p90_service_ms);
-    println!("  P95:       {:.1}ms", snap.p95_service_ms);
-    println!("  P99:       {:.1}ms", snap.p99_service_ms);
-    println!("  Max:       {:.1}ms", snap.max_service_ms);
-    println!("  Bytes:     {}", snap.bytes);
-
-    if snap.dropped_scheduled > 0 {
-        println!();
-        println!(
-            "  ⚠ {} REQUEST(S) SHED — the generator was saturated, so the",
-            snap.dropped_scheduled
-        );
-        println!("    latency figures above do not describe the target.");
-    }
-    if snap.dropped_results > 0 {
-        println!();
-        println!(
-            "  {} result(s) were evicted from the retention ring and are",
-            snap.dropped_results
-        );
-        println!("    absent from any exported report.");
-    }
-
-    println!("{}", "═".repeat(60));
 }

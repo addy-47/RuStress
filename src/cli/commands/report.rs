@@ -78,7 +78,7 @@ fn report_from_csv(path: &str) -> anyhow::Result<()> {
                 }
             });
 
-        if success_flag {
+        if success_flag && error.is_none() {
             success += 1;
         } else {
             fail += 1;
@@ -108,7 +108,10 @@ fn report_from_json(path: &str) -> anyhow::Result<()> {
     let results: Vec<rustress::core::result::ExperimentResult> = serde_json::from_str(&data)?;
 
     let total = results.len() as u64;
-    let success = results.iter().filter(|r| r.success).count() as u64;
+    let success = results
+        .iter()
+        .filter(|r| r.success && r.error.is_none())
+        .count() as u64;
     let fail = total - success;
 
     let mut latencies: Vec<u64> = results

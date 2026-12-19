@@ -6,8 +6,9 @@ use crate::core::constants::{
     DEFAULT_DURATION_SECS, DEFAULT_MAX_CONCURRENCY, DEFAULT_METHOD, DEFAULT_NUM_USERS,
     DEFAULT_POOL_IDLE_TIMEOUT_SECS, DEFAULT_POOL_MAX_IDLE_PER_HOST, DEFAULT_TARGET_RPS,
     DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_CONCURRENCY, MAX_ALLOWED_RPS, MAX_ALLOWED_USERS,
-    MAX_DURATION_SECS, MAX_IDLE_CONNS_PER_HOST, MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_HEADERS,
-    MAX_REQUEST_TIMEOUT_SECS, MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
+    MAX_CPU_SECS_LIMIT, MAX_CPUS_LIMIT, MAX_DURATION_SECS, MAX_IDLE_CONNS_PER_HOST,
+    MAX_POOL_IDLE_TIMEOUT_SECS, MAX_REQUEST_HEADERS, MAX_REQUEST_TIMEOUT_SECS, MAX_RSS_MB_LIMIT,
+    MAX_THINK_TIME_MS, MIN_ALLOWED_CONCURRENCY,
 };
 use crate::core::error::ConfigError;
 
@@ -20,6 +21,19 @@ pub enum Mode {
     Rps,
     /// Closed loop — fixed number of virtual users looping.
     Users,
+}
+
+/// Native OS sandbox enforcement mode (ADR-0001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxMode {
+    /// Best-effort native OS isolation (cgroup v2 on Linux, watchdog fallback elsewhere).
+    #[default]
+    Auto,
+    /// Require hard OS isolation; fail fast when unavailable.
+    Strict,
+    /// Disable the supervisor sandbox; Config bounds and caps remain active.
+    Off,
 }
 
 /// Load test configuration.
@@ -41,7 +55,7 @@ pub struct Config {
     pub headers: IndexMap<String, String>,
 
     /// Target requests per second (open loop mode).
-    #[serde(default = "default_target_rps")]
+    #[serde(default = "default_target_rps", alias = "arrival_rate")]
     pub target_rps: u32,
 
     /// Steady state duration in seconds.
@@ -65,7 +79,7 @@ pub struct Config {
     pub mode: Mode,
 
     /// Number of virtual users (closed loop mode).
-    #[serde(default = "default_num_users")]
+    #[serde(default = "default_num_users", alias = "vus")]
     pub num_users: u32,
 
     /// Think time between requests in milliseconds (closed loop mode).
@@ -104,6 +118,37 @@ pub struct Config {
     /// How long an unused connection is kept warm, in seconds.
     #[serde(default = "default_pool_idle_timeout")]
     pub pool_idle_timeout_secs: u64,
+
+    /// Opt-in: skip TLS certificate verification (default: verify certificates).
+    #[serde(default)]
+    pub insecure: bool,
+
+    /// Opt-in: path to a PEM CA certificate bundle for TLS verification.
+    #[serde(default)]
+    pub cacert: Option<String>,
+
+    /// Opt-in: enable HTTP/2 negotiation/adaptive flow control.
+    #[serde(default)]
+    pub http2: bool,
+
+    /// Resident-set-size ceiling in MiB (0 = off). Enforced by cgroup v2
+    /// `MemoryMax` under the supervisor, or by the in-process RSS watchdog.
+    #[serde(default)]
+    pub max_rss_mb: u64,
+
+    /// CPU time ceiling in seconds (0 = off). Enforced via `RLIMIT_CPU` on
+    /// the supervised worker child.
+    #[serde(default)]
+    pub max_cpu_secs: u64,
+
+    /// Worker / CPU cap (0 = auto/unpinned). Caps Tokio worker threads and
+    /// sets cgroup v2 `CPUQuota` when supervised.
+    #[serde(default)]
+    pub cpus: u32,
+
+    /// Native OS sandbox mode (`auto`, `strict`, or `off`).
+    #[serde(default)]
+    pub sandbox: SandboxMode,
 }
 
 impl Default for Config {
@@ -126,6 +171,13 @@ impl Default for Config {
             max_concurrency: default_max_concurrency(),
             pool_max_idle_per_host: default_pool_max_idle_per_host(),
             pool_idle_timeout_secs: default_pool_idle_timeout(),
+            insecure: false,
+            cacert: None,
+            http2: false,
+            max_rss_mb: 0,
+            max_cpu_secs: 0,
+            cpus: 0,
+            sandbox: SandboxMode::default(),
         }
     }
 }
@@ -269,6 +321,25 @@ impl Config {
             errors.push(format!(
                 "think_time_ms must be at most {MAX_THINK_TIME_MS} (got {})",
                 self.think_time_ms
+            ));
+        }
+
+        if self.max_rss_mb > MAX_RSS_MB_LIMIT {
+            errors.push(format!(
+                "max_rss_mb must be at most {MAX_RSS_MB_LIMIT} (got {})",
+                self.max_rss_mb
+            ));
+        }
+        if self.max_cpu_secs > MAX_CPU_SECS_LIMIT {
+            errors.push(format!(
+                "max_cpu_secs must be at most {MAX_CPU_SECS_LIMIT} (got {})",
+                self.max_cpu_secs
+            ));
+        }
+        if self.cpus > MAX_CPUS_LIMIT {
+            errors.push(format!(
+                "cpus must be at most {MAX_CPUS_LIMIT} (got {})",
+                self.cpus
             ));
         }
 

@@ -297,4 +297,19 @@ hits=$(grep -rnE "ramp_(up|down)_secs[[:space:]]*\+|steady_dur_secs[[:space:]]*\
 hits=$(printf '%s\n' "$sched_hits" | grep '^12:' || true)
 [ -z "$hits" ]; check "sleep_until calls are deadline-bounded" $? "$hits"
 
+# 13. Single-owner measurement_valid (ADR-0004, MT-1): consumers read it;
+#     only src/metrics/ computes it.
+hits=$(grep -rnE '\.measurement_valid[[:space:]]*=' src/ --exclude-dir=metrics 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+[ -z "$hits" ]; check "measurement_valid only assigned in src/metrics" $? "$hits"
+
+# 14. No banned RLIMIT_AS/RLIMIT_RSS in code (ADR-0001).
+hits=$(grep -rnE 'RLIMIT_AS|RLIMIT_RSS' src/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+[ -z "$hits" ]; check "no RLIMIT_AS or RLIMIT_RSS in src" $? "$hits"
+
+# 15. No discarded results/outcomes in sandbox supervisor or dialog dispatch.
+hits=$(grep -rnE 'let _ =' src/cli/sandbox.rs 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+hits2=$(grep -rnE 'let _ =.*apply_dialog_outcome' src/tui/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' || true)
+hits=$(printf '%s\n%s' "$hits" "$hits2" | sed '/^$/d')
+[ -z "$hits" ]; check "no let _ = in sandbox.rs or apply_dialog_outcome" $? "$hits"
+
 exit $fail
