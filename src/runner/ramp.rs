@@ -100,6 +100,30 @@ pub fn in_ramp(cfg: &Config, elapsed: Duration) -> bool {
     cfg.ramp_down_secs > 0 && elapsed >= steady_end && elapsed < cfg.total_duration()
 }
 
+/// Active virtual users at `elapsed` in closed-loop mode.
+///
+/// Before ramp-down the whole pool is active. During ramp-down the pool thins
+/// linearly from `num_users` to zero at the end of the run, so a closed-loop
+/// run observes the same ramp shape as its open-loop target instead of holding
+/// full concurrency until the deadline. A VU retires at its loop head, so an
+/// iteration already in flight always finishes cleanly.
+pub fn current_users(cfg: &Config, elapsed: Duration) -> u32 {
+    if cfg.num_users == 0 || cfg.ramp_down_secs == 0 {
+        return cfg.num_users;
+    }
+    let ramp_down_start = Duration::from_secs(cfg.ramp_up_secs.saturating_add(cfg.steady_dur_secs));
+    if elapsed <= ramp_down_start {
+        return cfg.num_users;
+    }
+    let into_ramp_down = elapsed.saturating_sub(ramp_down_start).as_secs_f64();
+    let ramp_down = cfg.ramp_down_secs as f64;
+    if into_ramp_down >= ramp_down {
+        return 0;
+    }
+    let active = (cfg.num_users as f64) * (1.0 - into_ramp_down / ramp_down);
+    active.floor().max(0.0) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +278,52 @@ mod tests {
         assert!(!in_ramp(&c, Duration::from_secs(15)));
         assert!(in_ramp(&c, Duration::from_secs(35)));
         assert!(!in_ramp(&c, Duration::from_secs(40)));
+    }
+
+    fn users_cfg(ramp_up: u64, steady: u64, ramp_down: u64, users: u32) -> Config {
+        Config {
+            url: "http://localhost".into(),
+            mode: crate::core::config::Mode::Users,
+            num_users: users,
+            ramp_up_secs: ramp_up,
+            steady_dur_secs: steady,
+            ramp_down_secs: ramp_down,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn users_thin_linearly_during_ramp_down() {
+        let c = users_cfg(0, 10, 10, 20);
+        assert_eq!(current_users(&c, Duration::from_secs(0)), 20);
+        assert_eq!(
+            current_users(&c, Duration::from_secs(10)),
+            20,
+            "ramp-down starts from the full pool"
+        );
+        assert_eq!(current_users(&c, Duration::from_secs(15)), 10);
+        assert_eq!(current_users(&c, Duration::from_millis(17_500)), 5);
+        assert_eq!(
+            current_users(&c, Duration::from_secs(20)),
+            0,
+            "the pool reaches zero exactly at the end of the run"
+        );
+    }
+
+    #[test]
+    fn users_stay_full_without_ramp_down() {
+        let c = users_cfg(0, 10, 0, 20);
+        assert_eq!(current_users(&c, Duration::from_secs(10)), 20);
+    }
+
+    #[test]
+    fn users_thin_only_after_ramp_up_and_steady() {
+        let c = users_cfg(5, 5, 10, 20);
+        assert_eq!(
+            current_users(&c, Duration::from_secs(9)),
+            20,
+            "ramp-up and steady phases keep the whole pool"
+        );
+        assert_eq!(current_users(&c, Duration::from_secs(15)), 10);
     }
 }

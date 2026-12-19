@@ -357,21 +357,28 @@ impl FileCache {
         Ok(())
     }
 
+    /// Lines already cached for `path`, without touching the filesystem.
+    ///
+    /// The async render path checks this first so a cache hit costs one
+    /// refcount, and only a miss is offloaded to the blocking pool.
+    pub fn cached_lines(&self, path: &str) -> Option<Arc<CachedLines>> {
+        self.inner.read().lines.get(path).cloned()
+    }
+
+    /// Full contents already cached for `path`, without touching disk.
+    pub fn cached_raw(&self, path: &str) -> Option<Arc<str>> {
+        self.inner.read().raw.get(path).cloned()
+    }
+
     /// Get lines from a file, loading from disk on first access.
     pub fn get_lines(&self, path: &str) -> Result<Arc<CachedLines>, TemplateError> {
-        {
-            let inner = self.inner.read();
-            if let Some(lines) = inner.lines.get(path) {
-                return Ok(Arc::clone(lines));
-            }
+        if let Some(lines) = self.cached_lines(path) {
+            return Ok(lines);
         }
 
         let _load = self.load_lock.lock();
-        {
-            let inner = self.inner.read();
-            if let Some(lines) = inner.lines.get(path) {
-                return Ok(Arc::clone(lines));
-            }
+        if let Some(lines) = self.cached_lines(path) {
+            return Ok(lines);
         }
         Self::metadata_len(path)?;
         let remaining = self.remaining_budget(path)?;
@@ -381,19 +388,13 @@ impl FileCache {
 
     /// Get full file contents, loading from disk on first access.
     pub fn get_raw(&self, path: &str) -> Result<Arc<str>, TemplateError> {
-        {
-            let inner = self.inner.read();
-            if let Some(content) = inner.raw.get(path) {
-                return Ok(Arc::clone(content));
-            }
+        if let Some(content) = self.cached_raw(path) {
+            return Ok(content);
         }
 
         let _load = self.load_lock.lock();
-        {
-            let inner = self.inner.read();
-            if let Some(content) = inner.raw.get(path) {
-                return Ok(Arc::clone(content));
-            }
+        if let Some(content) = self.cached_raw(path) {
+            return Ok(content);
         }
         let hint_len = Self::metadata_len(path)?;
         let remaining = self.remaining_budget(path)?;

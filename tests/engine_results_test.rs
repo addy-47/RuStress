@@ -1549,8 +1549,8 @@ async fn rps_mode_rows_carry_the_open_loop_thread_name() {
     let headers = reader.headers().expect("csv header").clone();
     let thread_idx = headers
         .iter()
-        .position(|h| h == "threadName")
-        .expect("csv must carry a threadName column");
+        .position(|h| h == "thread_name")
+        .expect("csv must carry a thread_name column");
     let rows: Vec<csv::StringRecord> = reader
         .records()
         .collect::<Result<_, _>>()

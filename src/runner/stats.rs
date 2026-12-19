@@ -70,6 +70,25 @@ impl RunStats {
         }
     }
 
+    /// Record that a request task panicked (its result was never counted).
+    pub fn record_task_panic(&self) {
+        self.collector.record_task_panic();
+    }
+
+    /// Freeze the run's totals after the drain-grace backstop expired.
+    ///
+    /// Later results are ignored by the collector and by [`Self::record`], so
+    /// every consumer of the final snapshot reads the same totals. Returns the
+    /// stored `abandoned_at_drain` count.
+    pub fn finalize_drain(&self) -> u64 {
+        self.collector.finalize()
+    }
+
+    /// Whether the run's totals were frozen by the drain-grace backstop.
+    pub fn is_finalized(&self) -> bool {
+        self.collector.is_finalized()
+    }
+
     /// Whether per-request result retention is enabled for this run.
     pub fn retains_results(&self) -> bool {
         self.results.is_some()
@@ -113,8 +132,14 @@ impl RunStats {
     /// Fold a completed request into the aggregate counters, and into the
     /// retention ring when one was requested. With retention off this takes
     /// no ring lock and clones nothing.
+    ///
+    /// A result arriving after the drain-grace backstop finalized the run is
+    /// dropped whole: counting it in the ring but not the totals (or the
+    /// reverse) would make the export disagree with the summary.
     pub fn record(&self, result: ExperimentResult) {
-        self.collector.add(&result);
+        if !self.collector.add(&result) {
+            return;
+        }
         if let Some(results) = &self.results
             && results.push(result)
         {
@@ -182,6 +207,34 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Counts a request task that unwound, so a detached task's panic is visible.
+///
+/// A detached task's `JoinHandle` is dropped, so nothing observes its panic
+/// and its result is silently lost. This guard runs on every exit path and,
+/// during an unwind, increments `task_panics` before the paired
+/// [`InflightGuard`] releases the drain barrier. It holds only an `Arc`, so it
+/// allocates nothing on the hot path.
+pub struct TaskPanicGuard {
+    stats: Arc<RunStats>,
+}
+
+impl TaskPanicGuard {
+    pub fn new(stats: &Arc<RunStats>) -> Self {
+        Self {
+            stats: Arc::clone(stats),
+        }
+    }
+}
+
+impl Drop for TaskPanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!("request task panicked; its result was not recorded");
+            self.stats.record_task_panic();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +275,36 @@ mod tests {
             0,
             "a panicking request must not wedge the drain barrier forever"
         );
+    }
+
+    #[test]
+    fn panic_guard_counts_a_panicking_task_and_releases_inflight() {
+        let s = stats();
+        let result = std::panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _admitted = InflightGuard::admit(&s);
+            let _panic = TaskPanicGuard::new(&s);
+            panic!("request task blew up");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            s.inflight_count(),
+            0,
+            "the panic guard must not disturb the drain-barrier release"
+        );
+        assert_eq!(
+            s.snapshot().task_panics,
+            1,
+            "a detached task's panic must be counted, not silently lost"
+        );
+    }
+
+    #[test]
+    fn panic_guard_stays_silent_on_a_clean_task() {
+        let s = stats();
+        {
+            let _panic = TaskPanicGuard::new(&s);
+        }
+        assert_eq!(s.snapshot().task_panics, 0);
     }
 
     #[test]

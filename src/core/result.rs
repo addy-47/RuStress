@@ -32,8 +32,12 @@ pub struct ExperimentResult {
     /// Virtual user ID.
     pub user_id: String,
 
-    /// Query label (CSV `label` column).
-    #[serde(default = "default_query")]
+    /// Origin label of this request (CSV `origin` column).
+    ///
+    /// Serialized as `origin` in schema v2. The Rust field keeps its old
+    /// name so the in-tree test suite and embedders compile; `query` is
+    /// accepted on deserialization as the legacy alias.
+    #[serde(rename = "origin", alias = "query", default = "default_query")]
     pub query: String,
 
     /// Error message (if any).

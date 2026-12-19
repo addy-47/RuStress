@@ -4,9 +4,11 @@
 //! no behaviour beyond validation and serialization of the load-test contract.
 
 pub mod config;
+pub mod config_file;
 pub mod constants;
 pub mod duration;
 pub mod error;
+pub mod persist;
 pub mod result;
 pub mod snapshot;
 pub mod threshold;

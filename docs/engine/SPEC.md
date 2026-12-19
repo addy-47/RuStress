@@ -133,7 +133,7 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 #### Snapshot and result types
 
 - **CC-16 (MUST)** `StatsSnapshot` carries `measurement_valid`, computed once by the collector (`dropped_scheduled == 0`). Consumers read it; nobody recomputes it.
-- **CC-17 (MUST)** Current shipped behaviour: `ExperimentResult.query` carries the origin label (`custom`, `script`, or `shell`), exported as the CSV `label` column. **[future, not shipped]** Rename to `ExperimentResult.origin` (keeping `#[serde(alias = "query")]` during migration) so the field name matches its meaning.
+- **CC-17 (MUST)** `ExperimentResult.origin` carries the origin label (`custom`, `script`, or `shell`), keeping `#[serde(alias = "query")]` for deserialization migration from v1 exports.
 
 ### Bounds table (contractual values)
 
@@ -199,7 +199,7 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 - **RN-3 (MUST)** Requests are admitted by semaphore permit acquired **before** spawn. On permit exhaustion the scheduler may park ≤100 ms (`PERMIT_WAIT_MAX_LATENESS`, ADR-0008) awaiting a recycle; a dispatched slot keeps its scheduled instant so the wait is counted in `queue_wait`/`latency`. A slot later than the bound at acquire time is shed and `dropped_scheduled` increments (invalidating measurement per ADR-0004); younger due slots retry. Work is never queued beyond the bound.
 - **RN-4 (MUST)** Schedule slip past `MAX_SCHEDULE_SLIP` (1 s) resynchronises to now; every skipped slot counts as a scheduled drop.
 - **RN-5 (MUST)** Every scheduler sleep selects on cancellation. Cancelling during a long low-RPS period returns immediately (no sleep-until hang).
-- **RN-6 (MUST)** At schedule end the engine drains: in-flight requests complete or are abandoned only after the 30 s grace backstop.
+- **RN-6 (MUST)** At schedule end the engine drains: in-flight requests complete or are abandoned only after the 30 s grace backstop (`DRAIN_GRACE_SECS`). If the backstop expires, `StatsCollector` marks itself finalized, records `abandoned_at_drain` equal to the remaining `inflight` count at that instant, and ignores late counter mutations so Live Dashboard, History, and `--out` agree on exact totals.
 
 #### Closed loop (Users)
 
@@ -229,13 +229,13 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 #### Retention and stats entry points
 
 - **RN-19 (MUST)** The retention ring holds at most 50,000 results; evictions are counted exactly once, by the collector, from the ring push result. Snapshot totals never derive from the ring.
-- **RN-20 (MUST)** Task failures are never swallowed: join errors are logged (`tracing::error!`) and, where the caller owns the outcome, propagated to the exit code. Frame drops on the bounded stats channel are counted by design and lose nothing authoritative.
+- **RN-20 (MUST)** Task failures are never swallowed: join errors are logged (`tracing::error!`) and, where the caller owns the outcome, propagated to the exit code. Detached open-loop request tasks carry a zero-allocation `Drop` panic guard that, on `std::thread::panicking()`, logs `tracing::error!` and increments `StatsCollector`'s `task_panics` counter (`StatsSnapshot::task_panics`). Frame drops on the bounded stats channel are counted by design and lose nothing authoritative.
 
 ### Lifecycle
 
 - **RN-21 (MUST)** `RunController` owns start/stop/shutdown. `stop()` cancels scheduling; admitted work drains via the inflight barrier. A finished controller reports its recorded failure to the TUI (FAILED, not completion). Drain wait uses a `tokio::sync::Notify` drain barrier so completion wakes immediately without timer latency.
 - **RN-22 (MUST)** Process signals are translated to cancellation by the shared `ShutdownSignals` helper (registered eagerly before terminal takeover and before engine spawn). First signal drains; second signal force-quits.
-- **RN-23 (MUST)** Drain asymmetry is contractual, not accidental: `run_rps` ends through the inflight barrier with the `DRAIN_GRACE_SECS` (30 s) backstop (`await_drain`); `run_users` has **no** grace timeout — it awaits each VU join handle, relying on cancellation-awareness of VU/executor paths. A non-cancellable VU path therefore hangs shutdown indefinitely; adding one requires a grace bound or a spec amendment first. (`max_concurrency` remains inert in Users mode — see `docs/engine/RULES.md` §3.)
+- **RN-23 (MUST)** Both `run_rps` and `run_users` enforce the `DRAIN_GRACE_SECS` (30 s) backstop after cancellation (`await_drain` / bounded VU join timeout); abandoned tasks freeze out late counter mutations per RN-6. In Users mode, `ramp_down_secs` retires excess VUs proportionally via `runner/ramp.rs` (in-flight iterations finish cleanly). `max_concurrency` remains inert in Users mode (RN-7: `num_users` is the sole concurrency bound), but emits an explicit `tracing::warn!` when explicitly configured to a non-default value (`!= DEFAULT_MAX_CONCURRENCY`).
 
 ### Verification
 
@@ -247,8 +247,7 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 
 ### Open questions
 
-- Detached open-loop request tasks hold no join handle by design; the inflight barrier is their completion proof. Panic visibility there is documented asymmetry vs Users mode.
-- Requests abandoned at the drain grace backstop can record after the final snapshot; no snapshot field marks this yet.
+- None for 0.3.0 (C5 detached panic visibility closed via RN-20 `Drop` guard + `task_panics`; C6 drain-grace late writes closed via RN-6 finalization + `abandoned_at_drain`; C10 Users drain/ramp-down/warn closed via RN-23).
 
 ## Metrics & telemetry
 
@@ -279,7 +278,7 @@ Decision records: `docs/adr/0001`–`0012` (0010 unified config/constants bounda
 
 ### Snapshot fields (contract)
 
-- **Active (0.2.0):** Totals: `requests`, `success`, `failures`, `inflight`, `dropped_scheduled`, `dropped_results` (ring evictions), `bytes`. Percentiles over service time: `p50`/`p90`/`p95`/`p99`/`max`/`mean` (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid` (single-owner on `StatsSnapshot`).
+- **Active (0.2.0 / 0.3.0):** Totals: `requests`, `success`, `failures`, `inflight`, `dropped_scheduled`, `dropped_results` (ring evictions), `bytes`, plus `0.3.0` fields `task_panics` (RN-20) and `abandoned_at_drain` (RN-6). Percentiles over service time: `p50`/`p90`/`p95`/`p99`/`max`/`mean` (`*_service_ms`), plus `avg_queue_wait_ms`. Breakdowns: `status_codes`, `error_counts`. Validity: `measurement_valid` (single-owner on `StatsSnapshot`).
 - Sharded end-to-end **`latency` histogram** (`queue_wait + service_time`) ships alongside the `service_time` histogram. Both distributions expose **`p99.9`** and **`min`** in `StatsSnapshot` (`*_service_ms` vs `*_latency_ms`). `measurement_valid` remains single-owner on `StatsSnapshot`.
 
 ### Vocabulary
@@ -359,8 +358,7 @@ Templates inject per-request values into URLs, bodies, and headers, and supply f
 
 ### Open questions
 
-- Dynamic-path cache misses still perform file IO on the loader path at render; `spawn_blocking` offload is unexplored.
-- A line-offset representation (single buffer + offsets) would cut per-line overhead structurally; Phase 2 candidate.
+- None for 0.3.0. Dynamic-path cache misses (`C7`) MUST offload blocking `std::fs` work to `tokio::task::spawn_blocking` on the async render path (leaving sync unit tests usable via direct cache access). Line-offset buffer representation (`C8`) is closed as deferred / won't-do for 0.3.0 unless profiling shows a measured bottleneck under the 64 MiB cap.
 
 ## Dummy target
 

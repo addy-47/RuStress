@@ -51,6 +51,7 @@ pub enum SandboxMode {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Target URL.
+    #[serde(default)]
     pub url: String,
 
     /// HTTP method (GET, POST, etc.).
@@ -418,6 +419,14 @@ impl Config {
             errors.push("command must not be blank".into());
         }
 
+        // One target source. The engine branches on `command.is_some()` and
+        // would silently run the script instead of the CLI's --url, whichever
+        // tier supplied the other value (config.toml, RUSTRESS_COMMAND).
+        if !self.url.is_empty() && has_command {
+            errors
+                .push("url and command are mutually exclusive; pass only one target source".into());
+        }
+
         if self.url.is_empty() && !has_command {
             errors.push("either url or command must be specified".into());
         } else if !self.url.is_empty() && !has_http_scheme(&self.url) {
@@ -496,6 +505,23 @@ fn has_http_host(url: &str) -> bool {
     match host_port.split_once(':') {
         Some((host, port)) => !host.is_empty() && is_valid_port(port),
         None => true,
+    }
+}
+
+/// Remove `user[:password]@` userinfo from a URL's authority.
+///
+/// Summary and history exports are ordinary world-readable files, and a URL
+/// may embed credentials (`http://user:pass@host/`). The scheme, host, port,
+/// path, query, and fragment are preserved; only the userinfo is dropped.
+pub fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => format!("{scheme}://{host}{tail}"),
+        None => url.to_string(),
     }
 }
 
@@ -1168,5 +1194,57 @@ mod tests {
                 with_cookie(value).validate()
             );
         }
+    }
+
+    #[test]
+    fn url_and_command_together_are_rejected_naming_both() {
+        let cfg = Config {
+            url: "http://localhost:8080".into(),
+            command: Some("echo hi".into()),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+        let messages = cfg
+            .validate()
+            .expect_err("two target sources must be rejected")
+            .messages()
+            .join("\n");
+        assert!(
+            messages.contains("url") && messages.contains("command"),
+            "the rejection must name both target sources: {messages}"
+        );
+    }
+
+    #[test]
+    fn a_blank_command_is_not_a_second_target() {
+        let cfg = Config {
+            url: "http://localhost:8080".into(),
+            command: Some("   ".into()),
+            steady_dur_secs: 1,
+            ..Default::default()
+        };
+        let messages = cfg
+            .validate()
+            .expect_err("a blank command is still rejected")
+            .messages()
+            .join("\n");
+        assert!(
+            !messages.contains("mutually exclusive"),
+            "blank command is a blank-command error, not a target conflict: {messages}"
+        );
+    }
+
+    #[test]
+    fn exported_urls_drop_userinfo_but_keep_the_rest() {
+        assert_eq!(
+            redact_url_userinfo("http://user:pass@host:8080/x?q=1#frag"),
+            "http://host:8080/x?q=1#frag"
+        );
+        assert_eq!(redact_url_userinfo("https://token@host"), "https://host");
+        assert_eq!(
+            redact_url_userinfo("http://host/path@not-authority"),
+            "http://host/path@not-authority"
+        );
+        assert_eq!(redact_url_userinfo("not a url"), "not a url");
     }
 }

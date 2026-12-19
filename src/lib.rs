@@ -15,6 +15,7 @@
 //! | [`tui`] | Interactive ratatui dashboard |
 //! | [`export`] | CSV / JSON / summary report writers |
 //! | [`history`] | Bounded local run history store (ADR-0009) |
+//! | [`collections`] | Bounded global store for saved request collections |
 //! | [`dummy`] | Built-in target HTTP server for self-testing |
 //!
 //! The `cli` module is binary-only: it is declared in `main.rs`, not here,
@@ -41,6 +42,7 @@
 //! # }
 //! ```
 
+pub mod collections;
 pub mod core;
 pub mod dummy;
 pub mod export;

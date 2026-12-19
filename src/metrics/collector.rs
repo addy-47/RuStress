@@ -26,6 +26,11 @@ pub(crate) struct StatsCollector {
 
     // Run counters — owned here so snapshot() is complete and never zeroed.
     inflight: AtomicI64,
+    task_panics: AtomicU64,
+    abandoned_at_drain: AtomicU64,
+    /// Set once the drain-grace backstop expired. Measurement counters are
+    /// frozen afterwards so every consumer of the final snapshot agrees.
+    finalized: AtomicBool,
     dropped_scheduled: AtomicU64,
     dropped_results: AtomicU64,
     rss_breach_mb: AtomicU64,
@@ -69,6 +74,9 @@ impl StatsCollector {
             bytes: AtomicU64::new(0),
             total_queue_wait_micros: AtomicU64::new(0),
             inflight: AtomicI64::new(0),
+            task_panics: AtomicU64::new(0),
+            abandoned_at_drain: AtomicU64::new(0),
+            finalized: AtomicBool::new(false),
             dropped_scheduled: AtomicU64::new(0),
             dropped_results: AtomicU64::new(0),
             rss_breach_mb: AtomicU64::new(0),
@@ -88,7 +96,15 @@ impl StatsCollector {
     /// This is the hot-path method called after every request completes. It
     /// takes the result struct rather than nine positional arguments so that
     /// adding a measurement cannot silently reorder call sites.
-    pub(crate) fn add(&self, result: &ExperimentResult) {
+    ///
+    /// Returns `false` when the run was already finalized: a late result from
+    /// an abandoned task must not move totals after the final snapshot was
+    /// frozen, or the dashboard, history entry, and `--out` export disagree.
+    #[must_use]
+    pub(crate) fn add(&self, result: &ExperimentResult) -> bool {
+        if self.finalized.load(Ordering::Acquire) {
+            return false;
+        }
         let status_code = result.status;
         let error = result.error.as_deref();
         let response_body = result.response_body.as_deref();
@@ -167,6 +183,37 @@ impl StatsCollector {
                 samples.entry(0).or_insert_with(|| sample_of(body));
             }
         }
+        true
+    }
+
+    /// Count a request task that panicked.
+    ///
+    /// The task's result is never recorded, so this counter is the snapshot's
+    /// admission that the totals under-report what happened.
+    pub(crate) fn record_task_panic(&self) {
+        self.task_panics.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Freeze the measurement counters at drain-grace expiry.
+    ///
+    /// Records how many requests were still in flight and makes every later
+    /// [`Self::add`] a no-op, so the live dashboard, the history entry, and the
+    /// `--out` export all read one consistent final total. Idempotent: the
+    /// first call wins and a later one cannot overwrite the recorded count.
+    /// Returns the stored `abandoned_at_drain` value in every case, so the
+    /// caller logs exactly what the snapshot will report.
+    pub(crate) fn finalize(&self) -> u64 {
+        if self.finalized.swap(true, Ordering::AcqRel) {
+            return self.abandoned_at_drain.load(Ordering::Acquire);
+        }
+        let abandoned = self.inflight.load(Ordering::SeqCst).max(0) as u64;
+        self.abandoned_at_drain.store(abandoned, Ordering::Release);
+        abandoned
+    }
+
+    /// Whether the run's totals were frozen by the drain-grace backstop.
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     /// Count a request the scheduler admitted to the runtime.
@@ -225,6 +272,8 @@ impl StatsCollector {
             fail: self.fail.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
             inflight: self.inflight.load(Ordering::SeqCst),
+            task_panics: self.task_panics.load(Ordering::Relaxed),
+            abandoned_at_drain: self.abandoned_at_drain.load(Ordering::Acquire),
             min_service_ms: svc.min_ms,
             p50_service_ms: svc.p50_ms,
             p90_service_ms: svc.p90_ms,
@@ -361,7 +410,7 @@ mod tests {
     #[test]
     fn success_increments_success_counter_and_status_map() {
         let collector = StatsCollector::new();
-        collector.add(&result(200, true));
+        let _ = collector.add(&result(200, true));
 
         let snap = collector.snapshot();
         assert_eq!(snap.requests, 1);
@@ -377,7 +426,7 @@ mod tests {
         let mut r = result(500, false);
         r.error = Some("connection refused".into());
 
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         let snap = collector.snapshot();
         assert_eq!(snap.fail, 1);
@@ -392,7 +441,7 @@ mod tests {
         let mut r = result(0, false);
         r.error = Some("connection refused".into());
 
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         assert!(
             collector.snapshot().status_codes.is_empty(),
@@ -408,7 +457,7 @@ mod tests {
         let mut r = result(200, false);
         r.error = Some("body stream closed".into());
 
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         let snap = collector.snapshot();
         assert_eq!(snap.status_codes.get(&200), Some(&1));
@@ -419,9 +468,9 @@ mod tests {
     #[test]
     fn status_codes_accumulate_per_code() {
         let collector = StatsCollector::new();
-        collector.add(&result(200, true));
-        collector.add(&result(200, true));
-        collector.add(&result(404, true));
+        let _ = collector.add(&result(200, true));
+        let _ = collector.add(&result(200, true));
+        let _ = collector.add(&result(404, true));
 
         let snap = collector.snapshot();
         assert_eq!(snap.status_codes.get(&200), Some(&2));
@@ -435,7 +484,7 @@ mod tests {
         r.error = Some("internal".into());
         r.response_body = Some("x".repeat(5_000));
 
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         let snap = collector.snapshot();
         let sample = snap.response_samples.get(&0).unwrap();
@@ -455,7 +504,7 @@ mod tests {
         let mut r = result(200, true);
         r.error = Some("body stream closed".into());
 
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         let snap = collector.snapshot();
         assert_eq!(snap.success, 0);
@@ -485,7 +534,7 @@ mod tests {
         for _ in 0..10 {
             let mut r = result(200, true);
             r.queue_wait = Duration::from_millis(1);
-            collector.add(&r);
+            let _ = collector.add(&r);
         }
 
         assert!((collector.avg_queue_wait_ms() - 1.0).abs() < 0.01);
@@ -503,7 +552,7 @@ mod tests {
         for i in 0..total {
             let mut r = result(0, false);
             r.error = Some(format!("unique-error-{i}"));
-            collector.add(&r);
+            let _ = collector.add(&r);
         }
 
         let errors = collector.snapshot().error_counts;
@@ -522,13 +571,13 @@ mod tests {
         for i in 0..(MAX_TRACKED_ERROR_KEYS + 10) {
             let mut r = result(0, false);
             r.error = Some(format!("unique-{i}"));
-            collector.add(&r);
+            let _ = collector.add(&r);
         }
 
         let mut repeat = result(0, false);
         repeat.error = Some("unique-0".into());
-        collector.add(&repeat);
-        collector.add(&repeat);
+        let _ = collector.add(&repeat);
+        let _ = collector.add(&repeat);
 
         assert_eq!(collector.snapshot().error_counts.get("unique-0"), Some(&3));
     }
@@ -544,7 +593,7 @@ mod tests {
                 let c = Arc::clone(&collector);
                 thread::spawn(move || {
                     for _ in 0..per_thread {
-                        c.add(&result(200, true));
+                        let _ = c.add(&result(200, true));
                     }
                 })
             })
@@ -568,7 +617,7 @@ mod tests {
         for _ in 0..100 {
             let mut r = result(200, true);
             r.service_time = Duration::from_millis(10);
-            collector.add(&r);
+            let _ = collector.add(&r);
         }
 
         let snap = collector.snapshot();
@@ -588,7 +637,7 @@ mod tests {
     fn exactly_the_key_budget_opens_no_overflow_bucket() {
         let collector = StatsCollector::new();
         for i in 0..MAX_TRACKED_ERROR_KEYS {
-            collector.add(&error_result(&format!("err-{i}")));
+            let _ = collector.add(&error_result(&format!("err-{i}")));
         }
 
         let errors = collector.snapshot().error_counts;
@@ -609,7 +658,7 @@ mod tests {
     fn one_error_past_the_key_budget_lands_in_the_overflow_bucket() {
         let collector = StatsCollector::new();
         for i in 0..=MAX_TRACKED_ERROR_KEYS {
-            collector.add(&error_result(&format!("err-{i}")));
+            let _ = collector.add(&error_result(&format!("err-{i}")));
         }
 
         let errors = collector.snapshot().error_counts;
@@ -630,7 +679,7 @@ mod tests {
     fn the_overflow_bucket_accumulates_rather_than_replacing() {
         let collector = StatsCollector::new();
         for i in 0..MAX_TRACKED_ERROR_KEYS {
-            collector.add(&error_result(&format!("err-{i}")));
+            let _ = collector.add(&error_result(&format!("err-{i}")));
         }
         assert!(
             !collector
@@ -641,7 +690,7 @@ mod tests {
         );
 
         for i in 0..100 {
-            collector.add(&error_result(&format!("later-{i}")));
+            let _ = collector.add(&error_result(&format!("later-{i}")));
         }
 
         assert_eq!(
@@ -660,8 +709,8 @@ mod tests {
         let mut with_body = error_result("connection refused");
         with_body.response_body = Some("x".repeat(MAX_CAPTURED_BODY_BYTES));
 
-        collector.add(&error_result("connection refused"));
-        collector.add(&with_body);
+        let _ = collector.add(&error_result("connection refused"));
+        let _ = collector.add(&with_body);
 
         let errors = collector.snapshot().error_counts;
         assert_eq!(errors.len(), 1, "the same error must not become two keys");
@@ -673,7 +722,7 @@ mod tests {
         let collector = StatsCollector::new();
         let mut r = result(200, true);
         r.bytes = -5_000;
-        collector.add(&r);
+        let _ = collector.add(&r);
 
         assert_eq!(
             collector.snapshot().bytes,
@@ -681,5 +730,53 @@ mod tests {
             "a negative byte count must not be added, or the throughput figure \
              under-reports in a way nobody can explain"
         );
+    }
+
+    #[test]
+    fn finalize_freezes_totals_and_captures_abandoned_inflight() {
+        let collector = StatsCollector::new();
+        let _ = collector.add(&result(200, true));
+        collector.inc_inflight();
+        collector.inc_inflight();
+
+        let abandoned = collector.finalize();
+        assert_eq!(
+            abandoned, 2,
+            "finalize must return the value it stored for the log and the snapshot"
+        );
+
+        assert!(
+            !collector.add(&result(500, false)),
+            "a late result after finalize must be refused"
+        );
+        let snap = collector.snapshot();
+        assert_eq!(snap.requests, 1, "late adds must not move totals");
+        assert_eq!(snap.success, 1);
+        assert_eq!(snap.fail, 0);
+        assert_eq!(snap.bytes, 1024);
+        assert_eq!(
+            snap.abandoned_at_drain, 2,
+            "the remaining in-flight work at finalize is the abandoned count"
+        );
+
+        collector.dec_inflight();
+        assert_eq!(
+            collector.finalize(),
+            2,
+            "a second finalize returns the first recorded count, never a new sample"
+        );
+        assert_eq!(
+            collector.snapshot().abandoned_at_drain,
+            2,
+            "a second finalize must not overwrite the first recorded count"
+        );
+    }
+
+    #[test]
+    fn task_panics_are_counted_in_the_snapshot() {
+        let collector = StatsCollector::new();
+        collector.record_task_panic();
+        collector.record_task_panic();
+        assert_eq!(collector.snapshot().task_panics, 2);
     }
 }

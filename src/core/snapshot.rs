@@ -10,6 +10,20 @@ pub struct StatsSnapshot {
     pub bytes: u64,
     pub inflight: i64,
 
+    /// Request tasks that panicked while executing.
+    ///
+    /// A panicked task's result is never recorded, so a non-zero count means
+    /// this snapshot undercounts what actually happened.
+    #[serde(default)]
+    pub task_panics: u64,
+
+    /// Requests still in flight when the drain-grace backstop expired.
+    ///
+    /// Non-zero means the run was finalized with work abandoned rather than
+    /// drained, so the totals are frozen at that point.
+    #[serde(default)]
+    pub abandoned_at_drain: u64,
+
     /// Requests the scheduler could not dispatch because the concurrency
     /// ceiling was saturated. Non-zero means the generator was the bottleneck.
     pub dropped_scheduled: u64,
@@ -79,6 +93,8 @@ impl Default for StatsSnapshot {
             fail: 0,
             bytes: 0,
             inflight: 0,
+            task_panics: 0,
+            abandoned_at_drain: 0,
             dropped_scheduled: 0,
             dropped_results: 0,
             measurement_valid: true,

@@ -9,8 +9,9 @@ use crate::core::constants::{DRAIN_GRACE_SECS, STATS_UPDATE_INTERVAL_MS};
 use crate::core::error::RunnerError;
 use crate::runner::client::build_client;
 use crate::runner::executor::{execute_http, execute_script};
+use crate::runner::ramp::current_users;
 use crate::runner::request::PreparedRequest;
-use crate::runner::stats::{InflightGuard, RunStats};
+use crate::runner::stats::{InflightGuard, RunStats, TaskPanicGuard};
 use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 
 /// Shared context for static open-loop requests: a stable non-empty
@@ -249,7 +250,15 @@ impl LoadEngine {
             // read it, and the id was already stable across iterations.
             let ctx = TemplateContext::new(user_id);
             loop {
-                if cancel.is_cancelled() || start.elapsed() >= total_duration {
+                let elapsed = start.elapsed();
+                if cancel.is_cancelled() || elapsed >= total_duration {
+                    break;
+                }
+                // Ramp-down thins the pool: a VU retires once the linear
+                // ride down has dropped the active count to its index. The
+                // check is at the loop head, so an iteration already in
+                // flight always finishes cleanly.
+                if vu_index >= current_users(&cfg, elapsed) {
                     break;
                 }
 
@@ -331,6 +340,11 @@ impl LoadEngine {
         tokio::spawn(async move {
             let _permit = permit;
             let _admitted = admitted;
+            // A detached task's panic is otherwise invisible (no one awaits
+            // its handle): count it so the snapshot admits the lost result.
+            // Declared after `_admitted`, so it drops first during unwind and
+            // the inflight release below still runs.
+            let _panic = TaskPanicGuard::new(&stats);
             let ctx: &TemplateContext = owned_ctx.as_ref().unwrap_or(static_ctx);
             if cfg.command.is_some() {
                 execute_script(
@@ -365,11 +379,23 @@ impl LoadEngine {
         .await
         .is_err()
         {
-            tracing::warn!(
-                outstanding = self.stats.inflight_count(),
-                "drain grace period expired; abandoning outstanding requests"
-            );
+            self.abandon_outstanding();
         }
+    }
+
+    /// Record that the drain-grace backstop expired.
+    ///
+    /// Warns once with the outstanding count and freezes the totals, so a run
+    /// that returns with work still alive reports exactly what it abandoned
+    /// instead of drifting while late results land.
+    pub(crate) fn abandon_outstanding(&self) {
+        // Log the value the final snapshot will carry, not a pre-finalize
+        // inflight sample that late completions may already have changed.
+        let abandoned = self.stats.finalize_drain();
+        tracing::warn!(
+            outstanding = abandoned,
+            "drain grace period expired; abandoning outstanding requests"
+        );
     }
 }
 

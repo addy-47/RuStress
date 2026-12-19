@@ -502,7 +502,17 @@ impl TemplateEngine {
         env.add_function(
             "random_line",
             move |path: String| -> Result<String, minijinja::Error> {
-                let lines = fc1.get_lines(&path).map_err(template_file_error)?;
+                // A hit is a refcount; only a miss touches disk, and it does
+                // so on the blocking pool instead of this runtime worker.
+                let lines = match fc1.cached_lines(&path) {
+                    Some(lines) => lines,
+                    None => {
+                        let cache = Arc::clone(&fc1);
+                        let load_path = path.clone();
+                        load_off_thread(move || cache.get_lines(&load_path))
+                            .map_err(template_file_error)?
+                    }
+                };
                 // Render-time error by design: the path may be built per
                 // request, so emptiness is only knowable when the file is
                 // read. It must still fail loudly, never render "".
@@ -521,7 +531,15 @@ impl TemplateEngine {
         env.add_function(
             "read_file",
             move |path: String| -> Result<Arc<str>, minijinja::Error> {
-                fc2.get_raw(&path).map_err(template_file_error)
+                match fc2.cached_raw(&path) {
+                    Some(content) => Ok(content),
+                    None => {
+                        let cache = Arc::clone(&fc2);
+                        let load_path = path.clone();
+                        load_off_thread(move || cache.get_raw(&load_path))
+                            .map_err(template_file_error)
+                    }
+                }
             },
         );
 
@@ -1033,6 +1051,33 @@ fn template_file_error(err: TemplateError) -> minijinja::Error {
     minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
 }
 
+/// Run a template-file load without parking a Tokio worker.
+///
+/// minijinja function closures are synchronous, so the render path cannot
+/// await. On a multi-threaded runtime the load moves to the blocking pool with
+/// [`tokio::task::spawn_blocking`] and this thread parks with
+/// [`tokio::task::block_in_place`]; off-runtime callers (unit tests) and
+/// current-thread runtimes run it inline. Cache hits never reach here.
+fn load_off_thread<T, F>(load: F) -> Result<T, TemplateError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, TemplateError> + Send + 'static,
+{
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return load();
+    };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return load();
+    }
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            tokio::task::spawn_blocking(load)
+                .await
+                .map_err(|e| TemplateError::Render(format!("template file load aborted: {e}")))?
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,5 +1331,25 @@ mod tests {
                 .is_err(),
             "a missing file must fail the request visibly"
         );
+    }
+
+    /// On a multi-threaded runtime a dynamic-path cache miss is loaded through
+    /// the blocking pool: the render must succeed and must not panic the
+    /// worker by calling `block_in_place` in the wrong context.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dynamic_file_miss_renders_off_the_runtime_worker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("data.txt"), "payload").expect("write fixture");
+        let dir_str = dir.path().to_str().expect("utf8 tempdir");
+
+        let engine = TemplateEngine::new();
+        let ctx = TemplateContext::new("user-1".to_string());
+        let text = format!("{{{{ read_file('{dir_str}' ~ '/data.txt') }}}}");
+
+        let rendered = tokio::spawn(async move { engine.execute_str(&text, &ctx) })
+            .await
+            .expect("the render task must not panic")
+            .expect("a dynamic path miss must still render");
+        assert_eq!(rendered, "payload");
     }
 }

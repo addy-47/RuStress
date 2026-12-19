@@ -320,3 +320,31 @@ pub const MAX_HISTORY_ENTRY_BYTES: u64 = 1_048_576;
 
 /// Maximum aggregate size (in bytes) of all files in the local history store.
 pub const MAX_HISTORY_TOTAL_BYTES: u64 = 52_428_800;
+
+// ---------------------------------------------------------------------------
+// Local collections store limits (L2-T3)
+//
+// Saved request collections live under the global XDG data directory. Each
+// collection file may hold credentials (Authorization headers, cookies), so
+// the store is owner-only and bounded on three axes: file count, per-file
+// bytes, and aggregate bytes. Worst case for the default store:
+// MAX_COLLECTIONS (64) x MAX_COLLECTION_ENTRY_BYTES (256 KiB) =
+// MAX_COLLECTION_TOTAL_BYTES (16 MiB) on disk and in memory at once, because
+// list() parses one bounded file at a time.
+// ---------------------------------------------------------------------------
+
+/// Maximum number of collection files retained by the default store.
+pub const MAX_COLLECTIONS: usize = 64;
+
+/// Hard ceiling on a caller-supplied collection-store entry bound.
+///
+/// `CollectionStore::with_bounds` may lower the count but never exceed this;
+/// the aggregate byte cap still binds independently (128 x 256 KiB would be
+/// 32 MiB, so `MAX_COLLECTION_TOTAL_BYTES` is what actually caps disk).
+pub const MAX_COLLECTION_ENTRIES: usize = 128;
+
+/// Maximum serialized size of one collection TOML file (256 KiB).
+pub const MAX_COLLECTION_ENTRY_BYTES: u64 = 256 * 1024;
+
+/// Maximum aggregate size of the collections store (16 MiB).
+pub const MAX_COLLECTION_TOTAL_BYTES: u64 = 16 * 1024 * 1024;

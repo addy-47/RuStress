@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::core::constants::{DEFAULT_MAX_CONCURRENCY, DRAIN_GRACE_SECS};
 use crate::runner::engine::LoadEngine;
 use crate::runner::ramp::{current_rps, in_ramp};
 
@@ -66,7 +67,20 @@ enum PermitWait {
 
 impl LoadEngine {
     /// Closed-loop mode: a fixed pool of virtual users, each looping.
+    ///
+    /// During ramp-down the pool thins linearly (see
+    /// [`crate::runner::ramp::current_users`]); in-flight iterations finish
+    /// cleanly. The handle join is bounded by the same
+    /// [`DRAIN_GRACE_SECS`] backstop as open-loop drain, and a timeout
+    /// finalizes the totals so late results cannot drift them.
     pub(crate) async fn run_users(&self, cancel: CancellationToken) {
+        if self.cfg.max_concurrency != DEFAULT_MAX_CONCURRENCY {
+            tracing::warn!(
+                max_concurrency = self.cfg.max_concurrency,
+                num_users = self.cfg.num_users,
+                "max_concurrency is inert in Users mode; num_users is the sole concurrency bound"
+            );
+        }
         let total_duration = self.cfg.total_duration();
         let start = Instant::now();
         let end_time = deadline(start, total_duration);
@@ -100,10 +114,25 @@ impl LoadEngine {
             handles.push(self.spawn_virtual_user(index, cancel.clone(), start, total_duration));
         }
 
-        for handle in handles {
-            if let Err(e) = handle.await {
-                tracing::error!("virtual user task failed during drain: {e}");
+        // The VU loops retire on ramp-down and on cancellation at their loop
+        // head, so the join is bounded by one in-flight iteration. The grace
+        // backstop is the same teardown guarantee open-loop mode gives: a
+        // stuck request can never hold the run (and the terminal) hostage.
+        let drain = async {
+            for handle in handles {
+                if let Err(e) = handle.await {
+                    if e.is_panic() {
+                        self.stats.record_task_panic();
+                    }
+                    tracing::error!("virtual user task failed during drain: {e}");
+                }
             }
+        };
+        if tokio::time::timeout(Duration::from_secs(DRAIN_GRACE_SECS), drain)
+            .await
+            .is_err()
+        {
+            self.abandon_outstanding();
         }
     }
 
