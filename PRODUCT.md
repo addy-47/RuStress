@@ -1,6 +1,6 @@
 # Product Brief: RuStress
 
-> **Living Grounding Brief:** Calibrated 2026-12-12 during the ai-duct-tape setup (Production tier, additive-with-rename 0.x policy per ADR-0002). Keep under 100 lines; behavioral contracts belong in `docs/specs/` and decisions in `docs/adr/`.
+> **Living Grounding Brief:** Calibrated 2026-12-12 during the ai-duct-tape setup (Production tier, additive-with-rename 0.x policy per ADR-0002). Keep under 100 lines; behavioral contracts belong in `docs/` and decisions in `docs/adr/`.
 
 ---
 
@@ -38,9 +38,9 @@ Versioning note: semver is `0.2.0` (hardened platform release; in-tree 0.2.0 is 
 
 ## 5. Design & Domain Principles
 
-- **Domain vocabulary:** Industry-standard load-testing terms (`load-testing-domain.md`): open/closed model, arrival rate, VUs, iteration, ramp stages, thresholds, coordinated omission, dropped iterations. RuStress names map to these; no private synonyms.
+- **Domain vocabulary:** Industry-standard load-testing terms (`docs/engine/RULES.md`, Load-testing domain section): open/closed model, arrival rate, VUs, iteration, ramp stages, thresholds, coordinated omission, dropped iterations. RuStress names map to these; no private synonyms.
 - **UX direction:** Terminal-native, keyboard-first. Headless is the scripting surface; TUI is the observation surface. Plain, direct copy; errors state what failed, why, and the fix.
-- **Contract overrides:** Standard ecosystem contracts do **not** apply wholesale (this is a client, not a web API — see `backend-contracts.md`). Report totals come from counters, never the sample ring.
+- **Contract overrides:** Standard ecosystem contracts do **not** apply wholesale (this is a client, not a web API — see `docs/engine/RULES.md` + `docs/cli/RULES.md`). Report totals come from counters, never the sample ring.
 
 ## 6. Non-Goals & Explicit Out-of-Scope
 
@@ -50,7 +50,7 @@ Versioning note: semver is `0.2.0` (hardened platform release; in-tree 0.2.0 is 
 
 ## 7. Authoritative Pointers
 
-- **Behavioral Specifications:** `docs/specs/`
+- **Behavioral Specifications:** `docs/<engine|cli|tui|eval>/SPEC.md`
 - **Architecture Decisions:** `docs/adr/`
 - **Session & Phase Work Log:** `docs/work_log.md`
-- **External Contracts / API Docs:** `rustress --help`, `src/lib.rs` docs, report schema in `backend-contracts.md` §3
+- **External Contracts / API Docs:** `rustress --help`, `src/lib.rs` docs, report schema in `docs/cli/RULES.md` (Report contract)

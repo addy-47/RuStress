@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 /// Named builtin theme (TU-19). Persisted by name in `tui.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeName {
-    /// Logo ember/teal on the terminal background (DESIGN.md default).
+    /// Logo ember/teal on the terminal background (docs/tui/SPEC.md theme tokens).
     #[default]
     Rustress,
     /// Darkened ember/teal sibling for light terminal backgrounds.
@@ -150,7 +150,7 @@ impl ThemeKind {
     }
 }
 
-/// Stress-themed color palette. Tokens per DESIGN.md; the only place in
+/// Stress-themed color palette. Tokens per docs/tui/SPEC.md theme tokens; the only place in
 /// the crate that names raw colours (lint gate: zero literals outside).
 pub struct Theme {
     pub name: ThemeName,

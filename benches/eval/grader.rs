@@ -1,6 +1,6 @@
 //! Deterministic per-pillar graders. No blended score: each check emits
 //! its own PASS/FAIL with a taxonomy name on failure. Thresholds are the
-//! eval-card ship thresholds, kept as named constants.
+//! eval SPEC ship thresholds, kept as named constants.
 //!
 //! Ticket-04 hardening: every check here exists because a pre-fix grader
 //! passed a concrete bad input (see tests/eval_grader_test.rs, each test
@@ -33,7 +33,7 @@ pub const RSS_GROWTH_MAX_PCT: f64 = 10.0;
 /// The slope low leg must offer more than this many requests.
 pub const RESULT_RING_CAPACITY: usize = 50_000;
 /// Absolute plateau bound for each slope leg's median VmHWM (KiB):
-/// 96 MiB. Derivation in docs/eval/eval-card.md (Memory slope):
+/// 96 MiB. Derivation in docs/eval/SPEC.md (Memory slope):
 /// ~14 MiB base + ~37 MB filled ring + allocator/concurrency headroom.
 /// Additional to the +10% growth bound: a run flat past this bound
 /// still fails, and a shrinking pair still fails if either leg is over.
@@ -222,7 +222,7 @@ fn global_grades(grades: &mut Vec<Grade>, scenario: &Scenario, result: &TrialRes
             )),
         }
     }
-    // rustress accounting invariant (telemetry-seams §3): attempted
+    // rustress accounting invariant (docs/engine/RULES.md, Telemetry §3): attempted
     // requests are exactly success + fail. Competitor adapters derive
     // these fields incompatibly (e.g. oha error overlaps), so the
     // invariant binds the rustress tool only.
@@ -297,7 +297,7 @@ fn arrival_rate_check(grades: &mut Vec<Grade>, scenario: &Scenario, oracle: &Ora
 pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot) -> Vec<Grade> {
     let mut grades = Vec::new();
     if result.status.starts_with("skipped") {
-        // A skip is never a pass and never silent (testing-governance
+        // A skip is never a pass and never silent (docs/eval/RULES.md
         // §7): it fails the trial with its skip status as taxonomy.
         grades.push(g(
             "trial-skipped",

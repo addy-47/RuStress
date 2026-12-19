@@ -206,7 +206,7 @@ engine.run(tokio_util::sync::CancellationToken::new()).await;
 
 Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing conventions, and the canonical verification-gate list (`AGENTS.md` §3, run as `make check`). The short version: every cargo command goes through `./scripts/safe-cargo.sh` (it caps build memory so a build cannot take the host with it).
 
-Tests run against the real dummy server on real sockets; there are no mocks. Behavioural contracts live in [`docs/specs/`](docs/specs/), decisions in [`docs/adr/`](docs/adr/), and the session ledger in [`docs/work_log.md`](docs/work_log.md).
+Tests run against the real dummy server on real sockets; there are no mocks. Behavioural contracts live in [`docs/`](docs/), decisions in [`docs/adr/`](docs/adr/), and the session ledger in [`docs/work_log.md`](docs/work_log.md).
 
 ## License
 

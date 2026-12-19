@@ -1,5 +1,7 @@
 # ADR-0007 — Zero-mock testing against the real dummy server
 
+- **Boundary:** engine. **Spec:** docs/engine/SPEC.md.
+
 - **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** A test that substitutes a fake HTTP client for a load generator tests the fake. The defects that matter here (percentile scale, saturation honesty, truncation, drain) only manifest across real sockets, real bodies, and real cancellation.
 
@@ -15,4 +17,4 @@ No hand-written mocks for production interfaces in `tests/` or `benches/`. The `
 
 ## Consequences
 
-Tests are slower and need production seams (`DummyServer::router()` for port-0 binding, `/sized?bytes=N` for exact-boundary fixtures, public `TRUNCATION_MARKER`). The public library API is therefore also the test surface. Governance: `.agents/rules/testing-governance.md`.
+Tests are slower and need production seams (`DummyServer::router()` for port-0 binding, `/sized?bytes=N` for exact-boundary fixtures, public `TRUNCATION_MARKER`). The public library API is therefore also the test surface. Governance: `docs/engine/RULES.md` (Testing section).

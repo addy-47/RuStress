@@ -1,0 +1,17 @@
+# Eval RULES — RuStress
+
+Implementer invariants for the Layer-2 eval harness: grader lifecycle, deterministic grading, report regeneration, forced-drain signal tests, and competitor parity. This is the backend/test/QA read set for eval work; the matching contract lives in `docs/eval/SPEC.md` (architect and reviewer only).
+
+Folded verbatim from the former testing-governance rule (eval section).
+
+## Eval governance
+
+### 7. Eval harness and forced-drain signal governance (0.1.3 retro)
+
+`benches/eval/` is an evaluation harness, not a benchmark theatre. It runs under the same lifecycle as tests, with `create-eval` owning the Eval Card:
+
+- **Grader changes follow `/create-test` → `/qa` → `/mutate`.** Every grader check starts from a false-green table (what wrong input would this grader wrongly pass?), ships with a unit test at the grader seam (`tests/eval_grader_test.rs`, run by `make check` via the `eval-grader` target), and is mutation-proven: seed the false-green, grader test goes red, revert, green. A grader with no failing-before test is a comment, not a gate.
+- **Deterministic graders only.** No blended score, no LLM judge (Eval Card, `docs/eval/SPEC.md`). A scenario that cannot be graded from observable exits (counters, exit codes, server-side ground truth) is `skip` with a named reason in the report — never pass-by-default, never silently counted.
+- **Reports regenerate or tag unverified.** `docs/eval/` claims come from a named `benches/eval` run (exact command + tier in the report) or carry an explicit unverified marker. Hand-editing a report into truth is a defect.
+- **Forced-drain signal tests are mandatory, per path.** Graceful first-signal drain is not enough: tests must also force the drain to expire — second SIGINT force-quit, drain-cap expiry under a hung target — in *both* headless and TUI paths, asserting terminal restoration and the `130`/`1` precedence (`docs/tui/RULES.md` §5). A signal test that only ever sends one polite SIGINT proves the happy path twice. **SIGKILL case (0.3.0 retro S1):** a sandboxed TUI worker killed by cgroup `MemoryMax` (SIGKILL) skips `Drop` in the child; a PTY test must assert the supervisor restores the terminal (ADR-0001 amendment) — SIGINT-only forced-drain tests do not cover this path.
+- **Eval parity & regression rules (0.3.0 retro S3; ADR-0012).** (1) *Metric parity:* Compare tables pair matching definitions — RuStress end-to-end `latency` vs competitor end-to-end; `service_time` reported separately, never slotted as latency; byte definitions match (body-only vs wire). (2) *Workload parity:* every `Tier::Compare` scenario specifies an explicit concurrency cap and request timeout for every tool; no tool-default ceilings. Open-loop adapters must use true open-loop executors (k6 `constant-arrival-rate`) or return `skipped-not-applicable` — never silent closed-loop substitution. (3) *Oracle hygiene:* every `benches/eval/target.rs` route must drain the request-body stream to EOF (the S17 keep-alive poison). (4) *Baseline regression gate:* ship gate defaults baseline to the latest published crates.io release and enforces a baseline-relative check on CPU µs/success and peak RSS (fail above +15% unless an explicit waiver is recorded). (5) *Skip-gate pin:* any all-skipped scenario (e.g. S18 pre-TLS-oracle) has a grader test pinning its ship-gate outcome — empty denominators must not silently break or silently pass a Full campaign.

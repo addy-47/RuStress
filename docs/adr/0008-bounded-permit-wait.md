@@ -1,5 +1,7 @@
 # ADR-0008 — Bounded permit wait in open-loop scheduling
 
+- **Boundary:** engine. **Spec:** docs/engine/SPEC.md.
+
 - **Status:** Accepted (architect decision, 2026-12-13). Amends ADR-0004; does not repeal it.
 - **Context:** ADR-0004/RN-3 require drop-and-count on permit exhaustion, never queue. Ticket 07 measurement (pinned 1-core, 20k RPS, 50µs slot period): tokio wake lateness of 1–5ms (max ~27ms) makes whole due batches arrive at once; spawned-but-unpolled tasks hold permits on the same core; drop-fast then sheds 142–914 of 60,000 scheduled requests per run on an unsaturated generator (CPU ~25% of one core), in both 0.1.2 and 0.1.3, while a competitor completes the same shape pinned with ~0 shed. Drop-fast here destroys valid offered load for a timer-granularity artifact, not for target saturation.
 

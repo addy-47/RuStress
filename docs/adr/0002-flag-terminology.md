@@ -1,6 +1,8 @@
 # ADR-0002 — Flags may be renamed to industry-standard terminology
 
-- **Status:** Accepted (2026-12-12, owner decision; updated 2026-12-19 for 0.2.0 lock; amended 2026-12-19 doc-sync: shipped flag is repeatable `--stage`, specs corrected to match). Spec: `docs/specs/cli-spec.md`.
+- **Boundary:** cli. **Spec:** docs/cli/SPEC.md.
+
+- **Status:** Accepted (2026-12-12, owner decision; updated 2026-12-19 for 0.2.0 lock; amended 2026-12-19 doc-sync: shipped flag is repeatable `--stage`, specs corrected to match). Spec: `docs/cli/SPEC.md`.
 - **Context:** RuStress is pre-1.0 with Production-tier ceremony and 0.x semver freedom. Its flag vocabulary diverged from cross-tool norms: bare-second durations (k6/wrk/hey/vegeta use Go-style `30s`/`2m`), `--users` where k6 says VUs and the model is closed, `--rate` where k6 says arrival rate. The owner chose rename freedom with visible deprecation aliases over additive-only.
 
 ## Decision
@@ -15,7 +17,7 @@
 2. **No silent breaks & no ambiguous duplicates:**
    - Every renamed flag keeps its old name as a *visible* clap alias for at least one minor release, with a deprecation note in `--help` and `CHANGELOG.md`. Config-file keys keep `#[serde(alias)]`.
    - One canonical field per knob. Passing both a canonical flag and its deprecated alias is a **conflict error (exit `2`)** naming both — never last-one-wins.
-   - Test-type enums (`--type load|stress`) remain rejected — intent is expressed through rate/VUs + ramp/stages + duration (`load-testing-domain.md` §2).
+   - Test-type enums (`--type load|stress`) remain rejected — intent is expressed through rate/VUs + ramp/stages + duration (`docs/engine/RULES.md`, Load-testing domain §2).
 3. **Every `Config` bound is CLI-exposed:**
    - Includes `--think-time` (duration-parsed) and `--command`. Every bound flag documents default, maximum, and memory consequence.
 4. **0.2.0 additive CLI surface:**

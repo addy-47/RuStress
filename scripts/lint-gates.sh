@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mechanical review gates (stack-conventions §6). Deterministic checks that
+# Mechanical review gates (docs/engine/RULES.md, Stack conventions §6). Deterministic checks that
 # prose rules kept missing. Run: ./scripts/lint-gates.sh
 # Exit 1 if any gate fails. Exceptions are listed per-check with reasons.
 set -uo pipefail
@@ -293,7 +293,7 @@ hits=$(grep -rnE "ramp_(up|down)_secs[[:space:]]*\+|steady_dur_secs[[:space:]]*\
 # 12. Deadline-bounded sleep_until calls; computed in the gate 8/12
 #     comment-stripped pass above (hits labelled "12:"). During ramps
 #     the caller additionally slices sleeps to <=50ms (see
-#     load-testing-domain.md §3); that behaviour is test-proven, not greppable.
+#     docs/engine/RULES.md Load-testing domain §3); that behaviour is test-proven, not greppable.
 hits=$(printf '%s\n' "$sched_hits" | grep '^12:' || true)
 [ -z "$hits" ]; check "sleep_until calls are deadline-bounded" $? "$hits"
 

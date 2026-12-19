@@ -1,5 +1,5 @@
 //! Scenario registry S01.. tagged by tier. Grader thresholds are config
-//! values here and in `grader.rs`, taken from docs/eval/eval-card.md:
+//! values here and in `grader.rs`, taken from docs/eval/SPEC.md:
 //! flat accuracy ±2% or ±2 ms, bimodal ±5%, counts/bytes exact.
 //!
 //! Split hygiene (create-eval Stage 2): every scenario is `Dev` (used to

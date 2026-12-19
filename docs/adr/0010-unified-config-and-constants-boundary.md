@@ -1,6 +1,8 @@
 # ADR-0010 — Unified user config and the constants boundary
 
-- **Status:** Accepted (owner decision 2026-12-19). Implementation: 0.3.0. Specs to lock before tickets: `cli-spec.md`, `core-config-spec.md`, `tui-spec.md`.
+- **Boundary:** engine+cli+tui. **Spec:** docs/engine/SPEC.md, docs/cli/SPEC.md, docs/tui/SPEC.md.
+
+- **Status:** Accepted (owner decision 2026-12-19). Implementation: 0.3.0. Specs to lock before tickets: `docs/cli/SPEC.md`, `docs/engine/SPEC.md`, `docs/tui/SPEC.md`.
 - **Context:** Configuration today is split-brain at the theme layer. Load-test config is unified (`CLI > RUSTRESS_* env > --config file > defaults`, one `Config` builder for headless and TUI), but `tui.toml` is a separate path, hand parser, and env set, never merged into `Config`. Its write-back is a lossy read-modify-write (read failure rewrites the file with only the new key; non-atomic). Semantic bounds in non-form fields also dead-end inside the TUI: validation is skipped at interactive launch, and Start errors repeat with no in-form remedy. There is no user-level config auto-load at all.
 
 ## Decision
@@ -15,4 +17,4 @@
 
 - (+) One file to back up, one parser, no theme split-brain; CI behaviour (exit 2) unchanged.
 - (−) `tui.toml` migration: existing `persisted_theme`/`theme.name` must be read once from the old path and folded in, then the old file left untouched (never deleted silently).
-- (−) Post-TUI summary/export must use the executed `Config`, not the launch clone (same fix as `cli-and-tui.md` §5 hidden-field honesty).
+- (−) Post-TUI summary/export must use the executed `Config`, not the launch clone (same fix as `docs/tui/RULES.md` §5 hidden-field honesty).

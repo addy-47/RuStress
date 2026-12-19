@@ -1,6 +1,8 @@
 # ADR-0012 — Eval competitor parity and baseline regression gates
 
-- **Status:** Accepted (2026-12-19, hardening retro on `.scratch/report2.md` evidence). Implementation: 0.3.0 eval tickets. Specs to lock: `docs/eval/eval-card.md`, `testing-governance.md` §7 (rules added 2026-12-19).
+- **Boundary:** eval. **Spec:** docs/eval/SPEC.md.
+
+- **Status:** Accepted (2026-12-19, hardening retro on `.scratch/report2.md` evidence). Implementation: 0.3.0 eval tickets. Specs to lock: `docs/eval/SPEC.md`, `docs/eval/RULES.md` (rules added 2026-12-19).
 - **Context:** The Layer-2 eval harness compares RuStress against k6/oha/vegeta/wrk2, but the 2026-12-19 audit found the comparison structurally unfair and the ship gate blind to regressions: RuStress latency slots carry `service_time` while competitors report end-to-end; k6 runs closed-loop-capped at a default 50 VUs with no timeout generated; uncapped scenarios leave oha/vegeta at tool defaults and wrk2 at an invented `(rate/10).clamp(10,500)` ceiling; S17's oracle never drains POST bodies; the ship gate has no CPU grade at all and gates RSS only absolutely, so +35% CPU or joint +35% RSS regressions pass; the default baseline is 0.1.2, not the latest release; S18 (HTTPS) is permanently skipped with no ship-gate pin. Locust is absent with no recorded rationale.
 
 ## Decision

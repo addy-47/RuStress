@@ -608,7 +608,7 @@ pub fn write_report(
         out.push('\n');
     }
 
-    // Enforced ship gate (eval-card thresholds, current side).
+    // Enforced ship gate (eval SPEC thresholds, current side).
     let (gate_lines, blocked) = ship_gate_verdict(records, scenarios);
     out.push_str("## Ship gate (enforced)\n\n");
     for line in &gate_lines {

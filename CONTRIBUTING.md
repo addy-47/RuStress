@@ -9,7 +9,7 @@ RuStress is a load generator that must never endanger the host it runs on. Two p
 1. **Bounded memory.** No state may grow with request count. Every new bound needs a named constant in `src/core/constants.rs`, a `validate()` rule where it is user-configurable, and a crash-safety test that goes red if the bound is removed.
 2. **Honest measurement.** Open-loop mode drops and counts when saturated; it never queues silently. `service_time` and `latency` are never conflated, and bytes are counted from the response stream, never from `content_length()`.
 
-`PRODUCT.md` states the product brief, tier, and non-goals. Behavioural contracts live in `docs/specs/` and are the source of truth: code that contradicts a spec is defective until the spec is amended. Decisions live in `docs/adr/`; new behaviour needs an ADR first. The detailed invariants are in `.agents/rules/` — load the file matching your change (index: `.agents/rules/README.md`).
+`PRODUCT.md` states the product brief, tier, and non-goals. Behavioural contracts live in `docs/<engine|cli|tui|eval>/SPEC.md` and are the source of truth: code that contradicts a spec is defective until the spec is amended. Decisions live in `docs/adr/`; new behaviour needs an ADR first. Implementer invariants live in the matching boundary `RULES.md` — read sets by role are in `AGENTS.md` §0.
 
 ## Setup
 

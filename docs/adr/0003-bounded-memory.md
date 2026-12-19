@@ -1,5 +1,7 @@
 # ADR-0003 — Bounded memory by construction
 
+- **Boundary:** engine. **Spec:** docs/engine/SPEC.md.
+
 - **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** An earlier version retained every `ExperimentResult` (incl. full error bodies) in an unbounded `Vec` and OOM'd the author's machine. A load generator runs on the operator's machine, pointed at targets it does not control.
 

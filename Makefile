@@ -54,7 +54,7 @@ publish-dry:
 # Proves the memory bound that the OOM crash fix claims. 8 MB error bodies at
 # 300 RPS for 15s. Peak RSS must stay in the tens of MB, not the tens of GB.
 verify-crash-safe:
-	@echo "Requires a target serving large error bodies. See README.md (Memory behaviour) and .agents/rules/testing-governance.md section 3."
+	@echo "Requires a target serving large error bodies. See README.md (Memory behaviour) and docs/engine/RULES.md Testing section 3."
 	./target/release/rustress -u http://127.0.0.1:8080/big --arrival-rate 300 --duration 15s --timeout 20
 
 clean:

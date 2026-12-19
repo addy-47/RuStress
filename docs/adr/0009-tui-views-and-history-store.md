@@ -1,6 +1,8 @@
 # ADR-0009 — TUI views, Quick Guide modal, and bounded local history store
 
-- **Status:** Accepted (2026-12-19, owner decision). Target: 0.2.0 (`docs/specs/tui-spec.md`).
+- **Boundary:** tui. **Spec:** docs/tui/SPEC.md.
+
+- **Status:** Accepted (2026-12-19, owner decision). Target: 0.2.0 (`docs/tui/SPEC.md`).
 - **Context:** Operators need to configure runs, watch live telemetry, and inspect/compare past runs without leaving the terminal. Adding a 4th view for documentation or auto-popping onboarding tours adds chrome and friction. Storing unlimited run history would violate P0 bounded memory/disk invariants.
 
 ## Decision

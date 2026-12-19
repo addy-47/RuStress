@@ -1,20 +1,37 @@
-# CLI Spec — RuStress
+# CLI / Headless SPEC — RuStress
 
-## Intent and scope
+Behavioural contract for the headless surface: flags, precedence, streams, dispatch, exit codes, export artifacts, and the native sandbox ceiling. The TUI observation surface has its own SPEC.
+
+Read access: system architect (read/write) and reviewer in read-only mode. Backend, test, and QA agents do not read this file; they work from the ticket and `docs/cli/RULES.md`.
+
+## Decision records (ADR entrypoint)
+
+This SPEC is the entrypoint. Follow a row to the decision record that governs this boundary.
+Only the system architect writes specs and ADRs. The reviewer reads this table read-only.
+
+| ADR | Governs |
+|---|---|
+| [ADR-0001](../adr/0001-sandbox-resource-ceiling.md) | Native OS sandbox resource ceiling |
+| [ADR-0002](../adr/0002-flag-terminology.md) | Flag terminology and rename rules |
+| [ADR-0010](../adr/0010-unified-config-and-constants-boundary.md) | Unified config (CLI precedence half) |
+
+## CLI contract
+
+### Intent and scope
 
 The binary is a thin clap shell over the library: parse, merge config, dispatch, map outcomes to exit codes. Headless mode is the scripting/CI surface; the TUI is the observation surface. This spec covers flags, precedence, streams, dispatch, and exit codes.
 
 0.2.0 contracts below are active and shipped (see ADR-0001, ADR-0002). Items marked **[future]** are not yet shipped. (The former `cli-and-sandbox-spec.md` 0.2.0 contract was folded into this spec on 2026-12-19; its sandbox table is the section below.)
 
-## User stories
+### User stories
 
 - **US-CL1** As a CI operator, I want deterministic exit codes, so pipelines can gate on saturation and errors.
 - **US-CL2** As a CI operator, I want stdout reserved for the summary, so machine consumers never parse banners.
 - **US-CL3** As an operator, I want every config field reachable from the CLI, so no setting hides in a file only.
 
-## Behaviour rules
+### Behaviour rules
 
-### Flags and precedence
+#### Flags and precedence
 
 - **CL-1 (MUST)** Precedence: `CLI > env > file > defaults` (`env` tier via `RUSTRESS_*` variables, active in 0.2.0). A flag overrides only values actually passed; an unset flag never erases a lower-tier value (body and `out_prefix` included). An explicitly named `--config` that is missing/unreadable is exit `2`, never silent defaults.
 - **CL-2 (MUST)** Canonical 0.2.0 flags (ADR-0002): `--arrival-rate` (visible alias `--rate`/`-r`) forces open-loop mode; `--vus` (visible alias `--users`/`-n`) forces closed-loop mode. Open- and closed-model flags conflict (exit `2`). Passing both a canonical flag and its deprecated alias is also a **conflict error (exit `2`)** naming both — never last-one-wins.
@@ -28,19 +45,19 @@ The binary is a thin clap shell over the library: parse, merge config, dispatch,
 - **CL-5 (MUST)** Bound flags state default, maximum, and memory consequence in `--help`. In particular, pool idle is documented as retained sockets, not the resident-memory knob; `max_concurrency` is the dominant term.
 - **CL-6 (MUST)** Config building returns `Result<_, CliError>`; the parser layer never calls `process::exit`.
 
-### Streams
+#### Streams
 
 - **CL-7 (MUST)** stdout carries the final summary (and clap help/version). With `--json`, stdout carries a single JSON document (summary fields + `thresholds` results); `--quiet --json` emits only that JSON. Banner, preamble, progress, export notices, and diagnostics go to stderr.
 - **CL-8 (MUST)** ANSI is emitted only when the destination stream is a TTY and `NO_COLOR` is unset or empty (`NO_COLOR=""` means unset). Clap errors go to stderr with exit 2; help goes to stdout with exit 0, ANSI stripped when piped.
 - **Theme precedence (MUST)** TUI theme: `NO_COLOR` set to a non-empty value → `mono` (empty `NO_COLOR=""` means unset) > picker-persisted `persisted_theme` in `tui.toml` > `RUSTRESS_THEME` (a theme name; unknown values ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG` background index (0–6 → `rustress`, 7 → `rustress-light`) > default `rustress`.
 - **CL-9 (MUST)** `--quiet`/`--no-progress` suppress banner, preamble, and progress only. The summary and the measurement-invalid warning are never suppressed.
 
-### Dispatch and guard
+#### Dispatch and guard
 
 - **CL-10 (MUST)** TUI launch requires stdin and stdout to be TTYs; otherwise a usage hint goes to stderr and the process exits 2. Headless with a URL or `--command` never requires a TTY.
 - **CL-11 (MUST)** Subcommands: `dummy [--port] [--bind]` (loopback by default) and `report -i <file>` (reads CSV columns by header name, both current and legacy layouts).
 
-### Exit codes
+#### Exit codes
 
 | Code | Meaning |
 |---|---|
@@ -51,7 +68,7 @@ The binary is a thin clap shell over the library: parse, merge config, dispatch,
 
 - **CL-12 (MUST)** Precedence: signal (130) > measurement invalid / panic (1) > success (0). Config validation failures at launch are exit 2, with the diagnostic printed once on stderr and no summary.
 
-### Native sandbox ceiling (ADR-0001 contract)
+#### Native sandbox ceiling (ADR-0001 contract)
 
 Always-on native OS isolation — **not Docker** (avoids daemon requirement, NAT latency distortion, and `cargo install rustress` friction). CL-17 names the flags; this table is their contract.
 
@@ -65,21 +82,64 @@ Always-on native OS isolation — **not Docker** (avoids daemon requirement, NAT
 | Breach handling | Supervisor forwards SIGINT/SIGTERM, waits, restores terminal, prints actionable stderr message naming the ceiling hit, marks partial export invalid, and exits `1`. |
 | Library path | Watchdog samples RSS at stats cadence (`/proc/self/statm` Linux, `mach_task_basic_info` macOS), cancels via `CancellationToken`, drains, flags partial summary invalid, and returns normally. |
 
-## Vocabulary
+### Vocabulary
 
 - **Preamble** — the stderr configuration echo printed at headless start.
-- **Measurement invalid** — see metrics spec (`measurement_valid == false`).
+- **Measurement invalid** — see docs/engine/SPEC.md (`measurement_valid == false`).
 
-## Decisions
+### Decisions
 
 - Machine-readable `--json`, env tier, thresholds, TLS flags, repeatable `--stage`, and native OS sandbox ceilings shipped in 0.2.0. `--quiet` headless output remains the baseline scripting surface.
 - Out of scope for 0.2.0: `--type` test-type enum, distributed load generation, Docker-based sandboxing, Windows supervisor parity beyond watchdog + Tokio worker cap.
 
-## Verification
+### Verification
 
 - Binary-seam tests: exit-code matrix (valid, shed, `--rate 0`, conflicts, `-H` malformed, non-TTY TUI), stream separation, wire capture of headers/cookies/body, artifact naming from `--out`.
 - PTY tests for TTY-gated behaviour (ANSI, signal exit).
 
-## Open questions
+### Open questions
 
 - `--command` + `--url` together: command wins silently today; a conflict error is a possible tightening.
+
+## Export contract
+
+Exports turn a run into durable evidence: per-request CSV/JSON from the bounded retention ring, and a summary from authoritative counters. Full text folded from the former export spec; rule IDs EX-* are unchanged.
+
+#### User stories (export)
+
+- **US-E1** As an operator, I want a versioned summary I can gate on, so reports stay parseable across releases.
+- **US-E2** As an analyst, I want CSV columns that carry real values, so downstream tools never ingest placeholders.
+
+#### Summary export
+
+- **EX-1 (MUST)** `_summary.json` carries `schema_version: 1` and authoritative fields: totals (requests, success, failures, bytes), `mean_service_ms`, `avg_queue_wait_ms`, percentiles, `status_codes`, `error_counts`, `dropped_scheduled`, `results_evicted_from_ring` (retained-window size is reported, never used as a total), and `measurement_valid` read from the snapshot.
+- **EX-1a (MUST) [future, not shipped]** `_summary.json` bumps to **`schema_version: 2`** (current shipped schema is v1; latency/`p99.9` fields already ship inside v1):
+  - Explicit, consistent units (`_ms` or `_us`) on every timing field, clearly separating **`_service_`** (target) from **`_latency_`** (end-to-end: `queue_wait + service_time`).
+  - Exposes `min` and `p99.9` alongside `p50`/`p90`/`p95`/`p99`/`max`/`mean`.
+  - Includes run metadata: `url`, `method`, `load_model`, `target`, `duration`, `timestamp`, and `thresholds` evaluation results.
+- **EX-2 (MUST)** Adding summary fields is compatible; renaming or removing is breaking and requires a schema version bump.
+
+#### CSV / JSON export
+
+- **EX-3 (MUST)** CSV columns are: `timeStamp, elapsed, label, responseCode, responseMessage, threadName, success, failureMessage, bytes, Latency`. `elapsed` is service time; `Latency` is scheduled-to-complete latency. Every column carries a real per-row value; no placeholder columns exist. **[future]** CSV v2 column hygiene normalizes casing/units and pairs with the `ExperimentResult.query` → `ExperimentResult.origin` rename (`docs/engine/SPEC.md` CC-17), while `report` continues to accept prior layouts by header name.
+- **EX-4 (MUST)** The `report` subcommand reads CSV columns **by header name** and accepts both the current 10-column layout and the legacy 17-column layout. A missing required column is an error, never a silent misread.
+- **EX-5 (MUST)** Per-request exports draw only from the bounded retention ring (50,000 entries). A longer run exports its most recent window and says so via the eviction count in the summary. Totals never derive from the ring.
+- **EX-6 (MUST)** File naming is `<prefix>_<timestamp>.csv`, `.json`, `_summary.json`, decided by the CLI caller; exporters take explicit paths.
+
+#### Library surface (export-relevant)
+
+- **EX-10 (MUST)** Export functions return `ExportError`; the dummy server start returns `RunnerError`. No export path panics or exits the process.
+
+### Decisions (export)
+
+- Schema versioning on the summary only; the JSON sample export keeps its bare-array round-trip shape. Rejected: wrapping samples in an envelope (breaks existing consumers for no contract gain).
+- Honest columns over compatibility columns: placeholder JMeter-shaped columns were removed rather than filled with invented values; the reader accepts both layouts so old files remain reportable.
+
+### Verification (export)
+
+- Export tests parse real files: schema version and field completeness, CSV header exactness and per-row values, report round-trip agreement (current and legacy layouts).
+
+### Open questions (export)
+
+- Streaming export for very long runs (today: ring window only).
+- Summary schema consumers beyond the bundled `report` subcommand.

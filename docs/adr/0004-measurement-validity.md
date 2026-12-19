@@ -1,5 +1,7 @@
 # ADR-0004 — Measurement validity over apparent success
 
+- **Boundary:** engine. **Spec:** docs/engine/SPEC.md.
+
 - **Status:** Accepted (retroactive record, 2026-12-12).
 - **Context:** A load generator's output is a claim about the target. Three failure modes make plausible-looking false claims: coordinated omission (closed-loop tools under-report latency when the target stalls), generator saturation masquerading as target latency, and totals derived from a sample window.
 

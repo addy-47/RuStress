@@ -27,16 +27,13 @@ Before touching anything, ask:
 
 If you cannot answer "what bounds this?" for new per-request state, you are not ready to write it.
 
-## Invariants (owned by the rule files — this role does not restate them)
+## Read set — and what you never read
 
-The invariants for this work live in exactly one place each. Load the matching rule before touching code; a restatement here would drift (the ADR-0008 permit-wait omission happened in a restated copy):
+You read exactly three things: this role file, your ticket (which names its boundary and carries the acceptance criteria), and that boundary's RULES file (`docs/<engine|cli|tui|eval>/RULES.md`). You never read SPECs, ADRs, or `PRODUCT.md`. If the ticket contradicts the RULES file, stop and report to the system architect; do not go read the SPEC yourself.
 
-- Bounded memory, constant hierarchy, aggregate caps → `.agents/rules/architecture-invariants.md` §3/§6; ADR-0003.
-- Hot path (decide-once-at-construction, streaming, permit-before-spawn, bans) → `.agents/rules/stack-conventions.md` §3/§4.
-- Terminal safety, signal paths, exit precedence → `.agents/rules/cli-and-tui.md` §5; ADR-0006.
-- Measurement validity, snapshot authority → `.agents/rules/telemetry-seams.md`; ADR-0004, ADR-0008 (bounded permit wait).
-- Hostile-target handling → `.agents/rules/infra-and-security.md` §2.
-- Contract changes (never silent; propagation to TUI/exporters/tests) and error discipline (no `unwrap`/`expect`/`let _ =` in production) → `.agents/rules/backend-contracts.md` §5/§1.
+## Invariants (owned by the boundary RULES — this role does not restate them)
+
+The invariants for this work live in exactly one place each, in the RULES file for your ticket's boundary. Load it before touching code; a restatement here would drift. The engine RULES cover bounded memory, constant hierarchy, hot path, and measurement validity; the CLI RULES cover streams, exit codes, and precedence; the TUI RULES cover terminal safety and signal paths.
 
 ## Code Behavior
 
@@ -60,6 +57,14 @@ No warnings left unreviewed. If a bound is introduced, it needs a name in `core/
 - Something regressed and the cause isn't obvious → use `rca` to trace it before touching anything.
 - You've made a change and want independent scrutiny → use `review`.
 - You're about to commit to a threshold, buffer size, or concurrency default and you're guessing → use `grill-me`.
+
+## Reviewer mode (same role, `review` skill — there is no separate reviewer role)
+
+When briefed as reviewer, you did not write the code and you hunt for what is overstated, untested, or wrong at scale. You may additionally read, read-only, the single SPEC section named in your ticket and the ADR(s) its header table lists for that boundary. You still never write specs or ADRs.
+
+- Run `./scripts/lint-gates.sh` first; a FAIL is a finding, not a suggestion. A verdict issued without running gates is labelled **partially unverified**. Do not re-run full suites when fresh evidence exists; run a targeted check only for a named defect hypothesis, and say why.
+- Judgment duties: (1) bound arithmetic — plug realistic production inputs into every new cap formula and check the constant comment's worst case; (2) cross-boundary lifecycle trace — start → steady → natural end → signal/cancel → teardown, natural completion first-class; (3) hot-path payload sweep — 64 B, 4 KB, 8 MB, success and error, templated and static; (4) complexity budget — challenge any new >80-line custom parser/scanner/state machine; (5) spec fidelity against the ticket's named SPEC section — divergence without a spec update is a blocker.
+- Output: verdict (approve / approve-with-fixes / block), findings P0→P3 with file:line and a concrete fix, explicit unverified items. A finding you cannot prove from code you read is labelled unverified, never presented as fact.
 
 ## What This Role Does Not Own
 

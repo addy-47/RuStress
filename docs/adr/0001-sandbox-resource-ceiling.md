@@ -1,6 +1,8 @@
 # ADR-0001 — Resource ceiling: native OS-enforced sandbox on a child worker
 
-- **Status:** Accepted (2026-12-12, owner decision; amended 2026-12-12 and 2026-12-19). Implementation: 0.1.5–0.1.9 → 0.2.0; contract in `docs/specs/cli-spec.md` ("Native sandbox ceiling" section; folded from `cli-and-sandbox-spec.md` 2026-12-19).
+- **Boundary:** cli. **Spec:** docs/cli/SPEC.md.
+
+- **Status:** Accepted (2026-12-12, owner decision; amended 2026-12-12 and 2026-12-19). Implementation: 0.1.5–0.1.9 → 0.2.0; contract in `docs/cli/SPEC.md` ("Native sandbox ceiling" section; folded from the former sandbox spec 2026-12-19).
 - **Context:** RuStress bounds *planned* work (concurrency semaphore, pool caps, ring, capture caps), but nothing enforces a hard ceiling at runtime. Peak RSS is a clean linear function of `--max-concurrency` × per-connection read buffer (≈750 KB/in-flight on 8 MB bodies; 1000 in-flight ≈ 750 MB measured). A misconfigured or hostile run can still pressure the host.
 
 ## Decision
@@ -26,7 +28,7 @@ Enforce ceilings with **always-on native OS limits** applied to a **child worker
 
 ## Why not pure in-process `rlimit`
 
-- `rlimit` inside the terminal-owning process turns memory pressure into allocation failure → Rust abort → `Drop` skipped → terminal left in raw mode. That violates the P0 terminal invariant (`cli-and-tui.md` §5).
+- `rlimit` inside the terminal-owning process turns memory pressure into allocation failure → Rust abort → `Drop` skipped → terminal left in raw mode. That violates the P0 terminal invariant (`docs/tui/RULES.md` §5).
 - A killed process writes no summary: the operator gets a corpse, not a measurement-invalid verdict.
 
 ## Consequences
@@ -38,4 +40,4 @@ Enforce ceilings with **always-on native OS limits** applied to a **child worker
 ## Amendment (2026-12-19, doc-hardening retro)
 
 - **Correction:** Decision §5 names `/proc/self/statm`; shipped code samples `VmRSS` from `/proc/self/status` (`src/runner/engine.rs`). The shipped source wins; this note corrects the record.
-- **Terminal-safety enforcement:** `TerminalGuard` must stay in the parent supervisor process, never in the sandboxed child. Known 0.2.0 gap: `run_tui` executes inside the worker, so a cgroup SIGKILL skips `Drop` and leaves the terminal in raw mode (watchdog path restores correctly). Closing this (supervisor-owned tty or supervisor-side restore on child kill) is required 0.3.0 work with a PTY SIGKILL test (`testing-governance.md` §7); until then this ADR's terminal-safety consequence "(+) terminal safety preserved under kill" holds only for the watchdog path, not cgroup kills.
+- **Terminal-safety enforcement:** `TerminalGuard` must stay in the parent supervisor process, never in the sandboxed child. Known 0.2.0 gap: `run_tui` executes inside the worker, so a cgroup SIGKILL skips `Drop` and leaves the terminal in raw mode (watchdog path restores correctly). Closing this (supervisor-owned tty or supervisor-side restore on child kill) is required 0.3.0 work with a PTY SIGKILL test (`docs/eval/RULES.md`); until then this ADR's terminal-safety consequence "(+) terminal safety preserved under kill" holds only for the watchdog path, not cgroup kills.
