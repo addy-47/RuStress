@@ -8,49 +8,54 @@ RuStress is an austere platform-engineer load-testing tool. It measures targets 
 
 - **Copy tone:** terse, factual, engineering vocabulary. No slang, no playful labels (no "Toaster" style copy).
 - **Glyphs:** pure Unicode and ASCII only. Zero emojis. Zero Nerd Font assumptions.
-- **Branding:** header wordmark renders `ru` (muted `subtle`) + `STRESS` (primary ember) inside a subtle dual-tone frame.
-- **Known code fix (0.1.5+):** `src/tui/banner.rs` block art must spell `RUSTRESS` cleanly (note existing typo audit item).
+- **Branding:** header wordmark renders `Ru` (bold `primary` ember) + `S` (bold `secondary` cyan) + `tress` (muted `secondary` cyan / `text`), matching `README.md`.
+- **Banner:** `src/tui/banner.rs` block art spells `RUSTRESS` cleanly (66 columns).
 
 ## Built-in Themes
 
 | Theme | Background | Surface strategy | Purpose |
 |---|---|---|---|
-| `rustress` (default) | Opaque dark slate `#0E1116` | Opaque surfaces (`surface`, `highlight`) | Consistent readability on any terminal |
-| `rustress-light` | Opaque light `#F6F8FA` | Opaque surfaces (`surface`, `highlight`) | Light-room readability (no `Color::Reset`) |
+| `rustress` (default) | Opaque charcoal gray `#1C1C1B` | Opaque surfaces (`surface`, `highlight`) | Consistent readability (Claude Code dark style) |
+| `rustress-light` | Opaque warm cream `#F5F2EB` | Opaque surfaces (`surface`, `highlight`) | Light-room readability (Claude Code light style) |
+| `one-dark` | Opaque dark | Opaque surfaces | Classic One Dark palette |
+| `monokai` | Opaque dark | Opaque surfaces | Classic Monokai palette |
+| `everforest` | Opaque dark | Opaque surfaces | Everforest Dark palette |
+| `tokyo-night` | Opaque dark | Opaque surfaces | Tokyo Night palette |
+| `nord` | Opaque dark | Opaque surfaces | Nord palette |
+| `dracula` | Opaque dark | Opaque surfaces | Dracula palette |
+| `catppuccin` | Opaque dark | Opaque surfaces | Catppuccin Mocha palette |
 | `terminal` | Transparent (`Color::Reset`) | Inherits ANSI 0–15 palette | Users who want their own terminal colors |
 | `mono` | All `Color::Reset` | `Modifier::BOLD` / `Modifier::REVERSED` only | `NO_COLOR` and strict monochrome terminals |
 
-## Dark Default (`rustress`) Tokens
+## Dark Default (`rustress`) Tokens — Charcoal Gray
 
 All foreground and `on_accent` pairings are checked against **WCAG AA >= 4.5:1**.
 
-| Token | Hex | Role | Contrast check |
-|---|---|---|---|
-| `bg` | `#0E1116` | Canvas background | — |
-| `surface` | `#161B22` | Card / panel / dialog background | — |
-| `highlight` | `#1C232D` | Selected row / active input background | — |
-| `border` | `#2A3542` | Quiet structural frame | — |
-| `text` | `#DCE1EB` | Primary foreground | 14.42:1 on `bg`, 13.19:1 on `surface` |
-| `subtle` | `#7A869A` | Secondary labels / muted `ru` | 5.14:1 on `bg`, 4.70:1 on `surface` (4.30:1 on `highlight` — use `text` or `#8390A5` on `highlight`) |
-| `primary` (ember) | `#F05A28` | Action, focus, `STRESS`, primary series | 5.58:1 on `bg`, 5.11:1 on `surface`, 4.67:1 on `highlight` |
-| `secondary` (teal) | `#00CBBD` | Live data, success state | 9.26:1 on `bg`, 8.47:1 on `surface` |
-| `warn` (amber) | `#E8A33D` | Warning, draining, degraded state | 8.77:1 on `bg`, 8.02:1 on `surface` |
-| `error` (red) | `#EC5A5F` (AA-safe variant of `#E5484D`) | Error, failure, INVALID badge | 5.58:1 on `bg`, 5.10:1 on `surface`, 4.67:1 on `highlight` |
-| `on_accent` | `#0E1116` | Text on filled accent/status chips | 5.58:1 on `primary`, 9.26:1 on `secondary`, 8.77:1 on `warn`, 5.58:1 on `error` |
+| Token | Hex | Role |
+|---|---|---|
+| `bg` | `#1C1C1B` | Opaque charcoal gray canvas background |
+| `surface` | `#262624` | Opaque card / panel / dialog background |
+| `highlight` | `#30302E` | Selected row / active input background |
+| `border` | `#42423E` | Quiet structural frame |
+| `text` | `#EBE9E4` | Primary foreground |
+| `subtle` | `#9A9892` | Secondary labels, axis ticks |
+| `primary` (ember) | `#F8723E` | Brand `Ru`, action, focus, primary series |
+| `secondary` (cyan) | `#00CBBD` | Brand `Stress`, live data, success state |
+| `warn` (amber) | `#E8A33D` | Warning, draining, degraded state |
+| `error` (red) | `#F57478` | Error, failure, INVALID badge |
+| `on_accent` | `#1C1C1B` | High-contrast dark ink on filled accent chips |
 
-Note: `#E5484D` gives 4.83:1 on `bg` and 4.42:1 on `surface` (just under 4.5:1); `src/tui/theme.rs` uses `#EC5A5F` so every surface passes WCAG AA strictly. Dark text (`#0E1116`) on bright ember, teal, amber, and red is mandatory for filled chips — never white text on bright accents.
+## Light (`rustress-light`) Tokens — Warm Cream
 
-## Light (`rustress-light`) Tokens
+Opaque warm cream palette with zero `Color::Reset` tokens. Every pairing passes WCAG AA >= 4.5:1.
 
-Opaque light palette with zero `Color::Reset` tokens. Every pairing passes WCAG AA >= 5.1:1.
-
-| Token | Hex | Role | Contrast check |
-|---|---|---|---|
-| `bg` | `#F6F8FA` | Canvas background | — |
-| `surface` | `#FFFFFF` | Card / panel / dialog background | — |
-| `highlight` | `#EAEFF5` | Selected row / active input background | — |
-| `border` | `#CBD5E1` | Quiet structural frame | — |
-| `text` | `#171C24` | Primary foreground | 16.06:1 on `bg`, 17.10:1 on `surface` |
+| Token | Hex | Role |
+|---|---|---|
+| `bg` | `#F5F2EB` | Opaque warm cream canvas background |
+| `surface` | `#ECE7DD` | Opaque card / panel / dialog background |
+| `highlight` | `#E1DACF` | Selected row / active input background |
+| `border` | `#C4BCAE` | Quiet structural frame |
+| `text` | `#1F1E1C` | Primary foreground |
 | `subtle` | `#546174` | Secondary labels / muted `ru` | 5.91:1 on `bg`, 6.29:1 on `surface`, 5.44:1 on `highlight` |
 | `primary` (ember) | `#B23A12` | Action, focus, `STRESS` | 5.62:1 on `bg`, 5.99:1 on `surface`, 5.18:1 on `highlight` |
 | `secondary` (teal) | `#00695F` | Live data, success state | 6.19:1 on `bg`, 6.59:1 on `surface`, 5.70:1 on `highlight` |

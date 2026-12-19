@@ -10,6 +10,20 @@ pub enum ThemeName {
     Rustress,
     /// Darkened ember/teal sibling for light terminal backgrounds.
     RustressLight,
+    /// One Dark inspired opaque dark palette.
+    OneDark,
+    /// Monokai inspired opaque dark palette.
+    Monokai,
+    /// Everforest Dark inspired opaque dark palette.
+    Everforest,
+    /// Tokyo Night inspired opaque dark palette.
+    TokyoNight,
+    /// Nord inspired opaque dark palette.
+    Nord,
+    /// Dracula inspired opaque dark palette.
+    Dracula,
+    /// Catppuccin Mocha inspired opaque dark palette.
+    Catppuccin,
     /// ANSI 0–15 semantic mapping following the user's own palette.
     Terminal,
     /// `NO_COLOR`: every field resets; emphasis is bold/reverse only.
@@ -22,6 +36,13 @@ impl ThemeName {
         match self {
             ThemeName::Rustress => "rustress",
             ThemeName::RustressLight => "rustress-light",
+            ThemeName::OneDark => "one-dark",
+            ThemeName::Monokai => "monokai",
+            ThemeName::Everforest => "everforest",
+            ThemeName::TokyoNight => "tokyo-night",
+            ThemeName::Nord => "nord",
+            ThemeName::Dracula => "dracula",
+            ThemeName::Catppuccin => "catppuccin",
             ThemeName::Terminal => "terminal",
             ThemeName::Mono => "mono",
         }
@@ -37,6 +58,26 @@ impl ThemeName {
             || normalized.eq_ignore_ascii_case("light")
         {
             Some(ThemeName::RustressLight)
+        } else if normalized.eq_ignore_ascii_case("one-dark")
+            || normalized.eq_ignore_ascii_case("onedark")
+        {
+            Some(ThemeName::OneDark)
+        } else if normalized.eq_ignore_ascii_case("monokai") {
+            Some(ThemeName::Monokai)
+        } else if normalized.eq_ignore_ascii_case("everforest") {
+            Some(ThemeName::Everforest)
+        } else if normalized.eq_ignore_ascii_case("tokyo-night")
+            || normalized.eq_ignore_ascii_case("tokyonight")
+        {
+            Some(ThemeName::TokyoNight)
+        } else if normalized.eq_ignore_ascii_case("nord") {
+            Some(ThemeName::Nord)
+        } else if normalized.eq_ignore_ascii_case("dracula") {
+            Some(ThemeName::Dracula)
+        } else if normalized.eq_ignore_ascii_case("catppuccin")
+            || normalized.eq_ignore_ascii_case("catppuccin-mocha")
+        {
+            Some(ThemeName::Catppuccin)
         } else if normalized.eq_ignore_ascii_case("terminal") {
             Some(ThemeName::Terminal)
         } else if normalized.eq_ignore_ascii_case("mono") {
@@ -47,13 +88,25 @@ impl ThemeName {
     }
 
     /// Every builtin, in picker order.
-    pub const fn builtins() -> [Self; 4] {
+    pub const fn builtins() -> [Self; 11] {
         [
             ThemeName::Rustress,
             ThemeName::RustressLight,
+            ThemeName::OneDark,
+            ThemeName::Monokai,
+            ThemeName::Everforest,
+            ThemeName::TokyoNight,
+            ThemeName::Nord,
+            ThemeName::Dracula,
+            ThemeName::Catppuccin,
             ThemeName::Terminal,
             ThemeName::Mono,
         ]
+    }
+
+    /// Alias for [`Self::builtins`].
+    pub const fn all() -> [Self; 11] {
+        Self::builtins()
     }
 }
 
@@ -83,9 +136,16 @@ impl ThemeKind {
     pub fn from_name(name: ThemeName) -> Self {
         match name {
             ThemeName::Mono => ThemeKind::Mono,
-            ThemeName::Rustress => ThemeKind::Dark,
             ThemeName::RustressLight => ThemeKind::Light,
             ThemeName::Terminal => ThemeKind::Terminal,
+            ThemeName::Rustress
+            | ThemeName::OneDark
+            | ThemeName::Monokai
+            | ThemeName::Everforest
+            | ThemeName::TokyoNight
+            | ThemeName::Nord
+            | ThemeName::Dracula
+            | ThemeName::Catppuccin => ThemeKind::Dark,
         }
     }
 }
@@ -113,47 +173,47 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// DESIGN.md `rustress`: opaque dark slate `#0E1116`, ember `#F05A28`, teal `#00CBBD`.
+    /// `rustress`: warm charcoal gray `#1C1C1B`, ember `#F8723E`, cyan `#00CBBD`.
     pub fn rustress() -> Self {
         Self {
             name: ThemeName::Rustress,
-            primary: Color::Rgb(240, 90, 40),
+            primary: Color::Rgb(248, 114, 62),
             secondary: Color::Rgb(0, 203, 189),
             success: Color::Rgb(0, 203, 189),
             warning: Color::Rgb(232, 163, 61),
-            error: Color::Rgb(236, 90, 95),
-            text: Color::Rgb(220, 225, 235),
-            subtle: Color::Rgb(122, 134, 154),
-            border: Color::Rgb(42, 53, 66),
-            bg: Color::Rgb(14, 17, 22),
-            surface: Color::Rgb(22, 27, 34),
-            highlight: Color::Rgb(28, 35, 45),
-            focused_border: Color::Rgb(240, 90, 40),
+            error: Color::Rgb(245, 116, 120),
+            text: Color::Rgb(235, 233, 228),
+            subtle: Color::Rgb(154, 152, 146),
+            border: Color::Rgb(66, 66, 62),
+            bg: Color::Rgb(28, 28, 27),
+            surface: Color::Rgb(38, 38, 36),
+            highlight: Color::Rgb(48, 48, 46),
+            focused_border: Color::Rgb(248, 114, 62),
             progress_bar: Color::Rgb(0, 203, 189),
             sparkline: Color::Rgb(0, 203, 189),
-            on_accent: Color::Rgb(14, 17, 22),
+            on_accent: Color::Rgb(28, 28, 27),
         }
     }
 
-    /// DESIGN.md `rustress-light`: opaque light `#F6F8FA`, ember `#B23A12`, teal `#00695F`.
+    /// `rustress-light`: warm cream `#F5F2EB`, ember `#A6340E`, teal `#005F56`.
     pub fn rustress_light() -> Self {
         Self {
             name: ThemeName::RustressLight,
-            primary: Color::Rgb(178, 58, 18),
-            secondary: Color::Rgb(0, 105, 95),
-            success: Color::Rgb(0, 105, 95),
-            warning: Color::Rgb(138, 83, 0),
-            error: Color::Rgb(185, 28, 44),
-            text: Color::Rgb(23, 28, 36),
-            subtle: Color::Rgb(84, 97, 116),
-            border: Color::Rgb(203, 213, 225),
-            bg: Color::Rgb(246, 248, 250),
-            surface: Color::Rgb(255, 255, 255),
-            highlight: Color::Rgb(234, 239, 245),
-            focused_border: Color::Rgb(178, 58, 18),
-            progress_bar: Color::Rgb(0, 105, 95),
-            sparkline: Color::Rgb(0, 105, 95),
-            on_accent: Color::Rgb(255, 255, 255),
+            primary: Color::Rgb(166, 52, 14),
+            secondary: Color::Rgb(0, 95, 86),
+            success: Color::Rgb(0, 95, 86),
+            warning: Color::Rgb(122, 72, 0),
+            error: Color::Rgb(168, 24, 38),
+            text: Color::Rgb(31, 30, 28),
+            subtle: Color::Rgb(84, 80, 72),
+            border: Color::Rgb(196, 188, 174),
+            bg: Color::Rgb(245, 242, 235),
+            surface: Color::Rgb(236, 231, 221),
+            highlight: Color::Rgb(225, 218, 207),
+            focused_border: Color::Rgb(166, 52, 14),
+            progress_bar: Color::Rgb(0, 95, 86),
+            sparkline: Color::Rgb(0, 95, 86),
+            on_accent: Color::Rgb(245, 242, 235),
         }
     }
 
@@ -201,6 +261,160 @@ impl Theme {
         }
     }
 
+    /// One Dark opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn one_dark() -> Self {
+        Self {
+            name: ThemeName::OneDark,
+            primary: Color::Rgb(97, 175, 239),
+            secondary: Color::Rgb(86, 182, 194),
+            success: Color::Rgb(152, 195, 121),
+            warning: Color::Rgb(229, 192, 123),
+            error: Color::Rgb(242, 134, 142),
+            text: Color::Rgb(200, 206, 218),
+            subtle: Color::Rgb(140, 149, 166),
+            border: Color::Rgb(62, 68, 81),
+            bg: Color::Rgb(30, 34, 42),
+            surface: Color::Rgb(40, 44, 52),
+            highlight: Color::Rgb(50, 56, 66),
+            focused_border: Color::Rgb(97, 175, 239),
+            progress_bar: Color::Rgb(86, 182, 194),
+            sparkline: Color::Rgb(86, 182, 194),
+            on_accent: Color::Rgb(24, 27, 33),
+        }
+    }
+
+    /// Monokai opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn monokai() -> Self {
+        Self {
+            name: ThemeName::Monokai,
+            primary: Color::Rgb(253, 151, 31),
+            secondary: Color::Rgb(102, 217, 239),
+            success: Color::Rgb(166, 226, 46),
+            warning: Color::Rgb(230, 219, 116),
+            error: Color::Rgb(255, 118, 156),
+            text: Color::Rgb(248, 248, 242),
+            subtle: Color::Rgb(148, 145, 130),
+            border: Color::Rgb(73, 72, 62),
+            bg: Color::Rgb(30, 31, 28),
+            surface: Color::Rgb(39, 40, 34),
+            highlight: Color::Rgb(52, 53, 46),
+            focused_border: Color::Rgb(253, 151, 31),
+            progress_bar: Color::Rgb(102, 217, 239),
+            sparkline: Color::Rgb(102, 217, 239),
+            on_accent: Color::Rgb(24, 25, 22),
+        }
+    }
+
+    /// Everforest Dark opaque theme (WCAG AA >= 4.5:1).
+    pub fn everforest() -> Self {
+        Self {
+            name: ThemeName::Everforest,
+            primary: Color::Rgb(230, 152, 117),
+            secondary: Color::Rgb(131, 192, 146),
+            success: Color::Rgb(167, 192, 128),
+            warning: Color::Rgb(219, 188, 127),
+            error: Color::Rgb(242, 146, 148),
+            text: Color::Rgb(211, 198, 170),
+            subtle: Color::Rgb(148, 163, 152),
+            border: Color::Rgb(71, 82, 88),
+            bg: Color::Rgb(35, 42, 46),
+            surface: Color::Rgb(45, 53, 59),
+            highlight: Color::Rgb(52, 63, 68),
+            focused_border: Color::Rgb(230, 152, 117),
+            progress_bar: Color::Rgb(131, 192, 146),
+            sparkline: Color::Rgb(131, 192, 146),
+            on_accent: Color::Rgb(25, 30, 33),
+        }
+    }
+
+    /// Tokyo Night opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn tokyo_night() -> Self {
+        Self {
+            name: ThemeName::TokyoNight,
+            primary: Color::Rgb(122, 162, 247),
+            secondary: Color::Rgb(125, 207, 255),
+            success: Color::Rgb(158, 206, 106),
+            warning: Color::Rgb(224, 175, 104),
+            error: Color::Rgb(247, 118, 142),
+            text: Color::Rgb(192, 202, 245),
+            subtle: Color::Rgb(128, 140, 184),
+            border: Color::Rgb(59, 66, 97),
+            bg: Color::Rgb(22, 22, 30),
+            surface: Color::Rgb(26, 27, 38),
+            highlight: Color::Rgb(36, 40, 59),
+            focused_border: Color::Rgb(122, 162, 247),
+            progress_bar: Color::Rgb(125, 207, 255),
+            sparkline: Color::Rgb(125, 207, 255),
+            on_accent: Color::Rgb(18, 19, 27),
+        }
+    }
+
+    /// Nord opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn nord() -> Self {
+        Self {
+            name: ThemeName::Nord,
+            primary: Color::Rgb(136, 192, 208),
+            secondary: Color::Rgb(143, 188, 187),
+            success: Color::Rgb(163, 190, 140),
+            warning: Color::Rgb(235, 203, 139),
+            error: Color::Rgb(242, 152, 158),
+            text: Color::Rgb(229, 233, 240),
+            subtle: Color::Rgb(148, 162, 184),
+            border: Color::Rgb(76, 86, 106),
+            bg: Color::Rgb(36, 41, 51),
+            surface: Color::Rgb(46, 52, 64),
+            highlight: Color::Rgb(59, 66, 82),
+            focused_border: Color::Rgb(136, 192, 208),
+            progress_bar: Color::Rgb(143, 188, 187),
+            sparkline: Color::Rgb(143, 188, 187),
+            on_accent: Color::Rgb(26, 30, 38),
+        }
+    }
+
+    /// Dracula opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn dracula() -> Self {
+        Self {
+            name: ThemeName::Dracula,
+            primary: Color::Rgb(189, 147, 249),
+            secondary: Color::Rgb(139, 233, 253),
+            success: Color::Rgb(80, 250, 123),
+            warning: Color::Rgb(241, 250, 140),
+            error: Color::Rgb(255, 128, 138),
+            text: Color::Rgb(248, 248, 242),
+            subtle: Color::Rgb(146, 158, 196),
+            border: Color::Rgb(68, 71, 90),
+            bg: Color::Rgb(33, 34, 44),
+            surface: Color::Rgb(40, 42, 54),
+            highlight: Color::Rgb(52, 55, 70),
+            focused_border: Color::Rgb(189, 147, 249),
+            progress_bar: Color::Rgb(139, 233, 253),
+            sparkline: Color::Rgb(139, 233, 253),
+            on_accent: Color::Rgb(26, 27, 36),
+        }
+    }
+
+    /// Catppuccin Mocha opaque dark theme (WCAG AA >= 4.5:1).
+    pub fn catppuccin() -> Self {
+        Self {
+            name: ThemeName::Catppuccin,
+            primary: Color::Rgb(250, 179, 135),
+            secondary: Color::Rgb(148, 226, 213),
+            success: Color::Rgb(166, 227, 161),
+            warning: Color::Rgb(249, 226, 175),
+            error: Color::Rgb(243, 139, 168),
+            text: Color::Rgb(205, 214, 244),
+            subtle: Color::Rgb(147, 153, 178),
+            border: Color::Rgb(69, 71, 90),
+            bg: Color::Rgb(24, 24, 37),
+            surface: Color::Rgb(30, 30, 46),
+            highlight: Color::Rgb(49, 50, 68),
+            focused_border: Color::Rgb(250, 179, 135),
+            progress_bar: Color::Rgb(148, 226, 213),
+            sparkline: Color::Rgb(148, 226, 213),
+            on_accent: Color::Rgb(17, 17, 27),
+        }
+    }
+
     /// Legacy alias: the dark builtin is `rustress`.
     pub fn dark() -> Self {
         Self::rustress()
@@ -215,6 +429,13 @@ impl Theme {
         match name {
             ThemeName::Rustress => Self::rustress(),
             ThemeName::RustressLight => Self::rustress_light(),
+            ThemeName::OneDark => Self::one_dark(),
+            ThemeName::Monokai => Self::monokai(),
+            ThemeName::Everforest => Self::everforest(),
+            ThemeName::TokyoNight => Self::tokyo_night(),
+            ThemeName::Nord => Self::nord(),
+            ThemeName::Dracula => Self::dracula(),
+            ThemeName::Catppuccin => Self::catppuccin(),
             ThemeName::Terminal => Self::terminal_theme(),
             ThemeName::Mono => Self::monochrome(),
         }
@@ -727,33 +948,33 @@ mod tests {
     #[test]
     fn rustress_tokens_match_design_md() {
         let theme = Theme::rustress();
-        assert_eq!(Theme::rgb_triplet(theme.bg), Some((14, 17, 22)));
-        assert_eq!(Theme::rgb_triplet(theme.surface), Some((22, 27, 34)));
-        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((28, 35, 45)));
-        assert_eq!(Theme::rgb_triplet(theme.border), Some((42, 53, 66)));
-        assert_eq!(Theme::rgb_triplet(theme.text), Some((220, 225, 235)));
-        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((122, 134, 154)));
-        assert_eq!(Theme::rgb_triplet(theme.primary), Some((240, 90, 40)));
+        assert_eq!(Theme::rgb_triplet(theme.bg), Some((28, 28, 27)));
+        assert_eq!(Theme::rgb_triplet(theme.surface), Some((38, 38, 36)));
+        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((48, 48, 46)));
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((66, 66, 62)));
+        assert_eq!(Theme::rgb_triplet(theme.text), Some((235, 233, 228)));
+        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((154, 152, 146)));
+        assert_eq!(Theme::rgb_triplet(theme.primary), Some((248, 114, 62)));
         assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 203, 189)));
         assert_eq!(Theme::rgb_triplet(theme.warning), Some((232, 163, 61)));
-        assert_eq!(Theme::rgb_triplet(theme.error), Some((236, 90, 95)));
-        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((14, 17, 22)));
+        assert_eq!(Theme::rgb_triplet(theme.error), Some((245, 116, 120)));
+        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((28, 28, 27)));
     }
 
     #[test]
     fn light_palette_keeps_a_dark_border_on_a_light_bg() {
         let theme = Theme::rustress_light();
-        assert_eq!(Theme::rgb_triplet(theme.bg), Some((246, 248, 250)));
-        assert_eq!(Theme::rgb_triplet(theme.surface), Some((255, 255, 255)));
-        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((234, 239, 245)));
-        assert_eq!(Theme::rgb_triplet(theme.border), Some((203, 213, 225)));
-        assert_eq!(Theme::rgb_triplet(theme.text), Some((23, 28, 36)));
-        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((84, 97, 116)));
-        assert_eq!(Theme::rgb_triplet(theme.primary), Some((178, 58, 18)));
-        assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 105, 95)));
-        assert_eq!(Theme::rgb_triplet(theme.warning), Some((138, 83, 0)));
-        assert_eq!(Theme::rgb_triplet(theme.error), Some((185, 28, 44)));
-        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((255, 255, 255)));
+        assert_eq!(Theme::rgb_triplet(theme.bg), Some((245, 242, 235)));
+        assert_eq!(Theme::rgb_triplet(theme.surface), Some((236, 231, 221)));
+        assert_eq!(Theme::rgb_triplet(theme.highlight), Some((225, 218, 207)));
+        assert_eq!(Theme::rgb_triplet(theme.border), Some((196, 188, 174)));
+        assert_eq!(Theme::rgb_triplet(theme.text), Some((31, 30, 28)));
+        assert_eq!(Theme::rgb_triplet(theme.subtle), Some((84, 80, 72)));
+        assert_eq!(Theme::rgb_triplet(theme.primary), Some((166, 52, 14)));
+        assert_eq!(Theme::rgb_triplet(theme.secondary), Some((0, 95, 86)));
+        assert_eq!(Theme::rgb_triplet(theme.warning), Some((122, 72, 0)));
+        assert_eq!(Theme::rgb_triplet(theme.error), Some((168, 24, 38)));
+        assert_eq!(Theme::rgb_triplet(theme.on_accent), Some((245, 242, 235)));
     }
 
     fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
@@ -777,10 +998,12 @@ mod tests {
 
     #[test]
     fn wcag_aa_contrast_for_rustress_and_light() {
-        for (name, theme) in [
-            ("rustress", Theme::rustress()),
-            ("rustress-light", Theme::rustress_light()),
-        ] {
+        for name_enum in ThemeName::all() {
+            if matches!(name_enum, ThemeName::Terminal | ThemeName::Mono) {
+                continue;
+            }
+            let name = name_enum.as_str();
+            let theme = Theme::from_name(name_enum);
             let bg = Theme::rgb_triplet(theme.bg).expect("opaque bg");
             let surface = Theme::rgb_triplet(theme.surface).expect("opaque surface");
             let highlight = Theme::rgb_triplet(theme.highlight).expect("opaque highlight");
@@ -827,6 +1050,14 @@ mod tests {
                     "{name}: on_accent on {chip_name} contrast {r:.2} < 4.5"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn all_named_themes_parse_and_round_trip() {
+        assert_eq!(ThemeName::all().len(), 11);
+        for name in ThemeName::all() {
+            assert_eq!(ThemeName::parse(name.as_str()), Some(name));
         }
     }
 

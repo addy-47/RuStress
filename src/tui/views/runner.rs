@@ -727,7 +727,14 @@ impl RunnerView {
             return;
         }
 
-        let info_h = if area.height >= 22 { 4 } else { 3 };
+        let spacious = area.height >= 22;
+        let info_h = if spacious { 4 } else { 3 };
+        let panel_pad = if spacious {
+            ratatui::widgets::Padding::new(2, 2, 1, 1)
+        } else {
+            ratatui::widgets::Padding::horizontal(1)
+        };
+        let field_gap: u16 = if spacious { 1 } else { 0 };
         let main_chunks =
             vertical_chunks(area, vec![Constraint::Min(12), Constraint::Length(info_h)]);
         let cols = horizontal_chunks(
@@ -743,28 +750,31 @@ impl RunnerView {
         self.method_rects.clear();
 
         // ── Left Column: REQUEST SPEC + LOAD MODEL ──
-        let left_rows = vertical_chunks(cols[0], vec![Constraint::Min(8), Constraint::Length(5)]);
+        let lm_h = if spacious { 7 } else { 5 };
+        let left_rows =
+            vertical_chunks(cols[0], vec![Constraint::Min(8), Constraint::Length(lm_h)]);
 
         let req_block = Block::default()
             .title(Span::styled(" REQUEST SPEC ", theme.title_style()))
             .borders(Borders::ALL)
             .border_style(theme.border_style())
             .style(surface_style)
-            .padding(ratatui::widgets::Padding::horizontal(1));
+            .padding(panel_pad);
         let req_inner = req_block.inner(left_rows[0]);
         frame.render_widget(req_block, left_rows[0]);
 
-        let body_h = req_inner.height.saturating_sub(5).clamp(2, 4);
+        // Rows above Body: URL (1) + gap + Method (1) + gap + Headers (1) + gap.
+        let rows_above_body = 3 + 3 * field_gap;
+        let body_h = req_inner.height.saturating_sub(rows_above_body).max(2);
         let mut cur_y = req_inner.y;
 
-        // URL row
+        // URL row (full inner width)
         let url_focused = focused_kind == FormField::Url;
         let url_err = self.errors.contains_key(&FormField::Url);
         let url_prefix = 11usize;
-        let (url_txt, url_cursor, url_scroll) = self.clipped_value(
-            FormField::Url,
-            (req_inner.width as usize).saturating_sub(url_prefix),
-        );
+        let url_field_w = (req_inner.width as usize).saturating_sub(url_prefix);
+        let (url_txt, url_cursor, url_scroll) = self.clipped_value(FormField::Url, url_field_w);
+        let url_pad_w = url_field_w.saturating_sub(2).max(1);
         let url_val_style = if url_focused {
             if url_err {
                 theme.invalid_badge_style()
@@ -796,7 +806,7 @@ impl RunnerView {
                         theme.subtle_style()
                     },
                 ),
-                Span::styled(format!(" {url_txt} "), url_val_style),
+                Span::styled(format!(" {url_txt:<url_pad_w$} "), url_val_style),
             ]))
             .style(surface_style),
             url_rect,
@@ -807,7 +817,7 @@ impl RunnerView {
             let max_col = url_rect.width.saturating_sub(13);
             frame.set_cursor_position((url_rect.x + 12 + col.min(max_col), url_rect.y));
         }
-        cur_y += 2;
+        cur_y += 1 + field_gap;
 
         // Method pill selector row
         let method_focused = focused_kind == FormField::Method;
@@ -862,14 +872,13 @@ impl RunnerView {
             method_rect,
         );
         self.field_rects.push((FormField::Method, method_rect));
-        cur_y += 2;
+        cur_y += 1 + field_gap;
 
-        // Headers row
+        // Headers row (full inner width)
         let hdr_focused = focused_kind == FormField::Headers;
-        let (hdr_txt, hdr_cursor, hdr_scroll) = self.clipped_value(
-            FormField::Headers,
-            (req_inner.width as usize).saturating_sub(11),
-        );
+        let hdr_field_w = (req_inner.width as usize).saturating_sub(11);
+        let (hdr_txt, hdr_cursor, hdr_scroll) = self.clipped_value(FormField::Headers, hdr_field_w);
+        let hdr_pad_w = hdr_field_w.saturating_sub(2).max(1);
         let hdr_rect = Rect {
             x: req_inner.x,
             y: cur_y,
@@ -891,7 +900,7 @@ impl RunnerView {
                     },
                 ),
                 Span::styled(
-                    format!(" {hdr_txt} "),
+                    format!(" {hdr_txt:<hdr_pad_w$} "),
                     if hdr_focused {
                         theme.focused_field_style()
                     } else {
@@ -908,7 +917,7 @@ impl RunnerView {
             let max_col = hdr_rect.width.saturating_sub(13);
             frame.set_cursor_position((hdr_rect.x + 12 + col.min(max_col), hdr_rect.y));
         }
-        cur_y += 1;
+        cur_y += 1 + field_gap;
 
         // Body textarea (NO double-nested bordered box — clean surface strip!)
         let body_focused = focused_kind == FormField::Body;
@@ -973,7 +982,7 @@ impl RunnerView {
                 theme.border_style()
             })
             .style(surface_style)
-            .padding(ratatui::widgets::Padding::horizontal(1));
+            .padding(panel_pad);
         let lm_inner = lm_block.inner(left_rows[1]);
         frame.render_widget(lm_block, left_rows[1]);
 
@@ -992,7 +1001,7 @@ impl RunnerView {
                         theme.subtle_style()
                     },
                 ),
-                Span::styled("Fixed arrival rate, ignores latency.", theme.subtle_style()),
+                Span::styled("Fixed rate, ignores latency.", theme.subtle_style()),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -1005,7 +1014,7 @@ impl RunnerView {
                         theme.subtle_style()
                     },
                 ),
-                Span::styled("Fixed concurrent users + think time.", theme.subtle_style()),
+                Span::styled("Fixed users with think time.", theme.subtle_style()),
             ]),
             Line::from(Span::styled(
                 if lm_focused {
@@ -1025,7 +1034,7 @@ impl RunnerView {
             .borders(Borders::ALL)
             .border_style(theme.border_style())
             .style(surface_style)
-            .padding(ratatui::widgets::Padding::horizontal(1));
+            .padding(panel_pad);
         let sched_inner = sched_block.inner(cols[1]);
         frame.render_widget(sched_block, cols[1]);
 
@@ -1093,8 +1102,9 @@ impl RunnerView {
             let is_focused = field == focused_kind;
             let is_err = self.errors.contains_key(&field);
             let label = field.label(&self.load_mode);
-            let (val_txt, val_cursor, val_scroll) =
-                self.clipped_value(field, (sched_inner.width as usize).saturating_sub(18));
+            let num_field_w = (sched_inner.width as usize).saturating_sub(19).clamp(8, 22);
+            let (val_txt, val_cursor, val_scroll) = self.clipped_value(field, num_field_w);
+            let num_pad_w = num_field_w.saturating_sub(2).max(1);
             let f_rect = Rect {
                 x: sched_inner.x,
                 y: sy,
@@ -1126,7 +1136,7 @@ impl RunnerView {
                             theme.subtle_style()
                         },
                     ),
-                    Span::styled(format!(" {val_txt} "), vstyle),
+                    Span::styled(format!(" {val_txt:<num_pad_w$} "), vstyle),
                 ]))
                 .style(surface_style),
                 f_rect,
@@ -1137,14 +1147,14 @@ impl RunnerView {
                 let max_col = f_rect.width.saturating_sub(21);
                 frame.set_cursor_position((f_rect.x + 20 + col.min(max_col), f_rect.y));
             }
-            sy += 1;
+            sy += 1 + u16::from(spacious && sched_inner.height >= 16);
         }
 
-        // Multi-row Unicode block ramp/concurrency chart preview
+        // Responsive multi-row Unicode block ramp/concurrency chart preview
         let chart_avail = (sched_inner.y + sched_inner.height).saturating_sub(sy + 2);
         if chart_avail >= 2 && sched_inner.width >= 16 {
             sy += 1;
-            let chart_h = chart_avail.clamp(2, 5) as usize;
+            let chart_h = chart_avail.max(2) as usize;
             let target_val: u32 = self.inputs[5].1.value().parse().unwrap_or(0);
             let steady: u64 = self.inputs[6].1.value().parse().unwrap_or(0);
             let ramp_up: u64 = self.inputs[7].1.value().parse().unwrap_or(0);
@@ -1192,34 +1202,51 @@ impl RunnerView {
         let ramp_up: u64 = self.inputs[7].1.value().parse().unwrap_or(0);
         let ramp_down: u64 = self.inputs[8].1.value().parse().unwrap_or(0);
 
-        let (title, border_style, status_line) = if let Some(err_msg) = err {
+        let (title, border_style, status_lines) = if let Some(err_msg) = err {
+            let mut lines = vec![Line::from(Span::styled(
+                err_msg.clone(),
+                theme.error_style(),
+            ))];
+            if spacious {
+                lines.push(Line::from(Span::styled(
+                    focused_kind.hint(),
+                    theme.subtle_style(),
+                )));
+            }
             (
                 format!(" ERROR: {} ", focused_kind.label(&self.load_mode)),
                 theme.error_style(),
-                Line::from(vec![
-                    Span::styled(err_msg.clone(), theme.error_style()),
-                    Span::raw("  "),
-                    Span::styled(focused_kind.hint(), theme.subtle_style()),
-                ]),
+                lines,
             )
         } else if !self.errors.is_empty() {
             let first = self.errors.values().next().cloned().unwrap_or_default();
-            (
-                " VALIDATION ERROR ".to_string(),
-                theme.error_style(),
-                Line::from(Span::styled(first, theme.error_style())),
-            )
+            let mut lines = vec![Line::from(Span::styled(first, theme.error_style()))];
+            if spacious {
+                lines.push(Line::from(Span::styled(
+                    focused_kind.hint(),
+                    theme.subtle_style(),
+                )));
+            }
+            (" VALIDATION ERROR ".to_string(), theme.error_style(), lines)
         } else {
             let est =
                 estimate_requests_text(&self.load_mode, target_val, ramp_up, steady, ramp_down);
-            (
-                " INFO / VALIDATION ".to_string(),
-                theme.border_style(),
-                Line::from(vec![
+            let lines = if spacious {
+                vec![
+                    Line::from(Span::styled(est, Style::default().fg(theme.success))),
+                    Line::from(Span::styled(focused_kind.hint(), theme.subtle_style())),
+                ]
+            } else {
+                vec![Line::from(vec![
                     Span::styled(est, Style::default().fg(theme.success)),
                     Span::raw("  |  "),
                     Span::styled(focused_kind.hint(), theme.subtle_style()),
-                ]),
+                ])]
+            };
+            (
+                " INFO / VALIDATION ".to_string(),
+                theme.border_style(),
+                lines,
             )
         };
 
@@ -1232,9 +1259,10 @@ impl RunnerView {
             .title(Span::styled(title, info_title_style))
             .borders(Borders::ALL)
             .border_style(border_style)
+            .padding(ratatui::widgets::Padding::new(2, 2, 0, 0))
             .style(surface_style);
         frame.render_widget(
-            Paragraph::new(status_line)
+            Paragraph::new(status_lines)
                 .style(surface_style)
                 .block(info_block),
             main_chunks[1],

@@ -295,7 +295,7 @@ fn assert_export_triple(dir: &Path, prefix_name: &str, screen: &str) -> serde_js
 /// the URL into the focused first field, Ctrl+R starts the run.
 async fn start_run_from_form(session: &mut PtySession, url: &str) {
     assert!(
-        session.wait_for("ruSTRESS", Duration::from_secs(20)).await,
+        session.wait_for("RuStress", Duration::from_secs(20)).await,
         "the TUI form must render its first frame; screen tail: {}",
         tail(&session.text(), 1200)
     );

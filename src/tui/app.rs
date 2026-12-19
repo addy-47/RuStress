@@ -592,7 +592,7 @@ fn render_header(
         (AppView::Dashboard, "[2] Live Dashboard"),
         (AppView::History, "[3] History"),
     ];
-    // Branding: " ru" (muted) + "STRESS " (ember bold) = 10 cells + "│ " (2).
+    // Branding: " Ru" (ember bold) + "S" (cyan bold) + "tress " (cyan) = 10 cells + "│ " (2).
     let mut tab_rects = Vec::new();
     let mut x = area.x + 12;
     for (i, (view, label)) in tabs.iter().enumerate() {
@@ -613,14 +613,20 @@ fn render_header(
     }
 
     let mut spans: Vec<Span> = vec![
-        Span::styled(" ru", theme.subtle_style()),
         Span::styled(
-            "STRESS ",
+            " Ru",
             Style::default()
                 .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("│ ", Style::default().fg(theme.secondary)),
+        Span::styled(
+            "S",
+            Style::default()
+                .fg(theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("tress ", Style::default().fg(theme.secondary)),
+        Span::styled("│ ", Style::default().fg(theme.border)),
     ];
     for (i, (view, label)) in tabs.iter().enumerate() {
         if i > 0 {

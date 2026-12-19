@@ -71,10 +71,10 @@ Running `rustress` with no URL opens the interactive configurator instead; press
 
 | Model | Flag | Behaviour |
 |---|---|---|
-| Open loop (arrival rate) | `--rate N` | Requests start on a wall-clock schedule regardless of completions. If the generator cannot keep up it drops and counts requests (`dropped_scheduled`) rather than queueing them, and the run is flagged measurement-invalid. |
-| Closed loop (virtual users) | `--users N` | A fixed pool of workers; each issues a request, waits for the response, pauses for think time, then repeats. Offered load falls as the target slows. |
+| Open loop (arrival rate) | `--arrival-rate N` (alias `--rate`, `-r`) | Requests start on a wall-clock schedule regardless of completions. If the generator cannot keep up it drops and counts requests (`dropped_scheduled`) rather than queueing them, and the run is flagged measurement-invalid. Supports `--ramp-up`, `--ramp-down`, and multi-stage `--stage <dur>:<target>`. |
+| Closed loop (virtual users) | `--vus N` (alias `--users`, `-n`) | A fixed pool of workers; each issues a request, waits for the response, pauses for `--think-time`, then repeats. Offered load falls as the target slows. |
 
-Common options: `--ramp-up` / `--ramp-down` (seconds) linearly raise and lower the offered load around the steady `--duration` (seconds); `--timeout` bounds a single request (default 30s).
+Duration flags accept Go-style durations (`30s`, `2m`, `1h30m`, `500ms`) as well as bare numbers for backwards compatibility. Passing both a canonical flag and its deprecated alias, or mixing open-loop and closed-loop flags, exits `2`.
 
 ## Command-line reference
 
@@ -83,20 +83,25 @@ Common options: `--ramp-up` / `--ramp-down` (seconds) linearly raise and lower t
 | `-u, --url <URL>` | Target URL. Supports templates (see below). |
 | `-m, --method <METHOD>` | HTTP method (default `GET`). |
 | `-b, --body <BODY>` | Request body, or `@file` to load a file's contents. |
-| `-r, --rate <N>` | Target requests per second (open loop). |
-| `-n, --users <N>` | Number of virtual users (closed loop). |
-| `-d, --duration <SECS>` | Steady-state duration in seconds. |
-| `--ramp-up <SECS>` / `--ramp-down <SECS>` | Linear ramp stages around the steady phase. |
-| `--timeout <SECS>` | Per-request timeout (default 30s). |
-| `-H, --header <K: V>` | Header, repeatable. Values may be templated. A header without `:` (or with an empty name) is a startup error, exit `2` — see [Exit codes](#command-line-reference) below. |
-| `--cookie <PAIRS>` | `name=value; name2=value2`, repeatable; replaces any `Cookie` header. A pair without `=` (or with an empty name/value, or control characters) is a startup error, exit `2`. |
+| `--arrival-rate <N>` | Target requests per second (open loop; deprecated aliases `-r, --rate`). |
+| `--vus <N>` | Number of virtual users (closed loop; deprecated aliases `-n, --users`). |
+| `-d, --duration <DUR>` | Steady-state duration (e.g. `30s`, `2m`, `1h30m`, or bare seconds). |
+| `--ramp-up <DUR>` / `--ramp-down <DUR>` | Linear ramp stages around the steady phase (open loop). |
+| `--stage <DUR:TARGET>` | Repeatable multi-stage open-loop profile (e.g. `--stage 10s:50 --stage 30s:250`). Conflicts with `--duration`/`--ramp-up`/`--ramp-down` and `--vus`. |
+| `--timeout <DUR>` | Per-request timeout (default `30s`, max `300s`). |
+| `--threshold <EXPR>` | Repeatable SLO gate (e.g. `p95<500ms`, `errors<1%`, `dropped=0`). Breach exits `1`; malformed exits `2`. |
+| `--json` | Emit final summary as a single JSON document on stdout (`--quiet --json` prints JSON only). |
+| `--insecure` / `--cacert <PATH>` / `--http2` | TLS verifies certificates by default; `--insecure` opts out, `--cacert` loads a PEM CA bundle, `--http2` enables adaptive HTTP/2. |
+| `--max-rss-mb <N>` / `--max-cpu-secs <N>` / `--cpus <N>` / `--sandbox <MODE>` | Native resource ceiling (`auto` default, `strict` hard-fail without cgroup v2, `off`). Linux uses `systemd-run --user --scope` (`MemoryMax`/`CPUQuota`) + `RLIMIT_CPU`; fallback uses RSS watchdog + Tokio worker cap. |
+| `-H, --header <K: V>` | Header, repeatable. Values may be templated. A header without `:` (or with an empty name) is a startup error, exit `2`. |
+| `--cookie <PAIRS>` | `name=value; name2=value2`, repeatable; replaces any `Cookie` header. |
 | `-q, --quiet` (alias `--no-progress`) | Suppress banner and progress. The final summary and any measurement-invalid warning are always printed. |
-| `--max-concurrency <N>` | Maximum in-flight requests in open-loop mode (default 128). This is the dominant memory term; see [Memory behaviour](#memory-behaviour). |
-| `--pool-max-idle-per-host <N>` | Idle connections retained per host after requests finish (default 64). Bounds retained sockets, not in-flight requests. |
-| `--pool-idle-timeout <SECS>` | Seconds an idle connection is kept warm (default 15, maximum 300). |
-| `--config <PATH>` | TOML config file. Explicit CLI flags override file values. Unknown keys are rejected. |
-| `--think-time <MS>` | Pause between closed-loop iterations (default 0, maximum 300000). |
-| `--command <CMD>` | Run a shell command per iteration instead of an HTTP request. Command takes precedence over `--url`. |
+| `--max-concurrency <N>` | Maximum in-flight requests in open-loop mode (default `128`, max `100000`). This is the dominant memory term; see [Memory behaviour](#memory-behaviour). |
+| `--pool-max-idle-per-host <N>` | Idle connections retained per host after requests finish (default `64`, max `2000`). |
+| `--pool-idle-timeout <DUR>` | Idle connection keep-alive timeout (default `15s`, max `300s`). |
+| `--config <PATH>` | TOML config file. Precedence: `CLI > RUSTRESS_* env > file > defaults`. Unknown keys are rejected. |
+| `--think-time <DUR>` | Pause between closed-loop iterations (default `0`, max `300s`; bare ms accepted). |
+| `--command <CMD>` | Run a shell command per iteration instead of an HTTP request. |
 | `--out <PREFIX>` | Report file prefix. |
 
 Subcommands:
@@ -106,15 +111,18 @@ Subcommands:
 
 Exit codes: `0` run completed and measurement valid; `1` runtime failure or measurement invalid (requests were shed — see `measurement_valid` in the summary); `2` invalid flags or configuration, including static inputs rejected before any worker spawns (malformed `-H`/`--cookie`, invalid HTTP method token); `130` interrupted by SIGINT/SIGTERM after draining in-flight work. Header and cookie errors name the flag and the reason only — the raw value is never echoed, so credentials do not leak into terminal scrollback, CI logs, or bug reports.
 
-### TUI keys, mouse, and themes
+### TUI views, keys, mouse, and themes
 
-- `Ctrl+R` starts/restarts a run, `Ctrl+S` stops an active run, `Ctrl+C` quits (also `Ctrl+Q`; `Esc` closes a dialog first, then quits).
-- `Ctrl+P` opens the command palette, including from inside a form field; `?` opens help outside form fields.
-- `Ctrl+B` is a leader key on the Dashboard: the next key is a chord (`Ctrl+B t` opens the theme picker, `Ctrl+B q` quits, `Ctrl+B r` starts). In the Config form `Ctrl+B` does nothing, so fields keep their keys.
-- The Body field is a multiline editor: `Enter` inserts a newline there (in other fields `Enter` moves to the next field).
-- Mouse: click the Config/Dashboard header tabs, form fields, or dialog rows; the wheel scrolls dialogs and the dashboard. Clicking outside a dialog closes it.
+The TUI has 3 views — **`[1] Setup`**, **`[2] Live Dashboard`**, and **`[3] History`** — plus a 3-column **Quick Guide** modal (`?` outside text inputs or `F1`):
 
-Built-in themes: `rustress` (default; ember/teal on a transparent background), `rustress-light`, `terminal` (follows your terminal's ANSI palette), and `mono` (colour-free). Pick one via `Ctrl+B t` or the palette (`Ctrl+P`); the choice persists as `persisted_theme` in `tui.toml`, and `Ctrl+T` cycles themes. Precedence, highest first: `NO_COLOR` set to a non-empty value → `mono` (empty means unset) > picker-persisted `persisted_theme` > `RUSTRESS_THEME` (a theme name; unknown values are ignored) > manual `theme.name` in the same `tui.toml` > `COLORFGBG` background index (`0`–`6` → `rustress`, `7` → `rustress-light`) > default `rustress`. `RUSTRESS_TUI_CONFIG_DIR` (non-empty) overrides the `tui.toml` directory — the file is `<dir>/tui.toml`.
+- `Ctrl+R` starts/restarts a run, `Ctrl+S` stops an active run, `Ctrl+C` / `Ctrl+Q` quits (`Esc` closes dialogs/notices first, then quits).
+- `Shift+Left` / `Shift+Right` cycle views backward and forward; `Ctrl+B` leader jumps directly (`Ctrl+B 1/2/3`, `Ctrl+B t` theme picker, `Ctrl+B h` Quick Guide, `Ctrl+B q` quit).
+- `Ctrl+P` opens the fuzzy Command Palette from anywhere.
+- In **`[1] Setup`**, Open-Loop (RPS) and Closed-Loop (VUs) show only the knobs that affect the active model, with clickable presets and a live profile preview.
+- In **`[3] History`**, past runs are stored in a bounded local store (`$XDG_DATA_HOME/rustress/runs/`, max 500 entries / 50 MiB, overridable via `RUSTRESS_DATA_DIR`). Click or press `Enter` to inspect in place; `r` loads config back into Setup; `e` exports JSON; `d` deletes.
+- Mouse: click header tabs, method pills, presets, form fields, history rows, or dialog rows; wheel scrolls lists and dialogs.
+
+Built-in themes (all opaque WCAG AA checked except transparent `terminal` and `NO_COLOR` `mono`): `rustress` (default), `rustress-light`, `one-dark`, `monokai`, `everforest`, `tokyo-night`, `nord`, `dracula`, `catppuccin`, `terminal`, and `mono`. Pick one via `Ctrl+B t` or `Ctrl+P`, or cycle with `Ctrl+T`. Precedence: `NO_COLOR` > picker-persisted `persisted_theme` > `RUSTRESS_THEME` > `theme.name` in `tui.toml` > `COLORFGBG` > `rustress`. Recommended terminal font: JetBrains Mono or Cascadia Mono (no Nerd Font required).
 
 ## Templating
 
