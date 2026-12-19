@@ -17,9 +17,39 @@ use crate::tui::curl_import::{is_curl_command, parse_curl, summarize};
 use crate::tui::theme::Theme;
 use crate::tui::views::collections::{CollectionsOutcome, CollectionsPane};
 use crate::tui::views::headers::{HeaderEditor, HeaderOutcome};
+use crate::tui::views::kv::{KeyValueEditor, KvOutcome};
 
 /// HTTP methods offered in the inline pill selector.
 pub const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "DELETE", "PATCH"];
+
+/// Sub-tab of the Request editor inside Setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestTab {
+    Params,
+    Headers,
+    Body,
+    Vars,
+}
+
+impl RequestTab {
+    /// The tab a method selects by default: bodies for methods that carry
+    /// one, query parameters for everything else.
+    pub fn for_method(method: &str) -> Self {
+        match method.trim().to_ascii_uppercase().as_str() {
+            "POST" | "PUT" | "PATCH" => Self::Body,
+            _ => Self::Params,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Params => "Params",
+            Self::Headers => "Headers",
+            Self::Body => "Body",
+            Self::Vars => "Vars",
+        }
+    }
+}
 
 /// Configuration form field indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -597,6 +627,16 @@ pub struct RunnerView {
     pub body_text: TextArea<'static>,
     /// Structured header rows (L4-T2); `inputs[2]` stays a text mirror.
     pub headers: HeaderEditor,
+    /// Active Request sub-tab (Params/Headers/Body/Vars).
+    pub request_tab: RequestTab,
+    /// Last method seen, so a method switch can re-track the default tab.
+    last_method: String,
+    /// Query-parameter rows (appended to the URL in `get_config`).
+    pub params: KeyValueEditor,
+    /// Declarative `{{key}}` variables (no JS scripting, per PRODUCT §6).
+    pub vars: KeyValueEditor,
+    /// Request tab hit rects from the last render.
+    pub tab_rects: Vec<(RequestTab, Rect)>,
     /// Collections & folders sidebar (L4-T4).
     pub collections: CollectionsPane,
     /// Multi-stage profile editor (L4-T5).
@@ -638,6 +678,7 @@ impl RunnerView {
         let initial_body = initial.body.clone().unwrap_or_default();
         let initial_headers = initial.headers.clone();
         let initial_stages = initial.stages.clone();
+        let initial_method = initial.method.clone();
         let inputs = vec![
             (FormField::Url, Input::new(initial.url.clone())),
             (FormField::Method, Input::new(initial.method.clone())),
@@ -695,6 +736,11 @@ impl RunnerView {
                 headers.set_map(&initial_headers);
                 headers
             },
+            request_tab: RequestTab::for_method(&initial_method),
+            last_method: initial_method,
+            params: KeyValueEditor::new("Params", "none - press a or click + Add"),
+            vars: KeyValueEditor::new("Vars", "none - press a or click + Add"),
+            tab_rects: Vec::new(),
             collections: CollectionsPane::default(),
             stages: StageEditor::new(&initial_stages),
             collections_focused: false,
@@ -743,6 +789,7 @@ impl RunnerView {
         self.collections_focused = false;
         self.stages_focused = false;
         self.curl_prompt = None;
+        self.reset_request_tabs();
         self.validate();
     }
 
@@ -784,6 +831,7 @@ impl RunnerView {
         self.stages.set_stages(&saved.stages);
         self.stages_focused = false;
         self.collections_focused = false;
+        self.reset_request_tabs();
         self.validate();
     }
 
@@ -836,6 +884,130 @@ impl RunnerView {
             self.inputs[8].1 = Input::new(ramp_down.to_string());
         }
         self.validate();
+    }
+
+    /// Reset the Request tabs after loading a different request.
+    fn reset_request_tabs(&mut self) {
+        self.last_method = self.inputs[1].1.value().to_string();
+        self.request_tab = RequestTab::for_method(&self.last_method);
+        self.params.set_pairs(&[]);
+        self.vars.set_pairs(&[]);
+    }
+
+    /// Re-track the default tab when the method changed, and keep the tab and
+    /// the focused field consistent. A method switch always clears a manual
+    /// pick; focusing the Body field always shows the Body tab.
+    pub fn sync_request_state(&mut self) {
+        let method = self.inputs[1].1.value().to_string();
+        if method != self.last_method {
+            self.last_method = method.clone();
+            self.request_tab = RequestTab::for_method(&method);
+        }
+        // An open row edit owns its tab, whatever the method says.
+        if self.headers.editing {
+            self.request_tab = RequestTab::Headers;
+        } else if self.params.editing {
+            self.request_tab = RequestTab::Params;
+        } else if self.vars.editing {
+            self.request_tab = RequestTab::Vars;
+        }
+        if self.focused_field_kind() == FormField::Body {
+            self.request_tab = RequestTab::Body;
+        }
+    }
+
+    /// True when the tab strip (not its content) owns keyboard focus.
+    pub fn tab_strip_focused(&self) -> bool {
+        !self.collections_focused
+            && !self.stages_focused
+            && self.focused_field_kind() == FormField::Headers
+            && !self.headers.editing
+            && !self.params.editing
+            && !self.vars.editing
+    }
+
+    /// Move the active tab by one, wrapping. Does not move form focus, so the
+    /// strip can cycle all four tabs before Enter dives into one.
+    pub fn cycle_request_tab(&mut self, forward: bool) {
+        let tabs = [
+            RequestTab::Params,
+            RequestTab::Headers,
+            RequestTab::Body,
+            RequestTab::Vars,
+        ];
+        let index = tabs
+            .iter()
+            .position(|tab| *tab == self.request_tab)
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1) % tabs.len()
+        } else {
+            (index + tabs.len() - 1) % tabs.len()
+        };
+        self.request_tab = tabs[next];
+    }
+
+    /// Enter the active tab's editor from the strip.
+    pub fn activate_request_tab(&mut self) {
+        match self.request_tab {
+            RequestTab::Body => {
+                let visible = visible_fields(&self.load_mode);
+                if let Some(index) = visible.iter().position(|f| *f == FormField::Body) {
+                    self.focused_field = index;
+                }
+            }
+            RequestTab::Headers => {
+                if self.headers.rows.is_empty() {
+                    self.headers.add_row();
+                } else {
+                    self.headers.editing = true;
+                }
+            }
+            RequestTab::Params => {
+                if self.params.rows.is_empty() {
+                    self.params.add_row();
+                } else {
+                    self.params.editing = true;
+                }
+            }
+            RequestTab::Vars => {
+                if self.vars.rows.is_empty() {
+                    self.vars.add_row();
+                } else {
+                    self.vars.editing = true;
+                }
+            }
+        }
+    }
+
+    /// Select a tab from a mouse click and put focus in its content.
+    pub fn select_request_tab(&mut self, tab: RequestTab) {
+        self.request_tab = tab;
+        let visible = visible_fields(&self.load_mode);
+        let target = if tab == RequestTab::Body {
+            FormField::Body
+        } else {
+            FormField::Headers
+        };
+        if let Some(index) = visible.iter().position(|field| *field == target) {
+            self.focused_field = index;
+        }
+        self.collections_focused = false;
+        self.stages_focused = false;
+    }
+
+    /// Replace the method directly (tests, programmatic presets).
+    pub fn set_method(&mut self, method: &str) {
+        self.inputs[1].1 = Input::new(method.to_string());
+        self.sync_request_state();
+    }
+
+    fn header_count(&self) -> usize {
+        self.headers
+            .rows
+            .iter()
+            .filter(|row| row.enabled && !row.key.value().trim().is_empty())
+            .count()
     }
 
     /// Responsive sidebar visibility (user override wins over width).
@@ -934,6 +1106,8 @@ impl RunnerView {
         self.collections.has_overlay()
             || self.headers.editing
             || self.headers.picker.is_some()
+            || self.params.editing
+            || self.vars.editing
             || self.stages.editing
     }
 
@@ -951,7 +1125,12 @@ impl RunnerView {
         }
         match self.focused_field_kind() {
             FormField::Method | FormField::LoadMode => false,
-            FormField::Headers => self.headers.editing,
+            FormField::Headers => match self.request_tab {
+                RequestTab::Headers => self.headers.editing,
+                RequestTab::Params => self.params.editing,
+                RequestTab::Vars => self.vars.editing,
+                RequestTab::Body => true,
+            },
             FormField::Url
             | FormField::Body
             | FormField::Target
@@ -1068,6 +1247,14 @@ impl RunnerView {
     fn edit_body(&mut self, key: crossterm::event::KeyEvent) {
         self.resync_body_from_mirror_if_diverged();
         self.body_text.input(key);
+        self.sync_body_mirror();
+        self.validate();
+    }
+
+    fn paste_into_body(&mut self, text: &str) {
+        self.resync_body_from_mirror_if_diverged();
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.body_text.insert_str(normalized);
         self.sync_body_mirror();
         self.validate();
     }
@@ -1294,7 +1481,7 @@ impl RunnerView {
 
     /// Handle a key event for the currently focused input field.
     pub fn handle_input(&mut self, key: crossterm::event::KeyEvent) -> bool {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
 
         if self.curl_prompt.is_some() {
             self.handle_curl_prompt(key);
@@ -1322,16 +1509,64 @@ impl RunnerView {
             return false;
         }
 
-        if self.focused_field_kind() == FormField::Headers {
-            match self.headers.handle_key(key) {
-                HeaderOutcome::Handled => {
-                    self.sync_headers_mirror();
-                    self.validate();
+        self.sync_request_state();
+
+        // The Request tab strip owns the keyboard until an editor is entered:
+        // Left/Right/Tab cycle, Enter/Down dive in, Up leaves the field.
+        if self.tab_strip_focused() {
+            let printable = matches!(key.code, KeyCode::Char(_))
+                && !key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Left => {
+                    self.cycle_request_tab(false);
                     return false;
                 }
-                HeaderOutcome::FallThrough => {
-                    self.sync_headers_mirror();
+                KeyCode::Right | KeyCode::Tab => {
+                    self.cycle_request_tab(true);
+                    return false;
                 }
+                KeyCode::BackTab => {
+                    self.cycle_request_tab(false);
+                    return false;
+                }
+                KeyCode::Enter | KeyCode::Down => {
+                    self.activate_request_tab();
+                    return false;
+                }
+                KeyCode::Up => {
+                    self.focus_prev();
+                    return false;
+                }
+                _ if printable => {
+                    // Typing jumps straight into the active tab's editor.
+                    self.activate_request_tab();
+                    self.sync_request_state();
+                }
+                _ => return false,
+            }
+        }
+
+        if self.focused_field_kind() == FormField::Headers {
+            match self.request_tab {
+                RequestTab::Headers => match self.headers.handle_key(key) {
+                    HeaderOutcome::Handled => {
+                        self.sync_headers_mirror();
+                        self.validate();
+                        return false;
+                    }
+                    HeaderOutcome::FallThrough => {
+                        self.sync_headers_mirror();
+                    }
+                },
+                RequestTab::Params => match self.params.handle_key(key) {
+                    KvOutcome::Handled => return false,
+                    KvOutcome::FallThrough => {}
+                },
+                RequestTab::Vars => match self.vars.handle_key(key) {
+                    KvOutcome::Handled => return false,
+                    KvOutcome::FallThrough => {}
+                },
+                RequestTab::Body => {}
             }
         }
 
@@ -1415,11 +1650,7 @@ impl RunnerView {
             && !fields.is_empty()
             && fields[self.focused_field.min(fields.len() - 1)] == FormField::Body
         {
-            self.resync_body_from_mirror_if_diverged();
-            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            self.body_text.insert_str(normalized);
-            self.sync_body_mirror();
-            self.validate();
+            self.paste_into_body(text);
             return None;
         }
 
@@ -1436,8 +1667,16 @@ impl RunnerView {
 
         let field = fields[self.focused_field.min(fields.len() - 1)];
         if field == FormField::Headers {
-            self.headers.insert_text(text);
-            self.sync_headers_mirror();
+            self.sync_request_state();
+            match self.request_tab {
+                RequestTab::Headers => {
+                    self.headers.insert_text(text);
+                    self.sync_headers_mirror();
+                }
+                RequestTab::Params => self.params.insert_text(text),
+                RequestTab::Vars => self.vars.insert_text(text),
+                RequestTab::Body => self.paste_into_body(text),
+            }
             self.validate();
             return None;
         }
@@ -1508,8 +1747,22 @@ impl RunnerView {
             }
         }
 
-        // Header rows, checkbox, and preset chips.
-        if self.headers.handle_mouse(mouse) {
+        // Request sub-tabs.
+        for (tab, rect) in self.tab_rects.clone() {
+            if rect_contains(rect, mouse.column, mouse.row) {
+                self.select_request_tab(tab);
+                return;
+            }
+        }
+
+        // Rows, checkbox, and chips of the active Request editor.
+        let editor_hit = match self.request_tab {
+            RequestTab::Headers => self.headers.handle_mouse(mouse),
+            RequestTab::Params => self.params.handle_mouse(mouse),
+            RequestTab::Vars => self.vars.handle_mouse(mouse),
+            RequestTab::Body => false,
+        };
+        if editor_hit {
             self.collections_focused = false;
             self.stages_focused = false;
             self.sync_headers_mirror();
@@ -1534,6 +1787,7 @@ impl RunnerView {
                 self.focused_field = 1;
                 self.collections_focused = false;
                 self.stages_focused = false;
+                self.sync_request_state();
                 return;
             }
         }
@@ -1567,10 +1821,16 @@ impl RunnerView {
 
     /// Resolve the form into a `Config`, or report every bad field.
     pub fn get_config(&self) -> Result<Config, ConfigError> {
-        let url = self.inputs[0].1.value().to_string();
+        // Query parameters append to the URL; variables then substitute in
+        // URL, headers, and body. Unknown `{{ helper() }}` tokens stay intact.
+        let vars = self.vars.pairs();
+        let url = substitute_vars(
+            &append_query(self.inputs[0].1.value(), &self.params.pairs()),
+            &vars,
+        );
         let method = self.inputs[1].1.value().to_string();
         let headers_raw = self.inputs[2].1.value();
-        let body_raw = self.inputs[3].1.value().to_string();
+        let body_raw = substitute_vars(self.inputs[3].1.value(), &vars);
         let body = (!body_raw.is_empty()).then_some(body_raw);
         let target_raw = self.inputs[5].1.value();
         let duration_raw = self.inputs[6].1.value();
@@ -1598,6 +1858,15 @@ impl RunnerView {
                 }
             }
         };
+        let headers: IndexMap<String, String> = headers
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    substitute_vars(&name, &vars),
+                    substitute_vars(&value, &vars),
+                )
+            })
+            .collect();
         let stages = if self.stages_active() {
             match self.stages.to_stages() {
                 Ok(stages) => stages,
@@ -1704,6 +1973,58 @@ impl RunnerView {
         Ok(cfg)
     }
 
+    /// Body tab: full-height textarea plus multi-line empty-state tips.
+    fn render_body_editor(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: &Theme,
+        focused: bool,
+    ) {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        self.body_text
+            .set_block(Block::default().style(Style::default().bg(theme.highlight).fg(theme.text)));
+        frame.render_widget(&self.body_text, area);
+        let empty = self.body_text.lines().len() == 1 && self.body_text.lines()[0].is_empty();
+        if empty && area.width > 4 {
+            let method = self.inputs[1].1.value().to_ascii_uppercase();
+            let tips: Vec<&str> = if matches!(method.as_str(), "GET" | "HEAD" | "DELETE") {
+                vec!["Note: GET requests normally omit a body — use Params tab for query strings."]
+            } else {
+                vec![
+                    "POST/PUT/PATCH JSON body (or @path/to/file.json)",
+                    "Examples:",
+                    r#"  {"id": "{{ uuid() }}", "n": {{ random_int(1, 100) }}}"#,
+                    r#"  {"env": "{{ random_choice(\"prod\", \"staging\") }}"}"#,
+                ]
+            };
+            for (offset, tip) in tips.iter().take(area.height as usize).enumerate() {
+                let shown: String = tip.chars().take(area.width as usize).collect();
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        shown,
+                        Style::default().fg(theme.subtle).bg(theme.highlight),
+                    )))
+                    .style(Style::default().bg(theme.highlight)),
+                    Rect {
+                        x: area.x,
+                        y: area.y + offset as u16,
+                        width: area.width,
+                        height: 1,
+                    },
+                );
+            }
+        }
+        if focused {
+            let (cursor_row, cursor_col) = self.body_text.cursor();
+            let row = (cursor_row as u16).min(area.height.saturating_sub(1));
+            let col_off = (cursor_col as u16).min(area.width.saturating_sub(1));
+            frame.set_cursor_position((area.x + col_off, area.y + row));
+        }
+    }
+
     fn clipped_value(&self, field: FormField, avail: usize) -> (String, usize, usize) {
         let input = &self.inputs[field as usize].1;
         let value = input.value();
@@ -1725,7 +2046,10 @@ impl RunnerView {
             self.method_rects.clear();
             self.toolbar_rects.clear();
             self.radio_rects.clear();
+            self.tab_rects.clear();
             self.headers.hits.clear();
+            self.params.hits.clear();
+            self.vars.hits.clear();
             self.collections.hits.clear();
             self.stages.hits.clear();
             self.curl_cancel_rect = Rect::default();
@@ -1772,7 +2096,12 @@ impl RunnerView {
         self.preset_rects.clear();
         self.method_rects.clear();
         self.radio_rects.clear();
+        self.tab_rects.clear();
+        self.headers.hits.clear();
+        self.params.hits.clear();
+        self.vars.hits.clear();
         self.stages.hits.clear();
+        self.sync_request_state();
 
         let coll_open = self.collections_open_effective();
         if coll_open {
@@ -2132,105 +2461,94 @@ impl RunnerView {
             self.field_rects.push((FormField::Method, method_rect));
             cur_y += 1 + field_gap;
 
-            // Structured Headers rows.
-            let hdr_focused = focused_kind == FormField::Headers
-                && !self.collections_focused
-                && !self.stages_focused;
-            let remaining = (req_inner.y + req_inner.height).saturating_sub(cur_y);
-            let headers_h = remaining.saturating_sub(3).max(1);
-            let used = self.headers.render(
-                frame,
+            // Request sub-tab strip: [Params] [Headers (N)] [Body] [Vars (N)]
+            let strip_focused = self.tab_strip_focused();
+            let mut tab_spans = vec![Span::styled(
+                if strip_focused { "> " } else { "  " },
+                Style::default().fg(theme.primary),
+            )];
+            let mut tx = req_inner.x + 2;
+            let tabs = [
+                (RequestTab::Params, "[Params]".to_string()),
+                (
+                    RequestTab::Headers,
+                    format!("[Headers ({})]", self.header_count()),
+                ),
+                (RequestTab::Body, "[Body]".to_string()),
+                (
+                    RequestTab::Vars,
+                    format!("[Vars ({})]", self.vars.effective_count()),
+                ),
+            ];
+            for (index, (tab, label)) in tabs.into_iter().enumerate() {
+                if index > 0 && tx < req_inner.x + req_inner.width {
+                    tab_spans.push(Span::raw(" "));
+                    tx += 1;
+                }
+                let width = label.chars().count() as u16;
+                if tx + width > req_inner.x + req_inner.width {
+                    break;
+                }
+                let style = if tab == self.request_tab {
+                    theme.tab_active_style()
+                } else {
+                    theme.tab_inactive_style()
+                };
+                tab_spans.push(Span::styled(label, style));
+                self.tab_rects.push((
+                    tab,
+                    Rect {
+                        x: tx,
+                        y: cur_y,
+                        width,
+                        height: 1,
+                    },
+                ));
+                tx += width;
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(tab_spans)).style(surface_style),
                 Rect {
                     x: req_inner.x,
                     y: cur_y,
                     width: req_inner.width,
-                    height: headers_h,
+                    height: 1,
                 },
-                theme,
-                hdr_focused,
             );
-            cur_y += used + field_gap;
+            cur_y += 1 + field_gap;
 
-            // Body textarea (NO double-nested bordered box - clean surface strip!)
-            let body_focused = focused_kind == FormField::Body && !self.collections_focused;
-            let body_h = (req_inner.y + req_inner.height)
-                .saturating_sub(cur_y)
-                .max(1);
-            let body_label_rect = Rect {
+            // The active tab owns the whole remaining height: no stacked,
+            // half-height Headers + Body split.
+            let content = Rect {
                 x: req_inner.x,
                 y: cur_y,
                 width: req_inner.width,
-                height: body_h,
+                height: (req_inner.y + req_inner.height).saturating_sub(cur_y),
             };
-            let label_area = Rect {
-                x: body_label_rect.x,
-                y: body_label_rect.y,
-                width: 11.min(body_label_rect.width),
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        if body_focused { "> " } else { "  " },
-                        Style::default().fg(theme.primary),
-                    ),
-                    Span::styled(
-                        "Body:    ",
-                        if body_focused {
-                            theme.title_style()
-                        } else {
-                            theme.subtle_style()
-                        },
-                    ),
-                ]))
-                .style(surface_style),
-                label_area,
-            );
-            let editor_rect = Rect {
-                x: body_label_rect.x + 11.min(body_label_rect.width),
-                y: body_label_rect.y,
-                width: body_label_rect.width.saturating_sub(11),
-                height: body_label_rect.height,
-            };
-            self.body_text.set_block(
-                Block::default().style(Style::default().bg(theme.highlight).fg(theme.text)),
-            );
-            frame.render_widget(&self.body_text, editor_rect);
-            let body_is_empty =
-                self.body_text.lines().len() == 1 && self.body_text.lines()[0].is_empty();
-            if body_is_empty && editor_rect.width > 4 && editor_rect.height > 0 {
-                let full_ph = r#"{"id":"{{ uuid() }}","n":{{ random_int(1,100) }}} or @file.json"#;
-                let short_ph = r#"{"id":"{{ uuid() }}"} or @file.json"#;
-                let placeholder = if editor_rect.width as usize >= full_ph.len() {
-                    full_ph
-                } else {
-                    short_ph
-                };
-                let shown: String = placeholder
-                    .chars()
-                    .take(editor_rect.width as usize)
-                    .collect();
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        shown,
-                        Style::default().fg(theme.subtle).bg(theme.highlight),
-                    )))
-                    .style(Style::default().bg(theme.highlight)),
-                    Rect {
-                        x: editor_rect.x,
-                        y: editor_rect.y,
-                        width: editor_rect.width,
-                        height: 1,
-                    },
-                );
+            let editor_focused = focused_kind == FormField::Headers
+                && !self.collections_focused
+                && !self.stages_focused;
+            match self.request_tab {
+                RequestTab::Headers => {
+                    self.headers.render(frame, content, theme, editor_focused);
+                    self.field_rects.push((FormField::Headers, content));
+                }
+                RequestTab::Params => {
+                    self.params.render(frame, content, theme, editor_focused);
+                    self.field_rects.push((FormField::Headers, content));
+                }
+                RequestTab::Vars => {
+                    self.vars.render(frame, content, theme, editor_focused);
+                    self.field_rects.push((FormField::Headers, content));
+                }
+                RequestTab::Body => {
+                    let body_focused = focused_kind == FormField::Body
+                        && !self.collections_focused
+                        && !self.stages_focused;
+                    self.render_body_editor(frame, content, theme, body_focused);
+                    self.field_rects.push((FormField::Body, content));
+                }
             }
-            if body_focused {
-                let (cursor_row, cursor_col) = self.body_text.cursor();
-                let row = (cursor_row as u16).min(editor_rect.height.saturating_sub(1));
-                let col_off = (cursor_col as u16).min(editor_rect.width.saturating_sub(1));
-                frame.set_cursor_position((editor_rect.x + col_off, editor_rect.y + row));
-            }
-            self.field_rects.push((FormField::Body, body_label_rect));
         }
 
         // ── Right drawer: Traffic Schedule ──
@@ -2379,11 +2697,11 @@ impl RunnerView {
 
         let sched_open = self.schedule_open();
         // Open: the arrow points right (the drawer collapses to the right).
-        // Collapsed: it points left (the drawer expands from the right edge).
+        // Collapsed: the summary bar offers the edit affordance.
         let sched_label = if sched_open {
-            "[Schedule ▸]"
+            "[Profile ▸]"
         } else {
-            "[◂ Schedule]"
+            "[Edit Profile ▸]"
         };
         let sched_w = sched_label.chars().count() as u16;
         let right_x = area.x + area.width.saturating_sub(sched_w);
@@ -2511,9 +2829,9 @@ impl RunnerView {
             area,
             Span::styled(
                 if focused {
-                    "▶ TRAFFIC SCHEDULE "
+                    "▶ LOAD PROFILE "
                 } else {
-                    " TRAFFIC SCHEDULE "
+                    " LOAD PROFILE "
                 },
                 theme.title_style().bg(theme.bg),
             ),
@@ -2639,7 +2957,7 @@ impl RunnerView {
             }
 
             // Stage rows (scroll to keep the selected row visible).
-            let row_capacity = bottom.saturating_sub(y).saturating_sub(4).max(1) as usize;
+            let row_capacity = bottom.saturating_sub(y).saturating_sub(3).max(1) as usize;
             if self.stages.selected < self.stages.scroll {
                 self.stages.scroll = self.stages.selected;
             }
@@ -2751,11 +3069,12 @@ impl RunnerView {
                 y += 1;
             }
 
-            // Multi-stage profile curve.
-            let chart_avail = bottom.saturating_sub(y + 1);
-            if chart_avail >= 2 && inner.width >= 16 {
+            // Multi-stage profile curve, anchored to the panel bottom.
+            let remaining = bottom.saturating_sub(y);
+            if remaining >= 3 && inner.width >= 16 {
+                let chart_h = (remaining as usize).saturating_sub(1).max(2);
+                let chart_top = bottom.saturating_sub(chart_h as u16 + 1);
                 let parsed = self.stages.to_stages().unwrap_or_default();
-                let chart_h = (chart_avail as usize).clamp(2, 8);
                 let y_w = 7usize;
                 let plot_w = (inner.width as usize).saturating_sub(y_w + 1).max(6);
                 let rows = stage_chart_rows(&parsed, chart_h, plot_w);
@@ -2783,7 +3102,7 @@ impl RunnerView {
                     Paragraph::new(chart_lines).style(surface),
                     Rect {
                         x: inner.x,
-                        y,
+                        y: chart_top,
                         width: inner.width,
                         height: (chart_h + 1) as u16,
                     },
@@ -2847,14 +3166,37 @@ impl RunnerView {
                     let max_col = f_rect.width.saturating_sub(21);
                     frame.set_cursor_position((f_rect.x + 20 + col_off.min(max_col), f_rect.y));
                 }
-                y += 1 + u16::from(spacious && inner.height >= 16);
+                y += 1;
+                // A one-line description directly under every numeric field.
+                if y < bottom {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            field_description(field, &self.load_mode),
+                            theme.subtle_style(),
+                        ))
+                        .style(surface),
+                        Rect {
+                            x: inner.x + 2,
+                            y,
+                            width: inner.width.saturating_sub(2),
+                            height: 1,
+                        },
+                    );
+                    y += 1;
+                }
+                // Breathing room only on genuinely tall drawers: the chart
+                // is anchored to the bottom and must stay visible at 120x34.
+                if spacious && inner.height >= 30 && y < bottom {
+                    y += 1;
+                }
             }
 
-            // Planned load profile: a labelled thin line curve (never a
-            // filled area), so the shape is unambiguous at a glance.
-            let chart_avail = bottom.saturating_sub(y + 3);
-            if chart_avail >= 2 && inner.width >= 16 {
-                y += 1;
+            // Planned load profile, anchored to the panel bottom: the curve
+            // takes every row the fields did not use (label above, axis below).
+            let remaining = bottom.saturating_sub(y);
+            if remaining >= 4 && inner.width >= 16 {
+                let chart_h = (remaining as usize).saturating_sub(2).max(2);
+                let chart_top = bottom.saturating_sub(chart_h as u16 + 2);
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         "Planned Load (over time)",
@@ -2863,13 +3205,11 @@ impl RunnerView {
                     .style(surface),
                     Rect {
                         x: inner.x,
-                        y,
+                        y: chart_top,
                         width: inner.width,
                         height: 1,
                     },
                 );
-                y += 1;
-                let chart_h = (chart_avail as usize).clamp(2, 8);
                 let target_val: u32 = self.inputs[5].1.value().parse().unwrap_or(0);
                 let steady: u64 = self.inputs[6].1.value().parse().unwrap_or(0);
                 let ramp_up: u64 = self.inputs[7].1.value().parse().unwrap_or(0);
@@ -2914,7 +3254,7 @@ impl RunnerView {
                     Paragraph::new(chart_lines).style(surface),
                     Rect {
                         x: inner.x,
-                        y,
+                        y: chart_top + 1,
                         width: inner.width,
                         height: (chart_h + 1) as u16,
                     },
@@ -2922,6 +3262,74 @@ impl RunnerView {
             }
         }
     }
+}
+
+/// One-line description under a LOAD PROFILE numeric field.
+fn field_description(field: FormField, load_mode: &str) -> &'static str {
+    match field {
+        FormField::Target => {
+            if load_mode == "users" {
+                "Concurrent looping users"
+            } else {
+                "Requests/sec sent on schedule"
+            }
+        }
+        FormField::Duration => "Hold time at target load",
+        FormField::RampUp => "Linear climb from 0 to target",
+        FormField::RampDown => "Linear cool-down back to 0",
+        FormField::ThinkTime => "Pause between requests per VU",
+        _ => "",
+    }
+}
+
+/// Append enabled query parameters to `url`, choosing `?` or `&` and
+/// preserving any template tokens in keys/values verbatim.
+fn append_query(url: &str, pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return url.to_string();
+    }
+    let mut out = url.trim_end_matches(['?', '&']).to_string();
+    let mut separator = if out.contains('?') { '&' } else { '?' };
+    for (key, value) in pairs {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        out.push(separator);
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        separator = '&';
+    }
+    out
+}
+
+/// Replace `{{key}}` (whitespace inside the braces allowed) for known
+/// declarative variables. Unknown tokens - built-in helpers such as
+/// `{{ uuid() }}`, `random_int`, `random_choice` - are left byte-for-byte
+/// untouched. One pass: a value is never re-expanded.
+fn substitute_vars(text: &str, vars: &[(String, String)]) -> String {
+    if vars.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = after[..end].trim();
+        match vars.iter().find(|(key, _)| key == inner) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Cut `text` at a word boundary, marking the cut with an ellipsis.
@@ -3145,6 +3553,27 @@ mod tests {
     }
 
     #[test]
+    fn load_profile_keeps_the_planned_curve_at_120x34_in_both_modes() {
+        for mode in ["rps", "users"] {
+            let mut view = RunnerView::new(Config::default());
+            view.collections = CollectionsPane::new(None);
+            view.set_load_mode(mode);
+            view.resize(120, 34);
+            let text = render_text(&mut view, 120, 34);
+            assert!(text.contains("LOAD PROFILE"), "{mode}: {text}");
+            assert!(
+                text.contains("Planned Load (over time)"),
+                "{mode}: the curve must stay visible, anchored at the bottom:\n{text}"
+            );
+            assert!(
+                text.contains("Requests/sec sent on schedule")
+                    || text.contains("Concurrent looping users"),
+                "{mode}: the target field must carry its description:\n{text}"
+            );
+        }
+    }
+
+    #[test]
     fn info_panel_has_visible_content_at_80x24() {
         let mut view = RunnerView::new(Config::default());
         view.resize(80, 18);
@@ -3353,6 +3782,8 @@ mod tests {
         for (width, height) in [(80, 24), (120, 34), (200, 50)] {
             let mut view = RunnerView::new(Config::default());
             view.collections = CollectionsPane::new(None);
+            view.set_method("POST");
+            view.select_request_tab(RequestTab::Body);
             let text = render_text(&mut view, width, height);
             assert!(
                 text.contains("(*) RPS") && text.contains("( ) VUs"),
@@ -3363,7 +3794,7 @@ mod tests {
                 "{width}x{height}: inline Duration (s) or [▶ Run] clipped:\n{text}"
             );
             assert!(
-                text.contains("@file.json"),
+                text.contains("@path/to/file.json"),
                 "{width}x{height}: Body placeholder clipped mid-word:\n{text}"
             );
         }
@@ -3475,16 +3906,16 @@ mod tests {
         let mut view = RunnerView::new(Config::default());
         view.collections = CollectionsPane::new(None);
         let text = render_text(&mut view, 80, 24);
-        assert!(text.contains("[◂ Schedule]"), "{text}");
+        assert!(text.contains("[Edit Profile ▸]"), "{text}");
         assert!(text.contains("RPS: 100 · 0s/30s/0s"), "{text}");
         assert!(
-            !text.contains("TRAFFIC SCHEDULE"),
+            !text.contains("LOAD PROFILE"),
             "drawer must be collapsed at 80 cols:\n{text}"
         );
         view.resize(120, 34);
         let text = render_text(&mut view, 120, 34);
-        assert!(text.contains("[Schedule ▸]"), "{text}");
-        assert!(text.contains("TRAFFIC SCHEDULE"), "{text}");
+        assert!(text.contains("[Profile ▸]"), "{text}");
+        assert!(text.contains("LOAD PROFILE"), "{text}");
     }
 
     #[test]
@@ -3572,5 +4003,83 @@ mod tests {
         view.handle_paste("curl -k --http2 http://127.0.0.1:9/x");
         assert!(view.base_config.insecure);
         assert!(view.base_config.http2);
+    }
+
+    #[test]
+    fn request_tab_tracks_method_until_manual_override() {
+        let mut view = RunnerView::new(Config::default());
+        view.sync_request_state();
+        assert_eq!(
+            view.request_tab,
+            RequestTab::Params,
+            "GET defaults to Params"
+        );
+        view.set_method("POST");
+        assert_eq!(view.request_tab, RequestTab::Body, "POST defaults to Body");
+        view.cycle_request_tab(true);
+        assert_eq!(view.request_tab, RequestTab::Vars);
+        view.set_method("PUT");
+        assert_eq!(
+            view.request_tab,
+            RequestTab::Body,
+            "a method switch re-tracks and clears the manual pick"
+        );
+    }
+
+    #[test]
+    fn params_append_to_url_and_vars_substitute_known_tokens_only() {
+        let mut view = RunnerView::new(Config {
+            url: "http://127.0.0.1:9/api?x=1".into(),
+            method: "POST".into(),
+            body: Some(r#"{"env":"{{term}}","id":"{{ uuid() }}"}"#.into()),
+            ..Config::default()
+        });
+        view.headers.add_row();
+        view.headers.rows[0].key = Input::new("Authorization".into());
+        view.headers.rows[0].value = Input::new("Bearer {{term}}".into());
+        view.inputs[2].1 = Input::new(view.headers.to_text());
+        view.params.set_pairs(&[("page", "2"), ("q", "{{term}}")]);
+        view.vars.set_pairs(&[("term", "rust")]);
+
+        let cfg = view.get_config().expect("valid form");
+        assert_eq!(cfg.url, "http://127.0.0.1:9/api?x=1&page=2&q=rust");
+        assert_eq!(
+            cfg.headers.get("Authorization").map(String::as_str),
+            Some("Bearer rust")
+        );
+        assert_eq!(
+            cfg.body.as_deref(),
+            Some(r#"{"env":"rust","id":"{{ uuid() }}"}"#),
+            "built-in template helpers stay untouched"
+        );
+    }
+
+    #[test]
+    fn body_tab_tips_render_but_never_reach_the_config() {
+        let mut view = RunnerView::new(Config::default());
+        view.collections = CollectionsPane::new(None);
+        view.select_request_tab(RequestTab::Body);
+        let text = render_text(&mut view, 100, 30);
+        assert!(
+            text.contains("Note: GET requests normally omit a body"),
+            "{text}"
+        );
+        assert!(view.get_config().expect("valid form").body.is_none());
+    }
+
+    #[test]
+    fn clicking_a_request_tab_selects_it() {
+        let mut view = RunnerView::new(Config::default());
+        view.collections = CollectionsPane::new(None);
+        let _ = render_text(&mut view, 100, 30);
+        let rect = view
+            .tab_rects
+            .iter()
+            .find(|(tab, _)| *tab == RequestTab::Vars)
+            .map(|(_, rect)| *rect)
+            .expect("vars tab rect");
+        view.handle_mouse(left_click(rect.x + 1, rect.y));
+        assert_eq!(view.request_tab, RequestTab::Vars);
+        assert_eq!(view.focused_field_kind(), FormField::Headers);
     }
 }

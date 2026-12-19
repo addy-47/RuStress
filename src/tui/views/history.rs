@@ -473,7 +473,8 @@ impl HistoryView {
             area,
             vec![Constraint::Percentage(44), Constraint::Percentage(56)],
         );
-        let spacious = area.width >= 120 && area.height >= 34;
+        let frame_area = frame.area();
+        let spacious = frame_area.width >= 120 && frame_area.height >= 34;
         let panel_pad = if spacious {
             Padding::new(2, 2, 1, 1)
         } else {

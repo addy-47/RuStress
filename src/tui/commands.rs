@@ -242,10 +242,10 @@ pub static COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: CommandId::ToggleSchedule,
-        title: "Toggle Schedule drawer",
-        short: "schedule",
+        title: "Toggle Load Profile drawer",
+        short: "profile",
         group: "Layout",
-        keybind: "Click [Schedule]",
+        keybind: "Click [Profile]",
         leader_key: None,
         contexts: RUNNER,
     },

@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod headers;
 pub mod helpers;
 pub mod history;
+pub mod kv;
 pub mod runner;
 
 pub use collections::CollectionsPane;

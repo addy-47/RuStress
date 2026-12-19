@@ -1020,7 +1020,7 @@ impl CollectionsPane {
         // Action chips.
         let chips = [
             ("[Save]", CollAction::Save),
-            ("[New]", CollAction::NewFolder),
+            ("[+ New]", CollAction::NewFolder),
             ("[Del]", CollAction::Delete),
             ("[Ren]", CollAction::Rename),
             ("[Load]", CollAction::Load),

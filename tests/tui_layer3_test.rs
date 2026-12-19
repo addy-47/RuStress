@@ -340,6 +340,14 @@ fn test_dashboard_overscroll_never_blank() {
 #[test]
 fn test_all_views_paint_surface_and_padding_without_bg_bleed() {
     use rustress::tui::Theme;
+
+    fn is_border_glyph(symbol: &str) -> bool {
+        matches!(
+            symbol,
+            "│" | "─" | "┌" | "┐" | "└" | "┘" | "├" | "┤" | "┬" | "┴" | "┼"
+        )
+    }
+
     for name in [ThemeName::Rustress, ThemeName::RustressLight] {
         let theme = Theme::from_name(name);
         for view in [AppView::Runner, AppView::Dashboard, AppView::History] {
@@ -363,17 +371,52 @@ fn test_all_views_paint_surface_and_padding_without_bg_bleed() {
                     );
                 }
 
-                // Vertical box-drawing border glyphs (`│`) sit on theme.bg (no surface bleed).
+                // Vertical box-drawing border glyphs (`│`) sit on theme.bg (no
+                // surface bleed), the card side keeps theme.surface, and the
+                // cell adjacent to the border is padding whitespace, never text.
                 for y in 2..h.saturating_sub(3) {
                     for x in 0..w {
-                        let cell = buffer.cell((x, y)).expect("cell");
-                        if cell.symbol() == "│" {
+                        if buffer.cell((x, y)).expect("cell").symbol() != "│" {
+                            continue;
+                        }
+                        let mut surface_sides = 0usize;
+                        let mut checked_sides = 0usize;
+                        for nx in [x.checked_sub(1), (x + 1 < w).then_some(x + 1)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let neighbor = buffer.cell((nx, y)).expect("cell");
+                            if is_border_glyph(neighbor.symbol()) {
+                                continue;
+                            }
+                            checked_sides += 1;
+                            if neighbor.bg == theme.surface {
+                                surface_sides += 1;
+                                assert_eq!(
+                                    neighbor.symbol(),
+                                    " ",
+                                    "theme {} view {view:?} {w}x{h}: text {:?} touches the \
+                                     border at ({x},{y})",
+                                    name.as_str(),
+                                    neighbor.symbol()
+                                );
+                            } else {
+                                assert_eq!(
+                                    neighbor.bg,
+                                    theme.bg,
+                                    "theme {} view {view:?} {w}x{h}: surface bled outside the \
+                                     border at ({x},{y})",
+                                    name.as_str()
+                                );
+                            }
+                        }
+                        if checked_sides == 2 {
                             assert_eq!(
-                                cell.bg,
-                                theme.bg,
-                                "theme {} view {view:?} {w}x{h} border cell ({x},{y}) bled bg {:?}",
-                                name.as_str(),
-                                cell.bg
+                                surface_sides,
+                                1,
+                                "theme {} view {view:?} {w}x{h}: border ({x},{y}) must have \
+                                 exactly one card side",
+                                name.as_str()
                             );
                         }
                     }
@@ -385,7 +428,11 @@ fn test_all_views_paint_surface_and_padding_without_bg_bleed() {
 
 #[test]
 fn setup_shows_body_template_hint_and_clickable_run_button() {
+    use rustress::tui::views::runner::RequestTab;
+
     let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    app.runner_view.set_method("POST");
+    app.runner_view.select_request_tab(RequestTab::Body);
     let buffer = render(&mut app, 120, 34);
     let text: String = (0..34)
         .map(|y| row_text(&buffer, y))
@@ -410,7 +457,7 @@ fn setup_shows_body_template_hint_and_clickable_run_button() {
         "must show clickable [▶ Run] button: {text}"
     );
     assert!(
-        text.contains("{{ uuid() }}") && text.contains("@file.json"),
+        text.contains("{{ uuid() }}") && text.contains("@path/to/file.json"),
         "empty Body must show faint template placeholder: {text}"
     );
     // Placeholder must NOT leak into get_config().
@@ -457,4 +504,92 @@ fn dashboard_export_chip_enabled_with_data() {
         app.dash_view
             .export_hit(app.dash_view.export_rect.x, app.dash_view.export_rect.y)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Setup v2: dynamic Request tabs, Params/Vars substitution, one-line footer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn setup_request_tabs_follow_the_method_and_pick_by_click() {
+    use rustress::tui::views::runner::RequestTab;
+
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    app.runner_view.sync_request_state();
+    assert_eq!(
+        app.runner_view.request_tab,
+        RequestTab::Params,
+        "GET opens Params, not an empty Body"
+    );
+    app.runner_view.set_method("POST");
+    assert_eq!(
+        app.runner_view.request_tab,
+        RequestTab::Body,
+        "POST opens Body"
+    );
+
+    let buffer = render(&mut app, 120, 34);
+    let text: String = (0..34)
+        .map(|y| row_text(&buffer, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for label in ["[Params]", "[Headers (0)]", "[Body]", "[Vars (0)]"] {
+        assert!(text.contains(label), "missing {label}: {text}");
+    }
+    let vars_rect = app
+        .runner_view
+        .tab_rects
+        .iter()
+        .find(|(tab, _)| *tab == RequestTab::Vars)
+        .map(|(_, rect)| *rect)
+        .expect("vars tab rect");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: vars_rect.x + 1,
+        row: vars_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.runner_view.request_tab, RequestTab::Vars);
+}
+
+#[test]
+fn setup_params_and_vars_reach_the_config_without_expanding_helpers() {
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/api?x=1&q={{term}}"));
+    let mut cfg = cfg_for("http://127.0.0.1:9/api?x=1&q={{term}}");
+    cfg.method = "POST".into();
+    cfg.body = Some(r#"{"env":"{{term}}","id":"{{ uuid() }}"}"#.into());
+    app.runner_view.apply_config(cfg);
+    app.runner_view.params.set_pairs(&[("page", "2")]);
+    app.runner_view.vars.set_pairs(&[("term", "rust")]);
+
+    let resolved = app.runner_view.get_config().expect("valid form");
+    assert_eq!(resolved.url, "http://127.0.0.1:9/api?x=1&q=rust&page=2");
+    assert_eq!(
+        resolved.body.as_deref(),
+        Some(r#"{"env":"rust","id":"{{ uuid() }}"}"#),
+        "unknown built-in helpers stay untouched"
+    );
+}
+
+#[test]
+fn test_footer_is_one_line_without_idle_or_valid_noise() {
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    let buffer = render(&mut app, 80, 24);
+    let rows: Vec<String> = (21..24).map(|y| row_text(&buffer, y)).collect();
+    let hint_rows: Vec<&String> = rows.iter().filter(|row| row.contains("Ctrl+R")).collect();
+    assert_eq!(hint_rows.len(), 1, "exactly one footer row: {rows:?}");
+    let footer = hint_rows[0];
+    assert!(!footer.contains("IDLE"), "no redundant run state: {footer}");
+    assert!(
+        !footer.contains("MEASUREMENT VALID"),
+        "a valid measurement is silent: {footer}"
+    );
+
+    app.dash_view.stats.measurement_valid = false;
+    let buffer = render(&mut app, 120, 34);
+    let text: String = (0..34)
+        .map(|y| row_text(&buffer, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("MEASUREMENT INVALID"), "{text}");
 }

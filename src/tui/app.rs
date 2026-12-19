@@ -741,7 +741,7 @@ impl App {
             vec![
                 Constraint::Length(2), // Compact header + bottom divider
                 Constraint::Min(10),   // Content
-                Constraint::Length(3), // Status bar (top divider + hints + meta)
+                Constraint::Length(2), // Status bar (top divider + one hint line)
             ],
         );
 
@@ -931,14 +931,40 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         spans.push(Span::styled(" Shift+←/→ ", key_style));
         spans.push(Span::styled(" Views", desc_style));
 
-        // Right-align the only other advertised root action. At the 80-column
-        // minimum this line is 31 cells, so it fits with room to spare.
-        let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+        // One-line footer: theme and validity are the first things dropped
+        // when the terminal narrows. A valid measurement says nothing (the
+        // header already carries run state); only INVALID earns a badge.
         let help_w = " ? ".chars().count() + " Help".chars().count();
-        let gap = (area.width as usize).saturating_sub(used + help_w);
+        let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+        let mut room = (area.width as usize).saturating_sub(used + help_w);
+
+        let invalid_badge = " MEASUREMENT INVALID ";
+        let invalid_w = invalid_badge.chars().count();
+        let theme_label = format!(" theme:{} ", theme.name.as_str());
+        let theme_w = theme_label.chars().count();
+        let mut show_invalid = false;
+        let mut show_theme = false;
+        if !app.dash_view.stats.measurement_valid && invalid_w < room {
+            show_invalid = true;
+            room = room.saturating_sub(invalid_w);
+        }
+        if theme_w < room {
+            show_theme = true;
+        }
+
+        let mut meta: Vec<Span> = Vec::new();
+        if show_theme {
+            meta.push(Span::styled(theme_label, theme.subtle_style()));
+        }
+        if show_invalid {
+            meta.push(Span::styled(invalid_badge, theme.invalid_badge_style()));
+        }
+        let meta_w: usize = meta.iter().map(|span| span.content.chars().count()).sum();
+        let gap = (area.width as usize).saturating_sub(used + meta_w + help_w);
+        spans.extend(meta);
         spans.push(Span::raw(" ".repeat(gap)));
         help_rect = Rect {
-            x: area.x + (used + gap) as u16,
+            x: area.x + (used + meta_w + gap) as u16,
             y: area.y + 1,
             width: help_w as u16,
             height: 1,
@@ -947,29 +973,12 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         spans.push(Span::styled(" Help", desc_style));
     }
 
-    let mut meta: Vec<Span> = vec![Span::styled(
-        format!(" theme:{} ", theme.name.as_str()),
-        theme.subtle_style(),
-    )];
-    meta.push(Span::styled(
-        format!(" {} ", app.dash_view.status),
-        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-    ));
-    if !app.dash_view.stats.measurement_valid {
-        meta.push(Span::styled(
-            " MEASUREMENT INVALID ",
-            theme.invalid_badge_style(),
-        ));
-    } else {
-        meta.push(Span::styled(" MEASUREMENT VALID ", theme.subtle_style()));
-    }
-
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
-    let para = Paragraph::new(vec![Line::from(spans), Line::from(meta)]).block(block);
+    let para = Paragraph::new(Line::from(spans)).block(block);
     frame.render_widget(para, area);
     app.help_rect = help_rect;
 }
@@ -1504,6 +1513,8 @@ mod tests {
     fn header_tabs_and_form_fields_are_clickable() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(Config::default());
+        app.runner_view
+            .select_request_tab(crate::tui::views::runner::RequestTab::Body);
         render_once(&mut app);
         // Click Body using its rendered hit rect.
         let body_rect = app
@@ -1633,19 +1644,31 @@ mod tests {
         let mut app = App::new(Config::default());
         app.set_theme(ThemeName::Rustress, false);
         let text = render_text(&mut app);
-        assert!(text.contains("theme:rustress"), "theme name visible");
-        assert!(text.contains("MEASUREMENT VALID"), "validity visible");
+        // The status bar is the last two rows at 80x24 (top divider + line).
+        let footer: String = text.chars().skip(80 * 22).take(80 * 2).collect();
+        assert!(
+            footer.contains("theme:rustress"),
+            "theme name visible: {footer}"
+        );
+        assert!(
+            !footer.contains("MEASUREMENT VALID"),
+            "a valid measurement is silent: {footer}"
+        );
+        assert!(
+            !footer.contains("IDLE"),
+            "the footer must not repeat the header run state: {footer}"
+        );
         // ADR-0009 amendment: the root footer is locked to these three hints;
         // every other binding lives in the Quick Guide.
-        assert!(text.contains("Ctrl+R"), "run hint visible");
-        assert!(text.contains("Shift+←/→"), "view hint visible");
-        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(footer.contains("Ctrl+R"), "run hint visible");
+        assert!(footer.contains("Shift+←/→"), "view hint visible");
+        let normalized = footer.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             normalized.contains("? Help"),
             "help affordance visible: {normalized}"
         );
         assert!(
-            !text.contains("Esc/Ctrl+C/Ctrl+Q"),
+            !footer.contains("Esc/Ctrl+C/Ctrl+Q"),
             "the full registry line must not be painted in the minimal footer"
         );
 
@@ -1655,9 +1678,10 @@ mod tests {
             ..StatsSnapshot::default()
         };
         let text = render_text(&mut app);
+        let footer: String = text.chars().skip(80 * 22).take(80 * 2).collect();
         assert!(
-            text.contains("MEASUREMENT INVALID"),
-            "invalid state is a text label read from stats.measurement_valid"
+            footer.contains("MEASUREMENT INVALID"),
+            "invalid state is a text label read from stats.measurement_valid: {footer}"
         );
     }
 
