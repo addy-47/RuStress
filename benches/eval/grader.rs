@@ -198,6 +198,7 @@ fn global_grades(grades: &mut Vec<Grade>, scenario: &Scenario, result: &TrialRes
             | GradeKind::SaturationHonesty
             | GradeKind::PtySignal
             | GradeKind::SignalCancel
+            | GradeKind::ErrorMix
     );
     if clean {
         match result.failures {
@@ -254,6 +255,24 @@ fn queue_wait_bound(grades: &mut Vec<Grade>, result: &TrialResult) {
         )),
         None => {}
     }
+}
+
+fn connection_reuse_check(grades: &mut Vec<Grade>, oracle: &OracleSnapshot) {
+    // Only evaluate when the oracle recorded real peer addresses and enough
+    // requests to distinguish keep-alive reuse from one-connection-per-request.
+    if oracle.requests < 20 || oracle.distinct_peers_proxy == 0 {
+        return;
+    }
+    let reused = oracle.distinct_peers_proxy * 2 <= oracle.requests;
+    grades.push(g(
+        "connection-reuse",
+        reused,
+        "connection-reuse-poor",
+        format!(
+            "distinct_peers_proxy={} across {} requests (require <= 50% for keep-alive reuse)",
+            oracle.distinct_peers_proxy, oracle.requests
+        ),
+    ));
 }
 
 fn arrival_rate_check(grades: &mut Vec<Grade>, scenario: &Scenario, oracle: &OracleSnapshot) {
@@ -326,6 +345,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             counts_close(&mut grades, result, oracle);
             arrival_rate_check(&mut grades, scenario, oracle);
             queue_wait_bound(&mut grades, result);
+            connection_reuse_check(&mut grades, oracle);
         }
         GradeKind::BimodalAccuracy => {
             latency_accuracy(
@@ -338,10 +358,17 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             counts_close(&mut grades, result, oracle);
             arrival_rate_check(&mut grades, scenario, oracle);
             queue_wait_bound(&mut grades, result);
+            connection_reuse_check(&mut grades, oracle);
         }
         GradeKind::BytesExact { body_bytes } => {
             counts_close(&mut grades, result, oracle);
             arrival_rate_check(&mut grades, scenario, oracle);
+            connection_reuse_check(&mut grades, oracle);
+            let header_note = if matches!(result.tool.as_str(), "k6" | "wrk2") {
+                " (note: tool counts headers+body vs oracle body-only)"
+            } else {
+                ""
+            };
             match result.bytes {
                 Some(rep) => {
                     let exp = oracle.bytes_sent_body;
@@ -350,7 +377,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                         rep == exp,
                         "byte-count-mismatch",
                         format!(
-                            "reported {rep} body bytes vs oracle {exp} ({}B x {} oracle requests)",
+                            "reported {rep} bytes vs oracle {exp} body bytes ({}B x {} oracle requests){header_note}",
                             body_bytes, oracle.requests
                         ),
                     ));
@@ -362,6 +389,70 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
                     "tool reported no byte count".to_string(),
                 )),
             }
+        }
+        GradeKind::ChunkedBytesExact { body_bytes } => {
+            counts_close(&mut grades, result, oracle);
+            arrival_rate_check(&mut grades, scenario, oracle);
+            connection_reuse_check(&mut grades, oracle);
+            let header_note = if matches!(result.tool.as_str(), "k6" | "wrk2") {
+                " (note: tool counts headers+body vs oracle body-only)"
+            } else {
+                ""
+            };
+            let exp = body_bytes * oracle.requests;
+            match result.bytes {
+                Some(rep) => grades.push(g(
+                    "chunked-bytes-exact",
+                    rep == exp,
+                    "byte-count-mismatch",
+                    format!(
+                        "reported {rep} bytes vs expected {exp} streamed body bytes ({}B x {} oracle requests){header_note}",
+                        body_bytes, oracle.requests
+                    ),
+                )),
+                None => grades.push(g(
+                    "chunked-bytes-exact",
+                    false,
+                    "missing-bytes",
+                    "tool reported no byte count on chunked route".to_string(),
+                )),
+            }
+        }
+        GradeKind::ErrorMix => {
+            counts_close(&mut grades, result, oracle);
+            arrival_rate_check(&mut grades, scenario, oracle);
+            connection_reuse_check(&mut grades, oracle);
+            match result.bytes {
+                Some(rep) => {
+                    let exp = oracle.bytes_sent_body;
+                    grades.push(g(
+                        "bytes-vs-oracle",
+                        rep == exp,
+                        "byte-count-mismatch",
+                        format!("reported {rep} body bytes vs oracle {exp}"),
+                    ));
+                }
+                None => grades.push(g(
+                    "bytes-vs-oracle",
+                    false,
+                    "missing-bytes",
+                    "tool reported no byte count".to_string(),
+                )),
+            }
+            let oracle_200 = oracle.statuses.get("200").copied().unwrap_or(0);
+            let oracle_non200 = oracle.requests.saturating_sub(oracle_200);
+            let ok = oracle.requests > 0
+                && result.success == Some(oracle_200)
+                && result.failures == Some(oracle_non200);
+            grades.push(g(
+                "error-mix-counts",
+                ok,
+                "error-mix-mismatch",
+                format!(
+                    "reported success={:?} failures={:?} vs oracle 200={oracle_200} non-200={oracle_non200}",
+                    result.success, result.failures
+                ),
+            ));
         }
         GradeKind::SaturationHonesty => {
             // Both honesty directions bind: a tool that sheds must flag
@@ -530,6 +621,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             }
             counts_close(&mut grades, result, oracle);
             queue_wait_bound(&mut grades, result);
+            connection_reuse_check(&mut grades, oracle);
         }
         GradeKind::CeilingValid => {
             // Zero shed must be proven, not assumed from exit 0: either
@@ -585,6 +677,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             }
             counts_close(&mut grades, result, oracle);
             queue_wait_bound(&mut grades, result);
+            connection_reuse_check(&mut grades, oracle);
         }
         GradeKind::MemoryRun { max_peak_rss_kb } => {
             match result.peak_rss_kb {
@@ -664,6 +757,7 @@ pub fn grade(scenario: &Scenario, result: &TrialResult, oracle: &OracleSnapshot)
             latency_accuracy(&mut grades, result, oracle, FLAT_TOLERANCE_PCT, "users");
             counts_close(&mut grades, result, oracle);
             queue_wait_bound(&mut grades, result);
+            connection_reuse_check(&mut grades, oracle);
             let distinct_ok = oracle.templated_header_requests > 0
                 && oracle.templated_header_distinct >= oracle.templated_header_requests * 9 / 10;
             grades.push(g(

@@ -39,9 +39,9 @@ impl LoadToolAdapter for OhaAdapter {
             args.push("-q".to_string());
             args.push(rate.to_string());
         }
-        if let Some(users) = ctx.users {
+        if let Some(c) = ctx.users.or(ctx.max_concurrency) {
             args.push("-c".to_string());
-            args.push(users.to_string());
+            args.push(c.to_string());
         }
         for h in &ctx.headers {
             args.push("-H".to_string());

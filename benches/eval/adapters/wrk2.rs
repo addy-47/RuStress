@@ -24,11 +24,17 @@ impl LoadToolAdapter for Wrk2Adapter {
     }
     fn run(&self, ctx: &RunCtx) -> TrialResult {
         let mut result = TrialResult::new(ctx);
-        let (rate, derived) = match ctx.rate {
-            Some(r) => (r, false),
-            None => (ctx.users.unwrap_or(10) * 1000, true),
+        let Some(rate) = ctx.rate else {
+            return TrialResult::skipped(
+                ctx,
+                "skipped-not-applicable",
+                "wrk2 requires -R (open-loop rate); closed-loop users mode is not comparable",
+            );
         };
-        let conns = ctx.users.unwrap_or_else(|| (rate / 10).clamp(10, 500));
+        let conns = ctx
+            .max_concurrency
+            .or(ctx.users)
+            .unwrap_or_else(|| (rate / 10).clamp(10, 500));
         let threads = conns.clamp(1, 8);
         let mut args: Vec<String> = vec![
             "-R".to_string(),
@@ -44,11 +50,6 @@ impl LoadToolAdapter for Wrk2Adapter {
         if let Some(t) = ctx.request_timeout_secs {
             args.push("--timeout".to_string());
             args.push(format!("{t}s"));
-        }
-        if derived {
-            result
-                .notes
-                .push(format!("wrk2 requires -R; derived rate {rate} from users"));
         }
         // wrk2 has no body-file flag on the CLI (Lua script only); a body
         // scenario is recorded honestly as unsupported-by-this-adapter.
@@ -140,16 +141,13 @@ fn parse(r: &mut TrialResult, text: &str) {
         let fail = socket_errors.min(req);
         r.failures = Some(fail);
         r.success = Some(req - fail);
-        result_ok(r);
     } else {
         r.status = "parse-failed".to_string();
         r.notes
             .push("wrk2 summary line not found in stdout".to_string());
     }
     r.notes.push(
-        "wrk2 bytes are body+headers read volume from its summary line; avg_queue_wait and dropped not reported"
+        "wrk2 bytes are body+headers read volume from its summary line (not comparable to oracle body-only BytesExact); avg_queue_wait and dropped not reported"
             .to_string(),
     );
 }
-
-fn result_ok(_r: &mut TrialResult) {}

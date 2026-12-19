@@ -8,7 +8,7 @@
 //!   connection, so the distinct-peer count approximates connections. It
 //!   is labelled `distinct_peers_proxy` everywhere, never exact.
 //! - Bytes sent counts response body bytes only (not headers).
-//! - `/infinite` and `/chunked` stream after the handler returns, so
+//! - `/infinite`, `/infinite-fast`, and `/chunked` stream after the handler returns, so
 //!   their bytes are not counted here; graders do not check them.
 //! - Arrival and duration rings are bounded; evictions are counted.
 
@@ -130,15 +130,7 @@ impl OracleState {
     pub async fn snapshot(&self) -> OracleSnapshot {
         let inner = self.inner.lock().await;
         let pct = |p: f64| percentile(&inner.durations_ms, p);
-        let span_ms = match (inner.arrivals_ms.front(), inner.arrivals_ms.back()) {
-            (Some(first), Some(last)) => last - first,
-            _ => 0.0,
-        };
-        let observed_rate = if span_ms > 0.0 && inner.requests > 1 {
-            Some(inner.requests as f64 / (span_ms / 1000.0))
-        } else {
-            None
-        };
+        let observed_rate = arrival_rate_from_ring(&inner.arrivals_ms);
         OracleSnapshot {
             requests: inner.requests,
             distinct_peers_proxy: inner.peers.len() as u64,
@@ -163,6 +155,24 @@ impl OracleState {
             pinned_cpu: None,
         }
     }
+}
+
+/// Compute the observed arrival rate (req/s) from the retained arrival ring.
+/// Uses the retained window size minus one (fencepost: N arrivals span N-1
+/// inter-arrival intervals) rather than total lifetime requests, preventing
+/// inflation once `RING_CAP` starts evicting old timestamps.
+pub fn arrival_rate_from_ring(arrivals_ms: &VecDeque<f64>) -> Option<f64> {
+    if arrivals_ms.len() < 2 {
+        return None;
+    }
+    let span_ms = match (arrivals_ms.front(), arrivals_ms.back()) {
+        (Some(first), Some(last)) => last - first,
+        _ => return None,
+    };
+    if span_ms <= 0.0 {
+        return None;
+    }
+    Some((arrivals_ms.len() - 1) as f64 / (span_ms / 1000.0))
 }
 
 fn percentile(ring: &VecDeque<f64>, p: f64) -> Option<f64> {
@@ -366,6 +376,26 @@ async fn route_infinite(
     (StatusCode::OK, axum::body::Body::from_stream(stream)).into_response()
 }
 
+static FAST_CHUNK: [u8; 65_536] = [b'x'; 65_536];
+
+async fn route_infinite_fast(
+    State(state): State<Arc<OracleState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let started = Instant::now();
+    state.begin(Some(peer), eval_user_header(&headers)).await;
+    state.finish(200, 0, started).await;
+    let stream = futures_util::stream::unfold((), |_| async move {
+        tokio::task::yield_now().await;
+        Some((
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(&FAST_CHUNK)),
+            (),
+        ))
+    });
+    (StatusCode::OK, axum::body::Body::from_stream(stream)).into_response()
+}
+
 async fn route_error_mix(
     State(state): State<Arc<OracleState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -446,6 +476,10 @@ impl OracleServer {
                         .route("/sized", get(route_sized).post(route_sized))
                         .route("/chunked", get(route_chunked).post(route_chunked))
                         .route("/infinite", get(route_infinite).post(route_infinite))
+                        .route(
+                            "/infinite-fast",
+                            get(route_infinite_fast).post(route_infinite_fast),
+                        )
                         .route("/error-mix", get(route_error_mix).post(route_error_mix))
                         .route("/big", get(route_big).post(route_big))
                         .with_state(Arc::clone(&thread_state));

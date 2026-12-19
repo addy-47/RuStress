@@ -858,3 +858,234 @@ fn cuj2_and_cuj4_coverage_exists() {
         "a CUJ-2 templated-header scenario must exist"
     );
 }
+
+// --- 0.1.9 eval harness overhaul tests ---
+
+// MUTANT: CeilingValid in ship_gate_verdict ignores grader::overall_pass,
+// so S17 failing 5/5 with failures > 0 still reports PASS.
+#[test]
+fn ship_gate_ceiling_valid_with_failures_blocks() {
+    let sc = scenario("S17");
+    let mut base_r = clean_result("S17", "rustress", "baseline");
+    base_r.requests = Some(600);
+    base_r.success = Some(580);
+    base_r.failures = Some(20);
+    base_r.p99_ms = Some(48.0);
+    let mut cur_r = clean_result("S17", "rustress", "current");
+    cur_r.requests = Some(600);
+    cur_r.success = Some(590);
+    cur_r.failures = Some(10);
+    cur_r.p99_ms = Some(1.4);
+    let o = clean_oracle(600);
+    let records = vec![
+        TrialRecord {
+            grades: grader::grade(&sc, &base_r, &o),
+            result: base_r,
+            oracle: o.clone(),
+        },
+        TrialRecord {
+            grades: grader::grade(&sc, &cur_r, &o),
+            result: cur_r,
+            oracle: o,
+        },
+    ];
+    let sc_refs = vec![&sc];
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    let contract = lines
+        .iter()
+        .find(|l| l.check.starts_with("ceiling-contract S17"))
+        .expect("ceiling-contract gate line");
+    assert_eq!(
+        contract.pass,
+        Some(false),
+        "S17 contract must fail: {contract:?}"
+    );
+    assert!(
+        blocked,
+        "ship gate must block when CeilingValid has failures > 0"
+    );
+}
+
+// Positive control: clean CeilingValid trial passes both contract and gate.
+#[test]
+fn ship_gate_ceiling_valid_clean_passes() {
+    let sc = scenario("S17");
+    let mut cur_r = clean_result("S17", "rustress", "current");
+    cur_r.requests = Some(600);
+    cur_r.success = Some(600);
+    cur_r.failures = Some(0);
+    cur_r.p99_ms = Some(2.0);
+    let mut o = clean_oracle(600);
+    o.observed_arrival_rate = Some(200.0);
+    let records = vec![TrialRecord {
+        grades: grader::grade(&sc, &cur_r, &o),
+        result: cur_r,
+        oracle: o,
+    }];
+    let sc_refs = vec![&sc];
+    let (lines, blocked) = report::ship_gate_verdict(&records, &sc_refs);
+    let contract = lines
+        .iter()
+        .find(|l| l.check.starts_with("ceiling-contract S17"))
+        .expect("ceiling-contract gate line");
+    assert_eq!(
+        contract.pass,
+        Some(true),
+        "clean S17 must pass: {contract:?}"
+    );
+    assert!(!blocked, "clean S17 must not block ship gate");
+}
+
+// MUTANT: oracle observed_arrival_rate divides lifetime requests by the
+// retained ring span (10x inflated above RING_CAP) or uses N instead of N-1.
+#[test]
+fn arrival_rate_from_ring_uses_retained_window_minus_one() {
+    use std::collections::VecDeque;
+    // 5 arrivals spaced 100 ms apart span 400 ms -> exact rate is 4 / 0.4s = 10.0 req/s.
+    let small: VecDeque<f64> = vec![0.0, 100.0, 200.0, 300.0, 400.0].into_iter().collect();
+    let rate = target::arrival_rate_from_ring(&small).expect("rate computed");
+    assert!(
+        (rate - 10.0).abs() < 1e-6,
+        "expected 10.0/s (N-1 fencepost), got {rate}"
+    );
+    // Single or zero arrivals must return None.
+    let one: VecDeque<f64> = vec![42.0].into_iter().collect();
+    assert_eq!(target::arrival_rate_from_ring(&one), None);
+    let empty: VecDeque<f64> = VecDeque::new();
+    assert_eq!(target::arrival_rate_from_ring(&empty), None);
+}
+
+// MUTANT: /chunked grader compares against oracle.bytes_sent_body (0 for
+// streaming handlers) instead of body_bytes * oracle.requests.
+#[test]
+fn chunked_bytes_exact_grades_streamed_body() {
+    let sc = scenario("S30");
+    let mut r = clean_result("S30", "rustress", "current");
+    r.requests = Some(150);
+    r.success = Some(150);
+    r.bytes = Some(150 * 512);
+    let mut o = clean_oracle(150);
+    o.bytes_sent_body = 0; // streaming handler returns before emitting chunks
+    o.observed_arrival_rate = Some(50.0);
+    let grades = grader::grade(&sc, &r, &o);
+    assert!(
+        overall_pass(&grades),
+        "exact chunked bytes must pass: {grades:?}"
+    );
+    r.bytes = Some(150 * 511);
+    let bad = grader::grade(&sc, &r, &o);
+    assert!(!overall_pass(&bad), "short chunked bytes must fail");
+    assert!(has_fail(&bad, "byte-count-mismatch"), "{bad:?}");
+}
+
+// MUTANT: /error-mix rejects non-200 responses via global trial-zero-failures
+// or ignores oracle 200 vs non-200 status counts.
+#[test]
+fn error_mix_grades_status_counts_and_bytes() {
+    let sc = scenario("S31");
+    let mut r = clean_result("S31", "rustress", "current");
+    r.requests = Some(300);
+    r.success = Some(180);
+    r.failures = Some(120);
+    r.bytes = Some(300 * 64);
+    let mut o = clean_oracle(300);
+    o.statuses.insert("200".to_string(), 180);
+    o.statuses.insert("500".to_string(), 60);
+    o.statuses.insert("429".to_string(), 60);
+    let grades = grader::grade(&sc, &r, &o);
+    assert!(
+        overall_pass(&grades),
+        "matching error-mix counts must pass: {grades:?}"
+    );
+    r.success = Some(200);
+    r.failures = Some(100);
+    let bad = grader::grade(&sc, &r, &o);
+    assert!(!overall_pass(&bad), "mismatched error-mix must fail");
+    assert!(has_fail(&bad, "error-mix-mismatch"), "{bad:?}");
+}
+
+// MUTANT: distinct_peers_proxy is never graded, allowing a broken connection
+// pool that opens one TCP socket per request to pass silently.
+#[test]
+fn connection_reuse_grades_distinct_peers_proxy() {
+    let sc = scenario("S01");
+    let r = clean_result("S01", "rustress", "current");
+    let mut bad_o = clean_oracle(300);
+    bad_o.distinct_peers_proxy = 300;
+    let bad = grader::grade(&sc, &r, &bad_o);
+    assert!(
+        has_fail(&bad, "connection-reuse-poor"),
+        "1:1 distinct peers must fail reuse check: {bad:?}"
+    );
+    let mut good_o = clean_oracle(300);
+    good_o.distinct_peers_proxy = 10;
+    let good = grader::grade(&sc, &r, &good_o);
+    assert!(
+        overall_pass(&good),
+        "reused keep-alive pool must pass: {good:?}"
+    );
+}
+
+// MUTANT: A/B delta section includes skipped/failed trials, producing absurd
+// RSS percentage deltas.
+#[test]
+fn report_ab_delta_excludes_skipped_and_failed_trials() {
+    let sc = scenario("S01");
+    let mut base_ok = clean_result("S01", "rustress", "baseline");
+    base_ok.peak_rss_kb = Some(20_000);
+    let mut base_bad = clean_result("S01", "rustress", "baseline");
+    base_bad.status = "spawn-failed".to_string();
+    base_bad.peak_rss_kb = Some(1_000);
+    let mut cur_ok = clean_result("S01", "rustress", "current");
+    cur_ok.peak_rss_kb = Some(20_000);
+    let o = clean_oracle(300);
+    let records = vec![
+        TrialRecord {
+            grades: grader::grade(&sc, &base_ok, &o),
+            result: base_ok,
+            oracle: o.clone(),
+        },
+        TrialRecord {
+            grades: grader::grade(&sc, &base_bad, &o),
+            result: base_bad,
+            oracle: o.clone(),
+        },
+        TrialRecord {
+            grades: grader::grade(&sc, &cur_ok, &o),
+            result: cur_ok,
+            oracle: o,
+        },
+    ];
+    let tmp = std::env::temp_dir().join("rustress_eval_delta_test.md");
+    let meta = report::ReportMeta {
+        tier: "smoke".to_string(),
+        split: "dev".to_string(),
+        trials: 1,
+        ..Default::default()
+    };
+    report::write_report(&records, &[&sc], &meta, &tmp).expect("write report");
+    let content = std::fs::read_to_string(&tmp).expect("read report");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        content.contains("peak RSS KiB +0.0% (20000.0 -> 20000.0)"),
+        "delta must exclude spawn-failed baseline trial:\n{content}"
+    );
+}
+
+// MUTANT: wrk2 fabricates rate = users * 1000 in closed-loop users mode.
+#[test]
+fn wrk2_users_mode_is_skipped_not_applicable() {
+    use adapters::LoadToolAdapter;
+    let mut ctx = ctx_for("S24", "wrk2", "wrk2");
+    ctx.rate = None;
+    ctx.users = Some(20);
+    let res = adapters::wrk2::Wrk2Adapter.run(&ctx);
+    assert_eq!(res.status, "skipped-not-applicable");
+    assert!(
+        res.notes
+            .iter()
+            .any(|n| n.contains("closed-loop users mode")),
+        "notes should explain skip: {:?}",
+        res.notes
+    );
+}

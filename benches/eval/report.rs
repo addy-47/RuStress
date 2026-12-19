@@ -234,6 +234,8 @@ pub fn ship_gate_verdict(
             GradeKind::FlatAccuracy
             | GradeKind::BimodalAccuracy
             | GradeKind::BytesExact { .. }
+            | GradeKind::ChunkedBytesExact { .. }
+            | GradeKind::ErrorMix
             | GradeKind::TemplatedUsers => {
                 let ok = !cur.is_empty() && passes == cur.len();
                 push(
@@ -267,10 +269,20 @@ pub fn ship_gate_verdict(
                 );
             }
             GradeKind::CeilingValid => {
-                // Ceiling is reported as a curve (card): the gate is
-                // the numeric baseline comparison, not zero-shed at a
-                // fixed overload rate. Deltas are named in the delta
-                // section either way.
+                // Every current ceiling trial must pass overall_pass
+                // (zero failures, zero shed, valid measurement, count
+                // exactness, p99 bound, queue-wait bound).
+                let ok_contract = !cur.is_empty() && passes == cur.len();
+                push(
+                    &format!("ceiling-contract {} {}", sc.id, sc.name),
+                    Some(ok_contract),
+                    format!(
+                        "{rate}; ceiling requires every current trial to pass overall_pass (zero failures/shed, valid, p99, queue wait)"
+                    ),
+                    &mut lines,
+                    &mut blocked,
+                );
+                // Baseline throughput comparison when paired.
                 let base: Vec<&TrialRecord> = records
                     .iter()
                     .filter(|r| {
@@ -288,7 +300,7 @@ pub fn ship_gate_verdict(
                             &format!("ceiling-vs-baseline {} {}", sc.id, sc.name),
                             Some(ok),
                             format!(
-                                "median completed current {c:.0} vs baseline {b:.0} (within-noise floor 99%); zero-shed detail in pillar table"
+                                "median completed current {c:.0} vs baseline {b:.0} (within-noise floor 99%)"
                             ),
                             &mut lines,
                             &mut blocked,
@@ -435,8 +447,8 @@ pub fn write_report(
             continue;
         }
         out.push_str(&format!("## Pillar {pillar}\n\n"));
-        out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str("| Scenario | Side | n | pass^k | pass@k | pass% 95% CI | med req | med peers | med p50 ms | med p95 ms | med p99 ms | p99 range | med peak RSS KiB | med CPU µs/succ | taxonomies |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in &pillar_groups {
             let timed: Vec<&TrialRecord> = gr
                 .records
@@ -477,7 +489,7 @@ pub fn write_report(
                 .collect();
             let p99s: Vec<f64> = timed.iter().filter_map(|r| r.result.p99_ms).collect();
             out.push_str(&format!(
-                "| {} {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.scenario.name,
                 gr.scenario.cuj,
@@ -487,6 +499,7 @@ pub fn write_report(
                 pass_at,
                 ci,
                 fmt_opt(med(&timed, |r| r.result.requests.map(|x| x as f64)), 0),
+                fmt_opt(med(&timed, |r| Some(r.oracle.distinct_peers_proxy as f64)), 0),
                 fmt_opt(med(&timed, |r| r.result.p50_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.p95_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.p99_ms), 1),
@@ -509,11 +522,19 @@ pub fn write_report(
     for sc in scenarios.iter() {
         let base: Vec<&TrialRecord> = records
             .iter()
-            .filter(|r| r.result.scenario_id == sc.id && r.result.side == "baseline")
+            .filter(|r| {
+                r.result.scenario_id == sc.id
+                    && r.result.side == "baseline"
+                    && r.result.status == "ok"
+            })
             .collect();
         let cur: Vec<&TrialRecord> = records
             .iter()
-            .filter(|r| r.result.scenario_id == sc.id && r.result.side == "current")
+            .filter(|r| {
+                r.result.scenario_id == sc.id
+                    && r.result.side == "current"
+                    && r.result.status == "ok"
+            })
             .collect();
         if base.is_empty() || cur.is_empty() {
             continue;
@@ -616,9 +637,9 @@ pub fn write_report(
         }
         out.push('\n');
         out.push_str(
-            "| Scenario | Tool | n | pass^k | pass@k | med p99 ms | med CPU µs/succ | taxonomies |\n",
+            "| Scenario | Tool | n | pass^k | pass@k | med req | med p50 ms | med p95 ms | med p99 ms | med peak RSS KiB | med CPU µs/succ | taxonomies |\n",
         );
-        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
         for gr in groups(records, scenarios)
             .iter()
             .filter(|gr| !["baseline", "current"].contains(&gr.side))
@@ -655,13 +676,17 @@ pub fn write_report(
                 format!("{:.2}", pass_at_k(passes, n, meta.trials.max(1)))
             };
             out.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 gr.scenario.id,
                 gr.side,
                 n,
                 passk,
                 pass_at,
+                fmt_opt(med(&timed, |r| r.result.requests.map(|x| x as f64)), 0),
+                fmt_opt(med(&timed, |r| r.result.p50_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.p95_ms), 1),
                 fmt_opt(med(&timed, |r| r.result.p99_ms), 1),
+                fmt_opt(med(&timed, |r| r.result.peak_rss_kb.map(|x| x as f64)), 0),
                 fmt_opt(med(&timed, |r| r.result.cpu_micros_per_request()), 1),
                 if tax.is_empty() {
                     "—".to_string()
@@ -732,7 +757,7 @@ pub fn write_report(
             .to_string(),
     );
     unverified.push(
-        "Oracle /infinite and /chunked stream bytes are not counted server-side (handler returns first)."
+        "Oracle /infinite, /infinite-fast, and /chunked stream bytes are not counted server-side (handler returns first)."
             .to_string(),
     );
     for line in &unverified {

@@ -58,7 +58,18 @@ impl LoadToolAdapter for VegetaAdapter {
             // the tool. Default (unlimited) keeps byte accounting real.
         ];
         match (ctx.rate, ctx.users) {
-            (Some(rate), _) => args.push(format!("-rate={rate}/1s")),
+            (Some(rate), _) => {
+                args.push(format!("-rate={rate}/1s"));
+                if let Some(c) = ctx.max_concurrency {
+                    args.push(format!("-workers={c}"));
+                    args.push(format!("-max-workers={c}"));
+                } else {
+                    result.notes.push(
+                        "vegeta rate mode uses default dynamic worker pool (-workers/-max-workers only pinned in users or capped scenarios)"
+                            .to_string(),
+                    );
+                }
+            }
             (None, Some(users)) => {
                 args.push("-rate=0".to_string());
                 args.push(format!("-workers={users}"));

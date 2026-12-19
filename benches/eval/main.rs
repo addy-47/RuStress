@@ -209,10 +209,12 @@ async fn run_one(
                 &format!("oracle start failed: {e}"),
             );
             result.status = "spawn-failed".to_string();
+            let oracle = Default::default();
+            let grades = grader::grade(scenario, &result, &oracle);
             return TrialRecord {
                 result,
-                oracle: Default::default(),
-                grades: vec![],
+                oracle,
+                grades,
             };
         }
     };
@@ -623,9 +625,12 @@ fn skipped_record(
         trial_label: label.to_string(),
         pin_cpu: pin,
     };
+    let result = adapters::TrialResult::skipped(&ctx, status, note);
+    let oracle = Default::default();
+    let grades = grader::grade(scenario, &result, &oracle);
     TrialRecord {
-        result: adapters::TrialResult::skipped(&ctx, status, note),
-        oracle: Default::default(),
-        grades: vec![],
+        result,
+        oracle,
+        grades,
     }
 }

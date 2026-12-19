@@ -65,6 +65,10 @@ impl LoadToolAdapter for K6Adapter {
         if let Some(rate) = ctx.rate {
             args.push("--rps".to_string());
             args.push(rate.to_string());
+            result.notes.push(
+                "k6 uses --vus/--rps ceiling (not constant-arrival-rate open-loop executor); arrival rate may undershoot under high latency"
+                    .to_string(),
+            );
         }
         if ctx.request_timeout_secs.is_some() {
             result.notes.push(
@@ -181,7 +185,7 @@ fn parse_summary(r: &mut TrialResult, text: &str) {
         }
     }
     r.notes.push(
-        "k6 bytes = data_received (includes HTTP headers); avg_queue_wait and dropped not reported"
+        "k6 bytes = data_received (includes HTTP headers; not comparable to oracle body-only BytesExact); avg_queue_wait and dropped not reported"
             .to_string(),
     );
 }
