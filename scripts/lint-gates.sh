@@ -2,6 +2,10 @@
 # Mechanical review gates (docs/engine/RULES.md, Stack conventions §6). Deterministic checks that
 # prose rules kept missing. Run: ./scripts/lint-gates.sh
 # Exit 1 if any gate fails. Exceptions are listed per-check with reasons.
+# Gates 18-20 guard the TUI: colour ownership, both-direction view cycling,
+# and history inspect-in-place. Gate 21 guards the async hot path against
+# synchronous std::fs; Gate 22 guards persistence modules against non-atomic
+# fs::write (see each gate).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -324,5 +328,245 @@ hits=$(grep -rn '\.notified()' src/ 2>/dev/null | grep -vE ':[0-9]+:\s*//' | whi
   fi
 done)
 [ -z "$hits" ]; check "Notify::notified() calls .enable() before await" $? "$hits"
+
+# 18. Colour ownership. Two halves:
+#     a) Color::Reset in theme.rs only inside terminal_theme()/monochrome()
+#        (the two palettes that intentionally follow the terminal);
+#     b) no raw Color::Rgb/Indexed/named literal anywhere else in src/tui/.
+#        Views paint with theme fields, never hard-coded colours.
+#     Methods are detected by their 4-space rustfmt closing brace; cfg(test)
+#     mod tests is out of scope.
+opaque_color_hits() {
+  awk '
+  { a[FNR] = $0; n = FNR }
+  END {
+    fn = ""
+    for (i = 1; i <= n; i++) {
+      L = a[i]
+      if (L ~ /^[ \t]*#\[cfg\(test\)\]/) {
+        j = i + 1
+        while (j <= n && a[j] ~ /^[ \t]*$/) j++
+        if (j <= n && a[j] ~ /^[ \t]*mod[ \t]+tests/) break
+      }
+      if (L ~ /^[ \t]*\/\//) continue
+      if (match(L, /fn[ \t]+[A-Za-z0-9_]+/)) {
+        t = L; sub(/.*fn[ \t]+/, "", t); sub(/[^A-Za-z0-9_].*/, "", t)
+        fn = t
+      }
+      if (L ~ /Color::Reset/ && fn != "terminal_theme" && fn != "monochrome")
+        print FILENAME ":" i ": " L
+      if (L ~ /^    \}[ \t]*$/) fn = ""
+    }
+  }' src/tui/theme.rs
+  for f in $(find src/tui -name '*.rs' ! -name theme.rs); do
+    awk '
+    { a[FNR] = $0; n = FNR }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (a[i] ~ /^[ \t]*#\[cfg\(test\)\]/) {
+          j = i + 1
+          while (j <= n && a[j] ~ /^[ \t]*$/) j++
+          if (j <= n && a[j] ~ /^[ \t]*mod[ \t]+tests/) break
+        }
+        if (a[i] ~ /^[ \t]*\/\//) continue
+        if (a[i] ~ /Color::(Rgb|Indexed|Red|Green|Yellow|Blue|Magenta|Cyan|Gray|DarkGray|LightRed|LightGreen|LightYellow|LightBlue|LightMagenta|LightCyan|White|Black)/)
+          print FILENAME ":" i ": " a[i]
+      }
+    }' "$f"
+  done
+}
+hits=$(opaque_color_hits)
+[ -z "$hits" ]; check "TUI colours owned by theme.rs" $? "$hits"
+
+# 19. Both-direction view cycling: Shift+Right AND Shift+Left handled in
+#     src/tui/. A one-way binding silently traps the operator on the last
+#     view. A key counts as handled when SHIFT is on its line or within the
+#     6 lines above it (the modifier check precedes the match).
+bidirectional_view_hits() {
+  awk '
+  FNR == 1 { delete lines; in_tests = 0; pending = 0 }
+  {
+    if (pending) {
+      if ($0 ~ /^[ \t]*mod[ \t]+tests/) in_tests = 1
+      if ($0 !~ /^[ \t]*$/) pending = 0
+    }
+    if (!in_tests && $0 ~ /^[ \t]*#\[cfg\(test\)\]/) { pending = 1; next }
+    if (in_tests) next
+    lines[FNR] = $0
+    if ($0 ~ /KeyCode::Right/) {
+      for (j = FNR; j > FNR - 7 && j >= 1; j--)
+        if (lines[j] ~ /KeyModifiers::SHIFT/) { right = 1; break }
+    }
+    if ($0 ~ /KeyCode::Left/) {
+      for (j = FNR; j > FNR - 7 && j >= 1; j--)
+        if (lines[j] ~ /KeyModifiers::SHIFT/) { left = 1; break }
+    }
+  }
+  END {
+    if (!right) print "Shift+Right is not handled"
+    if (!left) print "Shift+Left is not handled"
+  }' $(find src/tui -name '*.rs')
+}
+hits=$(bidirectional_view_hits)
+[ -z "$hits" ]; check "Shift+Left and Shift+Right both cycle views" $? "$hits"
+
+# 20. History inspect stays in place: selecting or clicking a saved run must
+#     not switch the active view. The only view jump allowed is the explicit
+#     `r` load arm (HistoryAction::ReloadConfig); Enter must inspect in place.
+history_inplace_hits() {
+  awk '
+  /AppView::History => match self\.history_view\.handle_key/ { active = 1; depth = 0; arm = "" }
+  active {
+    if ($0 ~ /HistoryAction::ReloadConfig/) arm = "reload"
+    else if ($0 ~ /HistoryAction::Notice/) arm = "notice"
+    else if ($0 ~ /HistoryAction::None/) arm = "none"
+    if ($0 ~ /self\.view[ \t]*=/ && arm != "reload") print FILENAME ":" FNR ": " $0
+    o = gsub(/\{/, "{")
+    c = gsub(/\}/, "}")
+    depth += o - c
+    if (depth <= 0 && o + c > 0) active = 0
+  }' src/tui/app.rs
+  grep -qE 'KeyCode::Enter[ \t]*=>[ \t]*HistoryAction::None' src/tui/views/history.rs \
+    || echo "history.rs: Enter no longer inspects in place"
+}
+hits=$(history_inplace_hits)
+[ -z "$hits" ]; check "history inspect stays in place" $? "$hits"
+
+# 21. No synchronous std::fs on the async hot path. executor.rs runs per
+#     request and templates/engine.rs renders per request; a blocking file
+#     read there parks a Tokio worker. A hit is a synchronous fs call
+#     (std::fs::, aliased fs::, File::open) inside a function body unless it
+#     is inside spawn_blocking(...) or the function is construction
+#     (new/compile/parse/preload/...). tokio::fs is async and never matches.
+#     #[cfg(test)] sections are out of scope. Char/byte literals (b'{') are
+#     skipped while tracking braces, so parser code cannot desync the scan.
+no_sync_fs_in_hot_path() {
+  awk '
+  function strip_line(s,   out,i,c,nc,instr,esc,inblock,j,sq) {
+    sq = "\047"
+    out = ""; instr = 0; esc = 0
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1); nc = substr(s, i + 1, 1)
+      if (inblock) { if (c == "*" && nc == "/") { inblock = 0; i++ } continue }
+      if (instr) {
+        if (esc) esc = 0
+        else if (c == "\\") esc = 1
+        else if (c == "\"") { instr = 0; out = out "\"" }
+        continue
+      }
+      if (c == "\"") { instr = 1; continue }
+      if (c == sq) {
+        # char/byte literal vs lifetime: b{ is data, &a is syntax
+        if (substr(s, i + 1, 1) == "\\") {
+          j = i + 2
+          while (j <= length(s) && substr(s, j, 1) != sq) j++
+          i = j
+          continue
+        }
+        if (substr(s, i + 2, 1) == sq) { i = i + 2; continue }
+        out = out c
+        continue
+      }
+      if (c == "/" && nc == "/") break
+      if (c == "/" && nc == "*") { inblock = 1; i++; continue }
+      out = out c
+    }
+    return out
+  }
+  { line[NR] = strip_line($0); n = NR }
+  END {
+    depth = 0; pdepth = 0
+    fn_state = 0; fn_name = ""; fn_depth = 0; pending = 0
+    sb_depth = -1
+    for (i = 1; i <= n; i++) {
+      L = line[i]
+      if (depth == 0 && L ~ /^[ \t]*#\[cfg\(test\)\]/) break
+
+      # Function start (impl and free fns alike). A trait declaration
+      # (fn x();) is discarded before it can capture later lines.
+      if (fn_state == 0 && !pending && match(L, /(^|[^A-Za-z0-9_])fn[ \t]+[A-Za-z0-9_]+/)) {
+        t = L; sub(/.*fn[ \t]+/, "", t); sub(/[^A-Za-z0-9_].*/, "", t)
+        fn_name = t
+        if (index(L, "{") && (!index(L, ";") || index(L, "{") < index(L, ";"))) {
+          fn_state = 1; fn_depth = depth
+        } else if (index(L, ";")) {
+          fn_name = ""
+        } else {
+          pending = 1
+        }
+      } else if (pending) {
+        if (index(L, "{")) { pending = 0; fn_state = 1; fn_depth = depth }
+        else if (index(L, ";")) { pending = 0; fn_name = "" }
+      }
+
+      # Paren depth just inside a spawn_blocking( call on this line.
+      p = index(L, "spawn_blocking")
+      sb_open_at = 0
+      if (p > 0) {
+        for (j = p + length("spawn_blocking"); j <= length(L); j++) {
+          if (substr(L, j, 1) == "(") { sb_open_at = j; break }
+          if (substr(L, j, 1) !~ /[ \t]/) break
+        }
+      }
+
+      # Judge synchronous fs (tokio::fs is async and removed first).
+      judged = L
+      gsub(/tokio::fs::[A-Za-z_]+/, "", judged)
+      fs_hit = (judged ~ /fs::/ || judged ~ /File::(open|create)/)
+      construction = (fn_name ~ /^(new|default|compile|compile_name|compile_once|parse|preload_literal_files|register_functions)$/)
+      if (fs_hit && fn_state == 1 && sb_depth == -1 && !construction) print i ": " L
+
+      # Update brace/paren depth and spawn_blocking state.
+      for (j = 1; j <= length(L); j++) {
+        c = substr(L, j, 1)
+        if (c == "{") depth++
+        else if (c == "}") depth--
+        else if (c == "(") { pdepth++; if (j == sb_open_at) sb_depth = pdepth }
+        else if (c == ")") { pdepth--; if (sb_depth != -1 && pdepth < sb_depth) sb_depth = -1 }
+      }
+      if (sb_depth != -1 && pdepth < sb_depth) sb_depth = -1
+
+      if (fn_state == 1 && depth == fn_depth) { fn_state = 0; fn_name = "" }
+    }
+  }' "$@"
+}
+hits=$(no_sync_fs_in_hot_path src/runner/executor.rs src/templates/engine.rs)
+[ -z "$hits" ]; check "no synchronous std::fs in async hot paths" $? "$hits"
+
+# 22. Persistence writes must be atomic (temp file + rename), never a raw
+#     fs::write to the final path: a crash mid-write must not leave a torn
+#     config/history/collection file. Scope: src/history/, src/collections/
+#     (when present), src/tui/theme.rs, and src/cli/. A write whose line names
+#     a tmp/temp path is the allowed first leg of temp+rename; history export
+#     destinations (`dest`) are caller-owned output, not store persistence
+#     (documented exception). #[cfg(test)] mod tests sections are out of
+#     scope; a cfg(test) item elsewhere in the file does not exempt the rest.
+raw_fs_write_hits() {
+  for file in "$@"; do
+    awk '
+    { a[FNR] = $0; n = FNR }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (a[i] ~ /^[ \t]*#\[cfg\(test\)\]/) {
+          j = i + 1
+          while (j <= n && a[j] ~ /^[ \t]*$/) j++
+          if (j <= n && a[j] ~ /^[ \t]*mod[ \t]+tests/) break
+        }
+        if (a[i] ~ /fs::write/) {
+          line = tolower(a[i])
+          if (line !~ /tmp|temp|dest/) print FILENAME ":" i ": " a[i]
+        }
+      }
+    }' "$file"
+  done
+}
+persistence_files=$( {
+  [ -d src/history ] && find src/history -name '*.rs'
+  [ -d src/collections ] && find src/collections -name '*.rs'
+  [ -f src/tui/theme.rs ] && echo src/tui/theme.rs
+  [ -d src/cli ] && find src/cli -name '*.rs'
+} 2>/dev/null )
+hits=$(raw_fs_write_hits $persistence_files)
+[ -z "$hits" ]; check "no raw fs::write in persistence modules" $? "$hits"
 
 exit $fail
