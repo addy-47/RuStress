@@ -85,14 +85,17 @@ struct PtySession {
     stdin: Option<ChildStdin>,
     screen: Arc<std::sync::Mutex<Vec<u8>>>,
     reader: Option<tokio::task::JoinHandle<()>>,
+    _data_dir: tempfile::TempDir,
 }
 
 impl PtySession {
     /// Spawn `script -qec <inner> /dev/null` with piped stdin/stdout.
     fn spawn(inner: &str) -> Self {
+        let data_dir = tempfile::tempdir().expect("temp data dir for PTY isolation");
         let mut child = Command::new("script")
             .args(["-qec", inner, "/dev/null"])
             .env("TERM", "xterm-256color")
+            .env("RUSTRESS_DATA_DIR", data_dir.path())
             .env_remove("NO_COLOR")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -127,6 +130,7 @@ impl PtySession {
             stdin,
             screen,
             reader: Some(reader),
+            _data_dir: data_dir,
         }
     }
 
@@ -1279,5 +1283,111 @@ async fn sigint_during_a_shed_tui_run_exits_130_not_1_and_exports() {
     assert!(
         total > 0,
         "the partial export must describe the pre-signal run: {summary}"
+    );
+}
+
+#[test]
+fn default_theme_paints_every_cell_opaque() {
+    use ratatui::style::Color;
+    use rustress::tui::ThemeName;
+
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    app.set_theme(ThemeName::Rustress, false);
+    for view in [AppView::Runner, AppView::Dashboard, AppView::History] {
+        app.view = view;
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| app.render(frame, frame.area()))
+            .expect("frame draws");
+        let buf = terminal.backend().buffer();
+        for (idx, cell) in buf.content().iter().enumerate() {
+            let x = idx as u16 % buf.area.width;
+            let y = idx as u16 / buf.area.width;
+            assert_ne!(
+                cell.bg,
+                Color::Reset,
+                "view {view:?} cell ({x},{y}) {:?} leaked transparent Color::Reset",
+                cell.symbol()
+            );
+        }
+    }
+}
+
+#[test]
+fn shift_left_and_shift_right_cycle_views_both_directions() {
+    let mut app = App::new(cfg_for("http://127.0.0.1:9/x"));
+    let shift_left = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+    let shift_right = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
+
+    assert_eq!(app.view, AppView::Runner);
+    assert!(!app.handle_key(shift_right));
+    assert_eq!(app.view, AppView::Dashboard);
+    assert!(!app.handle_key(shift_right));
+    assert_eq!(app.view, AppView::History);
+    assert!(!app.handle_key(shift_right));
+    assert_eq!(app.view, AppView::Runner);
+
+    assert!(!app.handle_key(shift_left));
+    assert_eq!(app.view, AppView::History);
+    assert!(!app.handle_key(shift_left));
+    assert_eq!(app.view, AppView::Dashboard);
+    assert!(!app.handle_key(shift_left));
+    assert_eq!(app.view, AppView::Runner);
+}
+
+#[test]
+fn history_click_and_enter_inspect_in_place_only_r_loads_setup() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use rustress::history::{HistoryEntry, HistoryStore};
+
+    let dir = tempfile::tempdir().expect("temp history dir");
+    let store = HistoryStore::new(dir.path().join("runs"));
+    let cfg = cfg_for("http://127.0.0.1:8080/one");
+    let snap = StatsSnapshot {
+        requests: 100,
+        success: 100,
+        ..StatsSnapshot::default()
+    };
+    let mut e1 = HistoryEntry::from_run(&cfg, &snap);
+    e1.id = "1000-000000001".to_string();
+    e1.timestamp = 1000;
+    let mut e2 = HistoryEntry::from_run(&cfg_for("http://127.0.0.1:8080/two"), &snap);
+    e2.id = "2000-000000001".to_string();
+    e2.timestamp = 2000;
+    store.save(&e1).expect("save e1");
+    store.save(&e2).expect("save e2");
+
+    let mut app = App::new(cfg);
+    app.history_view = rustress::tui::views::HistoryView::new(Some(store));
+    app.view = AppView::History;
+
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| app.render(frame, frame.area()))
+        .expect("draw history");
+
+    // Click second entry row: must select index 1 and stay in History view.
+    let second_row = app.history_view.row_rects[1];
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: second_row.x + 1,
+        row: second_row.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.view, AppView::History);
+    assert_eq!(app.history_view.selected, 1);
+
+    // Pressing Enter stays in History view (inspect only).
+    assert!(!app.handle_key(key(KeyCode::Enter)));
+    assert_eq!(app.view, AppView::History);
+
+    // Pressing 'r' loads that entry's config into Setup.
+    assert!(!app.handle_key(char_key('r')));
+    assert_eq!(app.view, AppView::Runner);
+    assert_eq!(
+        app.runner_view.inputs[0].1.value(),
+        "http://127.0.0.1:8080/one"
     );
 }

@@ -15,7 +15,8 @@ pub enum CommandId {
     SwitchToConfig,
     SwitchToDashboard,
     SwitchToHistory,
-    ToggleView,
+    NextView,
+    PrevView,
     NextField,
     PrevField,
     ToggleMode,
@@ -110,38 +111,47 @@ pub static COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: CommandId::SwitchToConfig,
-        title: "Show Setup view",
+        title: "Setup",
         short: "setup",
         group: "View",
-        keybind: "Ctrl+B c",
-        leader_key: Some('c'),
+        keybind: "Ctrl+B 1",
+        leader_key: Some('1'),
         contexts: NON_TEXT_VIEWS,
     },
     CommandDef {
         id: CommandId::SwitchToDashboard,
-        title: "Show Live Dashboard",
+        title: "Dashboard",
         short: "dash",
         group: "View",
-        keybind: "Ctrl+B d",
-        leader_key: Some('d'),
+        keybind: "Ctrl+B 2",
+        leader_key: Some('2'),
         contexts: &[HintContext::Config, HintContext::History],
     },
     CommandDef {
         id: CommandId::SwitchToHistory,
-        title: "Show History view",
+        title: "History",
         short: "history",
         group: "View",
-        keybind: "Ctrl+B y",
-        leader_key: Some('y'),
+        keybind: "Ctrl+B 3",
+        leader_key: Some('3'),
         contexts: &[HintContext::Config, HintContext::Dashboard],
     },
     CommandDef {
-        id: CommandId::ToggleView,
-        title: "Cycle view",
-        short: "view",
+        id: CommandId::NextView,
+        title: "Next view",
+        short: "next view",
         group: "View",
-        keybind: "Shift+Left/Right",
+        keybind: "Shift+Right",
         leader_key: Some('v'),
+        contexts: ALL_VIEWS,
+    },
+    CommandDef {
+        id: CommandId::PrevView,
+        title: "Prev view",
+        short: "prev view",
+        group: "View",
+        keybind: "Shift+Left",
+        leader_key: None,
         contexts: ALL_VIEWS,
     },
     CommandDef {
@@ -242,7 +252,7 @@ pub fn hints_for(ctx: &KeyCtx) -> Vec<(&'static str, &'static str)> {
             CommandId::SwitchToConfig => ctx.view != HintContext::Config,
             CommandId::SwitchToDashboard => ctx.view != HintContext::Dashboard,
             CommandId::SwitchToHistory => ctx.view != HintContext::History,
-            CommandId::ToggleView => true,
+            CommandId::NextView | CommandId::PrevView => true,
             _ => true,
         };
         if !effective || seen.contains(&def.keybind) {
@@ -321,11 +331,13 @@ pub fn dispatch_key(key: KeyEvent, ctx: &KeyCtx) -> Option<Dispatch> {
             Some(Dispatch::Consume)
         };
     }
-    if !in_dialog
-        && key.modifiers == KeyModifiers::SHIFT
-        && matches!(key.code, KeyCode::Left | KeyCode::Right)
-    {
-        return Some(Dispatch::Command(CommandId::ToggleView));
+    if !in_dialog && key.modifiers == KeyModifiers::SHIFT {
+        if key.code == KeyCode::Right {
+            return Some(Dispatch::Command(CommandId::NextView));
+        }
+        if key.code == KeyCode::Left {
+            return Some(Dispatch::Command(CommandId::PrevView));
+        }
     }
     if !in_dialog
         && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
@@ -424,14 +436,34 @@ mod tests {
     #[test]
     fn view_switch_hint_labels_the_other_view() {
         let in_config = hints_for(&ctx(HintContext::Config));
-        assert!(in_config.iter().any(|(_, t)| *t == "Show Live Dashboard"));
-        assert!(!in_config.iter().any(|(_, t)| *t == "Show Setup view"));
+        assert!(in_config.iter().any(|(_, t)| *t == "Dashboard"));
+        assert!(!in_config.iter().any(|(_, t)| *t == "Setup"));
         let in_dash = hints_for(&ctx(HintContext::Dashboard));
-        assert!(in_dash.iter().any(|(_, t)| *t == "Show Setup view"));
-        assert!(!in_dash.iter().any(|(_, t)| *t == "Show Live Dashboard"));
+        assert!(in_dash.iter().any(|(_, t)| *t == "Setup"));
+        assert!(!in_dash.iter().any(|(_, t)| *t == "Dashboard"));
         let in_hist = hints_for(&ctx(HintContext::History));
-        assert!(in_hist.iter().any(|(_, t)| *t == "Show Setup view"));
-        assert!(in_hist.iter().any(|(_, t)| *t == "Show Live Dashboard"));
+        assert!(in_hist.iter().any(|(_, t)| *t == "Setup"));
+        assert!(in_hist.iter().any(|(_, t)| *t == "Dashboard"));
+    }
+
+    #[test]
+    fn shift_left_and_shift_right_dispatch_distinct_directions() {
+        let shift_left = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+        let shift_right = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
+        for view in [
+            HintContext::Config,
+            HintContext::Dashboard,
+            HintContext::History,
+        ] {
+            assert_eq!(
+                dispatch_key(shift_left, &ctx(view)),
+                Some(Dispatch::Command(CommandId::PrevView))
+            );
+            assert_eq!(
+                dispatch_key(shift_right, &ctx(view)),
+                Some(Dispatch::Command(CommandId::NextView))
+            );
+        }
     }
 
     #[test]

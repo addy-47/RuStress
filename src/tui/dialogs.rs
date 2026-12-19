@@ -113,62 +113,9 @@ impl DialogState {
     }
 
     /// Structured Quick Guide modal (TU-17 / TU-22 / ADR-0009).
-    /// Browse-only: Enter/click select a row but execute nothing.
+    /// Renders as a 3-column reference card (no Filter bar, no highlight bar).
     pub fn help() -> Self {
-        let mut entries = vec![
-            DialogEntry::new(
-                "Quick Start — 1. Set URL & target in [1] Setup",
-                "Tab/Up/Down",
-            ),
-            DialogEntry::new(
-                "Quick Start — 2. Press Ctrl+R to start or restart",
-                "Ctrl+R",
-            ),
-            DialogEntry::new(
-                "Quick Start — 3. Observe telemetry in [2] Dashboard",
-                "Ctrl+S stop",
-            ),
-            DialogEntry::new(
-                "Quick Start — 4. Inspect past runs in [3] History",
-                "Enter/r reload",
-            ),
-            DialogEntry::new(
-                "Load Models — Open-loop (RPS): fixed arrival rate",
-                "no coord. omission",
-            ),
-            DialogEntry::new(
-                "Load Models — Closed-loop (VUs): fixed concurrent users",
-                "think time",
-            ),
-            DialogEntry::new(
-                "Validity — dropped_scheduled > 0 marks run INVALID",
-                "generator cap",
-            ),
-            DialogEntry::new(
-                "Validity — service_time != latency (queue_wait + service)",
-                "HDR p50..p99",
-            ),
-            DialogEntry::new(
-                "Validity — rss_breach_mb set marks run INVALID",
-                "memory cap",
-            ),
-        ];
-        for def in COMMANDS {
-            entries.push(DialogEntry {
-                label: format!("Key — {} — {}", def.group, def.title),
-                hint: def.keybind.to_string(),
-                command: Some(def.id),
-                theme: None,
-            });
-        }
-        for def in COMMANDS.iter().filter(|d| d.leader_key.is_some()) {
-            let ch = def.leader_key.unwrap_or(' ');
-            entries.push(DialogEntry::new(
-                format!("Leader — Ctrl+B {ch} ({})", def.short),
-                def.title,
-            ));
-        }
-        let mut dialog = Self::new("Quick Guide — Esc closes", entries);
+        let mut dialog = Self::new("Quick Guide — Esc closes", Self::registry_entries());
         dialog.is_help = true;
         dialog
     }
@@ -347,10 +294,18 @@ impl DialogState {
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        if self.is_help {
+            self.render_quick_guide(frame, area, theme);
+            return;
+        }
         self.clamp_selection();
         let popup = centered_rect(area, 70, 60);
         self.area = popup;
         frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme.surface)),
+            popup,
+        );
 
         let chunks = Layout::vertical([
             Constraint::Length(3),
@@ -438,8 +393,148 @@ impl DialogState {
             DialogKind::ThemePicker => "Up/Down preview · Enter apply · Esc revert",
         };
         frame.render_widget(
-            Paragraph::new(footer).style(theme.subtle_style()),
+            Paragraph::new(footer).style(theme.subtle_style().bg(theme.surface)),
             chunks[2],
+        );
+    }
+
+    fn render_quick_guide(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+        let popup_w = if area.width >= 104 {
+            (area.width.saturating_sub(6)).min(112)
+        } else {
+            area.width.saturating_sub(4).max(30)
+        };
+        let popup_h = if area.height >= 26 {
+            20u16.min(area.height.saturating_sub(6))
+        } else {
+            area.height.saturating_sub(6).max(12)
+        };
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(popup_h) / 2,
+            width: popup_w,
+            height: popup_h,
+        };
+        self.area = popup;
+        self.row_rects.clear();
+        frame.render_widget(Clear, popup);
+
+        let outer = Block::default()
+            .title(Span::styled(" Quick Guide ", theme.title_style()))
+            .borders(Borders::ALL)
+            .border_style(theme.focused_border_style())
+            .style(Style::default().bg(theme.surface).fg(theme.text));
+        let inner = outer.inner(popup);
+        frame.render_widget(outer, popup);
+
+        let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+
+        let quick_start = vec![
+            Line::from(Span::styled("QUICK START", theme.title_style())),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("1. Target  ", Style::default().fg(theme.secondary)),
+                Span::raw("Set URL, method,"),
+            ]),
+            Line::from("   headers, or body in Setup."),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("2. Model   ", Style::default().fg(theme.secondary)),
+                Span::raw("Pick Open-Loop"),
+            ]),
+            Line::from("   (RPS) or Closed-Loop (VUs)."),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("3. Run     ", Style::default().fg(theme.secondary)),
+                Span::raw("Pick a preset or"),
+            ]),
+            Line::from("   schedule, press Ctrl+R."),
+        ];
+
+        let concepts = vec![
+            Line::from(Span::styled("CORE CONCEPTS", theme.title_style())),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Coordinated Omission",
+                Style::default().fg(theme.secondary),
+            )),
+            Line::from("  Open-loop schedules at a"),
+            Line::from("  fixed rate even if slow."),
+            Line::from(Span::styled(
+                "Service Time vs Latency",
+                Style::default().fg(theme.secondary),
+            )),
+            Line::from("  service = target response."),
+            Line::from("  latency = queue + service."),
+            Line::from(Span::styled(
+                "Measurement Validity",
+                Style::default().fg(theme.secondary),
+            )),
+            Line::from("  Shedding or RSS breach"),
+            Line::from("  marks the run INVALID."),
+            Line::from(Span::styled(
+                "Think Time",
+                Style::default().fg(theme.secondary),
+            )),
+            Line::from("  Pause per VU (Closed-Loop)."),
+        ];
+
+        let mut bindings = vec![
+            Line::from(Span::styled("KEYBINDINGS", theme.title_style())),
+            Line::from(""),
+        ];
+        for (key, desc) in [
+            ("Ctrl+B 1/2/3", "Switch views"),
+            ("Shift+<-/->", "Prev/Next view"),
+            ("Tab / S-Tab", "Navigate fields"),
+            ("Space", "Toggle mode"),
+            ("Ctrl+R", "Start / Restart"),
+            ("Ctrl+S", "Stop run"),
+            ("Ctrl+P", "Command palette"),
+            ("Ctrl+T", "Cycle theme"),
+            ("? / F1", "Quick Guide"),
+            ("Esc", "Close / Quit"),
+        ] {
+            bindings.push(Line::from(vec![
+                Span::styled(format!("{key:<14}"), Style::default().fg(theme.primary)),
+                Span::raw(desc),
+            ]));
+        }
+
+        let card_style = Style::default().bg(theme.surface).fg(theme.text);
+        if rows[0].width >= 90 {
+            let cols = Layout::horizontal([
+                Constraint::Percentage(32),
+                Constraint::Percentage(35),
+                Constraint::Percentage(33),
+            ])
+            .split(rows[0]);
+            for (rect, lines) in [
+                (cols[0], quick_start),
+                (cols[1], concepts),
+                (cols[2], bindings),
+            ] {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_style())
+                    .style(card_style);
+                frame.render_widget(Paragraph::new(lines).style(card_style).block(block), rect);
+            }
+        } else {
+            let mut combined = Vec::new();
+            combined.extend(quick_start);
+            combined.push(Line::from(""));
+            combined.extend(concepts);
+            combined.push(Line::from(""));
+            combined.extend(bindings);
+            frame.render_widget(Paragraph::new(combined).style(card_style), rows[0]);
+        }
+
+        frame.render_widget(
+            Paragraph::new("Press Esc or click outside to close · Ctrl+C quits")
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(theme.subtle_style().bg(theme.surface)),
+            rows[1],
         );
     }
 }
@@ -538,20 +633,31 @@ mod tests {
                 .find(|entry| entry.label.contains(def.title));
             assert!(entry.is_some(), "help missing {}", def.title);
         }
-        assert!(
-            dialog
-                .entries
-                .iter()
-                .any(|e| e.label.contains("Quick Start"))
-        );
-        assert!(
-            dialog
-                .entries
-                .iter()
-                .any(|e| e.label.contains("Load Models"))
-        );
-        assert!(dialog.entries.iter().any(|e| e.label.contains("Validity")));
-        assert!(dialog.entries.iter().any(|e| e.label.contains("Leader")));
+    }
+
+    #[test]
+    fn quick_guide_renders_three_columns_without_filter_bar() {
+        let mut dialog = DialogState::help();
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(120, 32);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                dialog.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("QUICK START"));
+        assert!(text.contains("CORE CONCEPTS"));
+        assert!(text.contains("KEYBINDINGS"));
+        assert!(!text.contains("Filter:"));
     }
 
     #[test]

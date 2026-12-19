@@ -1,10 +1,12 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline};
 
-use super::helpers::{horizontal_chunks, render_metric_card, status_badge_text, vertical_chunks};
+use super::helpers::{
+    horizontal_chunks, render_kpi_card, render_metric_card, status_badge_text, vertical_chunks,
+};
 use crate::core::config::{Config, Mode};
 use crate::core::snapshot::StatsSnapshot;
 use crate::tui::theme::Theme;
@@ -16,7 +18,7 @@ fn phase_label(elapsed: Duration, ramp_up: u64, steady: u64, ramp_down: u64) -> 
     if secs < ramp_up as f64 {
         "Ramp Up"
     } else if secs < (ramp_up + steady) as f64 {
-        "Steady State"
+        "Steady"
     } else if secs < (ramp_up + steady + ramp_down) as f64 {
         "Ramp Down"
     } else {
@@ -36,7 +38,11 @@ fn format_duration(d: Duration) -> String {
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
     let s = total_secs % 60;
-    format!("{:02}:{:02}:{:02}", h, m, s)
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -52,6 +58,39 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn http_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved",
+        302 => "Found",
+        304 => "Not Mod",
+        400 => "Bad Req",
+        401 => "Unauth",
+        403 => "Forbid",
+        404 => "Not Found",
+        429 => "Too Many",
+        500 => "ServerErr",
+        502 => "Bad Gw",
+        503 => "Unavail",
+        504 => "Timeout",
+        _ => "",
     }
 }
 
@@ -128,6 +167,8 @@ pub struct DashboardView {
     pub target_value: f64,
     pub mode: String,
     pub status: String,
+    pub target_url: String,
+    pub max_concurrency: u32,
     pub latency_history: LatencyHistory,
     pub width: u16,
     pub height: u16,
@@ -152,6 +193,8 @@ impl DashboardView {
             target_value: target_rps as f64,
             mode,
             status: "IDLE".to_string(),
+            target_url: String::new(),
+            max_concurrency: 0,
             latency_history: LatencyHistory::new(60),
             width: 80,
             height: 24,
@@ -209,6 +252,8 @@ impl DashboardView {
             cfg.target_rps as f64
         };
         self.mode = format!("{:?}", cfg.mode).to_lowercase();
+        self.target_url = cfg.url.clone();
+        self.max_concurrency = cfg.max_concurrency;
         self.stats = StatsSnapshot::default();
         self.latency_history = LatencyHistory::new(60);
         self.scroll_offset = 0;
@@ -222,7 +267,7 @@ impl DashboardView {
     pub fn update_stats(&mut self, snap: StatsSnapshot) {
         let elapsed = self.start_time.elapsed().as_secs_f64();
         let last_sample = self.last_sample_time.elapsed().as_secs_f64();
-        if last_sample >= 1.0 {
+        if self.latency_history.p99.is_empty() || last_sample >= 1.0 {
             self.latency_history.push(&snap, elapsed);
             self.last_sample_time = Instant::now();
         }
@@ -243,7 +288,7 @@ impl DashboardView {
                 .style(Style::default().bg(theme.surface));
             frame.render_widget(
                 Paragraph::new("Terminal too small — resize to at least 60x16")
-                    .style(Style::default().fg(theme.text))
+                    .style(Style::default().fg(theme.text).bg(theme.surface))
                     .block(block),
                 area,
             );
@@ -271,49 +316,54 @@ impl DashboardView {
             0.0
         };
 
-        // Reserve a dedicated row for the validity warning when invalid so it
-        // never paints over box borders.
-        let show_invalid_strip = !s.measurement_valid || s.dropped_scheduled > 0;
+        let card_h = if area.height >= 26 { 4 } else { 3 };
+        let show_invalid_strip = !s.measurement_valid;
         let mut constraints = vec![
-            Constraint::Length(1), // Status bar
-            Constraint::Length(3), // Metric cards row 1
-            Constraint::Length(3), // Metric cards row 2
-            Constraint::Min(4),    // Sparkline charts
-            Constraint::Length(4), // Bottom row (Progress + Response Codes/Errors)
+            Constraint::Length(1),      // Context strip
+            Constraint::Length(card_h), // KPI Row 1
+            Constraint::Length(card_h), // KPI Row 2
+            Constraint::Min(5),         // Charts
+            Constraint::Length(4),      // Progress + Response Codes
         ];
         if show_invalid_strip {
             constraints.push(Constraint::Length(1));
         }
         let chunks = vertical_chunks(area, constraints);
 
-        // ── Status bar ──
+        // ── Context strip ──
         let (badge_text, badge_style) = status_badge_text(&self.status, theme);
-        let status_line = Line::from(vec![
+        let mut strip_spans = vec![
             Span::styled(badge_text, badge_style),
-            Span::raw(" "),
-            Span::styled(
-                phase,
-                Style::default()
-                    .fg(theme.subtle)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" | "),
-            Span::raw(format!("Elapsed {}", format_duration(elapsed))),
-            Span::raw(" | "),
-            Span::raw(format!("Bytes {}", format_bytes(s.bytes))),
+            Span::styled(format!(" ({phase})"), theme.subtle_style()),
             Span::raw(" | "),
             Span::raw(format!(
-                "{} {:.0}",
-                if self.mode == "rps" { "RPS" } else { "VUs" },
-                self.target_value
+                "Elapsed {} / {}",
+                format_duration(elapsed),
+                format_duration(self.duration)
             )),
-        ]);
+            Span::raw(" | "),
+            Span::raw(format!(
+                "Target {:.0} {}",
+                self.target_value,
+                if self.mode == "rps" { "RPS" } else { "VUs" }
+            )),
+        ];
+        if self.max_concurrency > 0 {
+            strip_spans.push(Span::raw(format!(" | {} max conc", self.max_concurrency)));
+        }
+        if !self.target_url.is_empty() {
+            strip_spans.push(Span::styled(
+                format!(" | {}", self.target_url),
+                theme.subtle_style(),
+            ));
+        }
         frame.render_widget(
-            Paragraph::new(status_line).style(Style::default().bg(theme.surface).fg(theme.text)),
+            Paragraph::new(Line::from(strip_spans))
+                .style(Style::default().bg(theme.surface).fg(theme.text)),
             chunks[0],
         );
 
-        // ── Metric cards row 1 ──
+        // ── KPI Row 1 ──
         let row1 = horizontal_chunks(
             chunks[1],
             vec![
@@ -324,12 +374,16 @@ impl DashboardView {
                 Constraint::Percentage(20),
             ],
         );
-        render_metric_card(frame, row1[0], "Requests", &s.requests.to_string(), theme);
-        render_metric_card(
+        render_metric_card(frame, row1[0], "Requests", &format_count(s.requests), theme);
+        render_kpi_card(
             frame,
             row1[1],
             "Live RPS",
-            &format!("{:.1}", live_rps),
+            &format!("{live_rps:.1}"),
+            Style::default()
+                .fg(theme.secondary)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
             theme,
         );
         render_metric_card(frame, row1[2], "Inflight", &s.inflight.to_string(), theme);
@@ -338,19 +392,36 @@ impl DashboardView {
         } else {
             "-".to_string()
         };
-        let sr_style = if s.requests == 0 || s.success as f64 / (s.requests.max(1)) as f64 >= 0.95 {
-            Style::default()
-                .fg(theme.success)
-                .add_modifier(Modifier::BOLD)
+        let sr_color = if s.requests == 0 || s.success as f64 / (s.requests.max(1)) as f64 >= 0.95 {
+            theme.success
         } else {
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD)
+            theme.warning
         };
-        render_success_card(frame, row1[3], "Success", &success_rate, sr_style, theme);
-        render_metric_card(frame, row1[4], "Errors", &s.fail.to_string(), theme);
+        render_kpi_card(
+            frame,
+            row1[3],
+            "Success",
+            &success_rate,
+            Style::default()
+                .fg(sr_color)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+            theme,
+        );
+        let err_color = if s.fail > 0 { theme.error } else { theme.text };
+        render_kpi_card(
+            frame,
+            row1[4],
+            "Errors",
+            &format_count(s.fail),
+            Style::default()
+                .fg(err_color)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+            theme,
+        );
 
-        // ── Metric cards row 2 (service times + queue wait) ──
+        // ── KPI Row 2 (Service Time) ──
         let row2 = horizontal_chunks(
             chunks[2],
             vec![
@@ -361,40 +432,34 @@ impl DashboardView {
                 Constraint::Percentage(20),
             ],
         );
-        render_service_card(frame, row2[0], "P50", s.p50_service_ms, theme);
-        render_service_card(frame, row2[1], "P90", s.p90_service_ms, theme);
-        render_service_card(frame, row2[2], "P99", s.p99_service_ms, theme);
-        render_service_card(frame, row2[3], "Mean", s.mean_service_ms, theme);
-        render_service_card(frame, row2[4], "Q-Wait", s.avg_queue_wait_ms, theme);
+        render_service_card(frame, row2[0], "P50 (svc)", s.p50_service_ms, theme);
+        render_service_card(frame, row2[1], "P90 (svc)", s.p90_service_ms, theme);
+        render_service_card(frame, row2[2], "P95 (svc)", s.p95_service_ms, theme);
+        render_service_card(frame, row2[3], "P99 (svc)", s.p99_service_ms, theme);
+        render_service_card(frame, row2[4], "Max (svc)", s.max_service_ms, theme);
 
-        // ── Sparkline charts ──
+        // ── Charts row ──
         let chart_chunks = horizontal_chunks(
             chunks[3],
             vec![Constraint::Percentage(50), Constraint::Percentage(50)],
         );
-        render_service_sparkline(frame, chart_chunks[0], &self.latency_history, theme);
-        render_rps_sparkline(
+        let is_idle_empty = self.status == "IDLE" && self.latency_history.p99.is_empty();
+        render_service_sparkline(
             frame,
-            chart_chunks[1],
+            chart_chunks[0],
             &self.latency_history,
-            self.target_value as u64,
+            s,
+            is_idle_empty,
             theme,
         );
+        render_rps_sparkline(frame, chart_chunks[1], self, live_rps, is_idle_empty, theme);
 
         // ── Bottom row: progress gauge + status codes & errors ──
         let bottom_chunks = horizontal_chunks(
             chunks[4],
-            vec![Constraint::Percentage(38), Constraint::Percentage(62)],
+            vec![Constraint::Percentage(36), Constraint::Percentage(64)],
         );
-        render_progress_gauge(
-            frame,
-            bottom_chunks[0],
-            pct,
-            elapsed,
-            &self.duration,
-            s.dropped_results,
-            theme,
-        );
+        render_progress_gauge(frame, bottom_chunks[0], pct, elapsed, phase, self, theme);
         self.max_scroll =
             render_status_codes(frame, bottom_chunks[1], s, theme, self.scroll_offset);
 
@@ -426,71 +491,50 @@ fn render_shed_notice(frame: &mut Frame<'_>, strip: Rect, s: &StatsSnapshot, the
     frame.render_widget(Paragraph::new(notice).style(style), strip);
 }
 
-fn render_success_card(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    title: &str,
-    value: &str,
-    style: Style,
-    theme: &Theme,
-) {
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .fg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
-    frame.render_widget(Paragraph::new(value).style(style).block(block), area);
+fn format_ms(ms: f64) -> String {
+    if ms < 10.0 && ms > 0.0 {
+        format!("{ms:.1}ms")
+    } else {
+        format!("{:.0}ms", ms.round())
+    }
 }
 
 fn render_service_card(frame: &mut Frame<'_>, area: Rect, title: &str, ms: f64, theme: &Theme) {
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
-    let val = if ms < 10.0 && ms > 0.0 {
-        format!("{:.1}ms", ms)
-    } else {
-        format!("{:.0}ms", ms.round())
-    };
-    let style = if ms < 100.0 {
-        Style::default()
-            .fg(theme.success)
-            .add_modifier(Modifier::BOLD)
+    let color = if ms < 100.0 {
+        theme.success
     } else if ms < 500.0 {
-        Style::default()
-            .fg(theme.warning)
-            .add_modifier(Modifier::BOLD)
+        theme.warning
     } else {
-        Style::default()
-            .fg(theme.error)
-            .add_modifier(Modifier::BOLD)
+        theme.error
     };
-    frame.render_widget(Paragraph::new(val).style(style).block(block), area);
+    let value_style = Style::default()
+        .fg(color)
+        .bg(theme.surface)
+        .add_modifier(Modifier::BOLD);
+    render_kpi_card(frame, area, title, &format_ms(ms), value_style, theme);
 }
 
 fn render_service_sparkline(
     frame: &mut Frame<'_>,
     area: Rect,
     history: &LatencyHistory,
+    s: &StatsSnapshot,
+    is_idle_empty: bool,
     theme: &Theme,
 ) {
+    let surface_style = Style::default().bg(theme.surface).fg(theme.text);
     let block = Block::default()
         .title(Span::styled(" Service Time (P99 ms) ", theme.title_style()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
+        .style(surface_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 10 {
+        return;
+    }
 
+    let rows = vertical_chunks(inner, vec![Constraint::Min(1), Constraint::Length(1)]);
     let max_service = history
         .p99
         .iter()
@@ -498,32 +542,84 @@ fn render_service_sparkline(
         .max()
         .filter(|&v| v > 0)
         .unwrap_or(100);
-    let spark = Sparkline::default()
-        .data(&history.p99)
-        .max(max_service)
-        .style(Style::default().fg(theme.primary))
-        .bar_set(ratatui::symbols::bar::NINE_LEVELS);
 
-    frame.render_widget(block.clone(), area);
-    let inner = block.inner(area);
-    if inner.height > 0 {
-        frame.render_widget(spark, inner);
+    if is_idle_empty {
+        let pad = rows[0].height / 2;
+        let lines: Vec<Line> = (0..pad)
+            .map(|_| Line::from(""))
+            .chain(std::iter::once(Line::from(Span::styled(
+                "Waiting for load run... press Ctrl+R to start",
+                theme.subtle_style(),
+            ))))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .style(surface_style),
+            rows[0],
+        );
+    } else {
+        let plot_cols = horizontal_chunks(rows[0], vec![Constraint::Length(7), Constraint::Min(4)]);
+        let y_h = plot_cols[0].height as usize;
+        let mut y_lines = Vec::with_capacity(y_h);
+        for i in 0..y_h {
+            let label = if i == 0 {
+                format!("{max_service:>5}ms")
+            } else if i + 1 == y_h {
+                "    0ms".to_string()
+            } else if i == y_h / 2 {
+                format!("{:>5}ms", max_service / 2)
+            } else {
+                String::new()
+            };
+            y_lines.push(Line::from(Span::styled(label, theme.subtle_style())));
+        }
+        frame.render_widget(Paragraph::new(y_lines).style(surface_style), plot_cols[0]);
+
+        let spark = Sparkline::default()
+            .data(&history.p99)
+            .max(max_service)
+            .style(Style::default().fg(theme.primary).bg(theme.surface))
+            .bar_set(ratatui::symbols::bar::NINE_LEVELS);
+        frame.render_widget(spark, plot_cols[1]);
     }
+
+    let footer = format!(
+        "cur {} | mean {} | q-wait {:.1}ms",
+        format_ms(s.p99_service_ms),
+        format_ms(s.mean_service_ms),
+        s.avg_queue_wait_ms
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(footer, theme.subtle_style())).style(surface_style),
+        rows[1],
+    );
 }
 
 fn render_rps_sparkline(
     frame: &mut Frame<'_>,
     area: Rect,
-    history: &LatencyHistory,
-    target: u64,
+    view: &DashboardView,
+    live_rps: f64,
+    is_idle_empty: bool,
     theme: &Theme,
 ) {
+    let history = &view.latency_history;
+    let target = view.target_value as u64;
+    let bytes = view.stats.bytes;
+    let surface_style = Style::default().bg(theme.surface).fg(theme.text);
     let block = Block::default()
-        .title(Span::styled(" Requests/sec (live) ", theme.title_style()))
+        .title(Span::styled(" Throughput (live RPS) ", theme.title_style()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
+        .style(surface_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 10 {
+        return;
+    }
 
+    let rows = vertical_chunks(inner, vec![Constraint::Min(1), Constraint::Length(1)]);
     let max_rps = history
         .rps
         .iter()
@@ -531,17 +627,56 @@ fn render_rps_sparkline(
         .max()
         .filter(|&v| v > 0)
         .unwrap_or(target.max(1));
-    let spark = Sparkline::default()
-        .data(&history.rps)
-        .max(max_rps)
-        .style(Style::default().fg(theme.sparkline))
-        .bar_set(ratatui::symbols::bar::NINE_LEVELS);
 
-    frame.render_widget(block.clone(), area);
-    let inner = block.inner(area);
-    if inner.height > 0 {
-        frame.render_widget(spark, inner);
+    if is_idle_empty {
+        let pad = rows[0].height / 2;
+        let lines: Vec<Line> = (0..pad)
+            .map(|_| Line::from(""))
+            .chain(std::iter::once(Line::from(Span::styled(
+                "No samples yet",
+                theme.subtle_style(),
+            ))))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .style(surface_style),
+            rows[0],
+        );
+    } else {
+        let plot_cols = horizontal_chunks(rows[0], vec![Constraint::Length(7), Constraint::Min(4)]);
+        let y_h = plot_cols[0].height as usize;
+        let mut y_lines = Vec::with_capacity(y_h);
+        for i in 0..y_h {
+            let label = if i == 0 {
+                format!("{max_rps:>6}")
+            } else if i + 1 == y_h {
+                "     0".to_string()
+            } else if i == y_h / 2 {
+                format!("{:>6}", max_rps / 2)
+            } else {
+                String::new()
+            };
+            y_lines.push(Line::from(Span::styled(label, theme.subtle_style())));
+        }
+        frame.render_widget(Paragraph::new(y_lines).style(surface_style), plot_cols[0]);
+
+        let spark = Sparkline::default()
+            .data(&history.rps)
+            .max(max_rps)
+            .style(Style::default().fg(theme.sparkline).bg(theme.surface))
+            .bar_set(ratatui::symbols::bar::NINE_LEVELS);
+        frame.render_widget(spark, plot_cols[1]);
     }
+
+    let footer = format!(
+        "target {target} | live {live_rps:.1} | {}",
+        format_bytes(bytes)
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(footer, theme.subtle_style())).style(surface_style),
+        rows[1],
+    );
 }
 
 fn render_progress_gauge(
@@ -549,27 +684,31 @@ fn render_progress_gauge(
     area: Rect,
     pct: f64,
     elapsed: Duration,
-    total: &Duration,
-    dropped_results: u64,
+    phase: &str,
+    view: &DashboardView,
     theme: &Theme,
 ) {
+    let total = &view.duration;
+    let dropped_results = view.stats.dropped_results;
     let title = if dropped_results > 0 {
         format!(" Progress (ring drop {dropped_results}) ")
     } else {
         " Progress ".to_string()
     };
+    let surface_style = Style::default().bg(theme.surface).fg(theme.text);
     let block = Block::default()
         .title(Span::styled(title, theme.title_style()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
+        .style(surface_style);
 
     let gauge = Gauge::default()
         .block(block)
-        .gauge_style(Style::default().fg(theme.progress_bar))
+        .style(surface_style)
+        .gauge_style(Style::default().fg(theme.progress_bar).bg(theme.highlight))
         .percent(pct as u16)
         .label(format!(
-            "{:.0}% {} / {}",
+            "{:.0}% {} / {} ({phase})",
             pct,
             format_duration(elapsed),
             format_duration(*total),
@@ -585,6 +724,7 @@ fn render_status_codes(
     theme: &Theme,
     scroll_offset: usize,
 ) -> usize {
+    let surface_style = Style::default().bg(theme.surface).fg(theme.text);
     let block = Block::default()
         .title(Span::styled(
             " Response Codes / Errors ",
@@ -592,7 +732,7 @@ fn render_status_codes(
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.surface));
+        .style(surface_style);
 
     let inner = block.inner(area);
     let total = s.requests.max(1);
@@ -600,14 +740,14 @@ fn render_status_codes(
     let mut codes: Vec<_> = s.status_codes.iter().collect();
     codes.sort_by_key(|(code, _)| **code);
 
-    // Width-safe bar calculation so bars never overflow at 80 columns.
-    let prefix_width: usize = 19; // "200 12345 (100.0%) "
+    let prefix_width: usize = 28; // "200 OK      8,126 ( 99.8%) "
     let max_bar = (inner.width as usize).saturating_sub(prefix_width);
 
     for (code, count) in &codes {
         let pct = (**count as f64) / (total as f64) * 100.0;
         let bar_len = ((pct / 100.0) * max_bar as f64).round() as usize;
         let bar = "█".repeat(bar_len.min(max_bar));
+        let reason = http_reason(**code);
         let code_style = if **code >= 200 && **code < 300 {
             Style::default().fg(theme.success)
         } else if **code >= 400 {
@@ -616,12 +756,12 @@ fn render_status_codes(
             Style::default().fg(theme.warning)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("{:>3} ", code), code_style),
+            Span::styled(format!("{:>3} {reason:<7}", code), code_style),
             Span::styled(
-                format!("{:>5} ({:>5.1}%) ", count, pct),
+                format!("{:>6} ({:>5.1}%) ", format_count(**count), pct),
                 Style::default().fg(theme.text),
             ),
-            Span::styled(bar, Style::default().fg(theme.primary)),
+            Span::styled(bar, Style::default().fg(theme.secondary)),
         ]));
     }
 
@@ -632,7 +772,10 @@ fn render_status_codes(
         let truncated: String = msg.chars().take(max_msg).collect();
         lines.push(Line::from(vec![
             Span::styled("ERR ", theme.error_style()),
-            Span::styled(format!("{:>5} ", count), Style::default().fg(theme.text)),
+            Span::styled(
+                format!("{:>5} ", format_count(*count)),
+                Style::default().fg(theme.text),
+            ),
             Span::styled(truncated, theme.subtle_style()),
         ]));
     }
@@ -648,7 +791,12 @@ fn render_status_codes(
     let max_offset = lines.len().saturating_sub(inner_height.max(1));
     let effective = scroll_offset.min(max_offset);
     let visible_lines: Vec<Line> = lines.into_iter().skip(effective).collect();
-    frame.render_widget(Paragraph::new(visible_lines).block(block), area);
+    frame.render_widget(
+        Paragraph::new(visible_lines)
+            .style(surface_style)
+            .block(block),
+        area,
+    );
     max_offset
 }
 
@@ -691,7 +839,6 @@ mod tests {
         history.push(&snap, 1.0);
         assert_eq!(history.latest_rps(), 100);
 
-        // Next second only adds 20 requests -> instantaneous RPS is 20, not 60.
         snap.requests = 120;
         history.push(&snap, 2.0);
         assert_eq!(history.latest_rps(), 20);

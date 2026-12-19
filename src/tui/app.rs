@@ -145,7 +145,7 @@ impl App {
                 self.view = AppView::History;
                 false
             }
-            CommandId::ToggleView => {
+            CommandId::NextView => {
                 self.view = match self.view {
                     AppView::Runner => AppView::Dashboard,
                     AppView::Dashboard => {
@@ -153,6 +153,17 @@ impl App {
                         AppView::History
                     }
                     AppView::History => AppView::Runner,
+                };
+                false
+            }
+            CommandId::PrevView => {
+                self.view = match self.view {
+                    AppView::Runner => {
+                        self.history_view.refresh();
+                        AppView::History
+                    }
+                    AppView::Dashboard => AppView::Runner,
+                    AppView::History => AppView::Dashboard,
                 };
                 false
             }
@@ -524,12 +535,18 @@ impl App {
         self.runner_view.resize(area.width, area.height);
         self.dash_view.resize(area.width, area.height);
 
+        // Paint the entire canvas opaque so zero terminal wallpaper bleeds through.
+        frame.render_widget(
+            Block::default().style(Style::default().bg(self.theme.bg).fg(self.theme.text)),
+            area,
+        );
+
         let chunks = vertical_chunks(
             area,
             vec![
-                Constraint::Length(3), // Header
+                Constraint::Length(2), // Compact header + bottom divider
                 Constraint::Min(10),   // Content
-                Constraint::Length(3), // Status bar
+                Constraint::Length(3), // Status bar (top divider + hints + meta)
             ],
         );
 
@@ -618,10 +635,17 @@ fn render_header(
     }
 
     let (badge_text, badge_style) = theme.status_badge(run_status);
+    let version = format!(" v{} ", crate::core::constants::VERSION);
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let badge_w = badge_text.chars().count();
+    let ver_w = version.chars().count();
     let avail = area.width as usize;
-    if used + badge_w < avail {
+    if used + badge_w + ver_w < avail {
+        let gap = avail - used - badge_w - ver_w;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(badge_text, badge_style));
+        spans.push(Span::styled(version, theme.subtle_style()));
+    } else if used + badge_w < avail {
         let gap = avail - used - badge_w;
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(badge_text, badge_style));
@@ -659,6 +683,22 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
     } else {
         for (key, desc) in hints_for(&ctx) {
+            let short_desc = match desc {
+                "Start or restart run" => "Run",
+                "Stop run" => "Stop",
+                "Dashboard" => "Dash",
+                "History" => "Hist",
+                "Next view" => "Next",
+                "Prev view" => "Prev",
+                "Next field" => "Field",
+                "Previous field" => "PrevF",
+                "Toggle load mode" => "Mode",
+                "Quick Guide (help)" => "Guide",
+                "Command palette" => "Palette",
+                "Cycle theme" => "Theme",
+                "Theme picker" => "Picker",
+                other => other,
+            };
             spans.push(Span::styled(
                 format!(" {key} "),
                 Style::default()
@@ -667,10 +707,9 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
-                format!(" {desc} "),
+                format!(" {short_desc} "),
                 Style::default().fg(theme.text),
             ));
-            spans.push(Span::raw(" "));
         }
     }
 
@@ -1185,9 +1224,19 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(Config::default());
         render_once(&mut app);
-        // Right-column first row is Target (visible index 5 in RPS mode).
-        // Header (3) + mode bar (1) + top border (1) => row 5.
-        app.handle_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), 45, 5));
+        // Click Target field using its rendered hit rect.
+        let target_rect = app
+            .runner_view
+            .field_rects
+            .iter()
+            .find(|(f, _)| *f == crate::tui::views::runner::FormField::Target)
+            .map(|(_, r)| *r)
+            .expect("target field rect");
+        app.handle_mouse(mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            target_rect.x + 1,
+            target_rect.y,
+        ));
         assert_eq!(app.runner_view.focused_field, 5);
         // Click each of the 3 tabs using their rendered hit rects.
         let dash_rect = app

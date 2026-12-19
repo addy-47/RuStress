@@ -3,7 +3,8 @@
 //! Lists saved run summaries from the bounded local [`HistoryStore`],
 //! displays detailed telemetry in an inspect pane, and supports:
 //! - `Up`/`Down` / mouse wheel: select entry
-//! - `Enter`/`r`: load entry configuration back into `[1] Setup`
+//! - `Click`/`Enter`: select and inspect run in place (stays in History)
+//! - `r`: load entry configuration back into `[1] Setup`
 //! - `d`/`Delete`: delete selected entry from the store
 //! - `e`: export selected entry as JSON in the current directory
 
@@ -33,6 +34,17 @@ pub struct HistoryView {
     pub scroll: usize,
     pub row_rects: Vec<Rect>,
     pub notice: Option<String>,
+}
+
+fn short_target_path(url: &str) -> &str {
+    if let Some(after_scheme) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        && let Some(slash) = after_scheme.find('/')
+    {
+        return &after_scheme[slash..];
+    }
+    url
 }
 
 impl HistoryView {
@@ -84,8 +96,9 @@ impl HistoryView {
         match store.delete(&entry.id) {
             Ok(()) => {
                 self.refresh();
-                self.notice = Some(format!("Deleted run {}", entry.id));
-                HistoryAction::Notice(format!("Deleted run {}", entry.id))
+                let msg = format!("Deleted run {}", entry.id);
+                self.notice = Some(msg.clone());
+                HistoryAction::Notice(msg)
             }
             Err(err) => {
                 let msg = format!("delete failed: {err}");
@@ -137,7 +150,8 @@ impl HistoryView {
                 self.select_prev();
                 HistoryAction::None
             }
-            KeyCode::Enter | KeyCode::Char('r') => {
+            KeyCode::Enter => HistoryAction::None,
+            KeyCode::Char('r') => {
                 if let Some(entry) = self.selected_entry() {
                     HistoryAction::ReloadConfig(entry.id.clone())
                 } else {
@@ -177,17 +191,18 @@ impl HistoryView {
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         let cols = horizontal_chunks(
             area,
-            vec![Constraint::Percentage(42), Constraint::Percentage(58)],
+            vec![Constraint::Percentage(44), Constraint::Percentage(56)],
         );
 
-        let list_title = format!(" RUN HISTORY ({}) ", self.entries.len());
+        let surface_style = Style::default().bg(theme.surface).fg(theme.text);
+        let list_title = format!(" SAVED RUNS ({}) ", self.entries.len());
         let list_block = Block::default()
             .title(Span::styled(list_title, theme.title_style()))
             .borders(Borders::ALL)
             .border_style(theme.border_style())
-            .style(Style::default().bg(theme.surface).fg(theme.text));
+            .style(surface_style);
         let list_inner = list_block.inner(cols[0]);
-        let visible = list_inner.height as usize;
+        let visible = list_inner.height.saturating_sub(1) as usize;
         if self.selected < self.scroll {
             self.scroll = self.selected;
         }
@@ -197,6 +212,11 @@ impl HistoryView {
 
         self.row_rects.clear();
         let mut list_lines: Vec<Line> = Vec::new();
+        list_lines.push(Line::from(Span::styled(
+            "  ST   TARGET        LOAD       OK%   P50",
+            theme.subtle_style(),
+        )));
+
         if self.entries.is_empty() {
             list_lines.push(Line::from(Span::styled(
                 "  No saved runs yet. Complete a run in [2] Dashboard.",
@@ -207,23 +227,46 @@ impl HistoryView {
                 .entries
                 .iter()
                 .skip(self.scroll)
-                .take(visible.max(1))
+                .take(visible)
                 .enumerate()
             {
                 let is_selected = self.scroll + row == self.selected;
                 let marker = if is_selected { "> " } else { "  " };
-                let validity = if entry.measurement_valid { "OK" } else { "INV" };
+                let validity = if entry.measurement_valid {
+                    "OK "
+                } else {
+                    "INV"
+                };
                 let style = if is_selected {
                     theme.selected_row_style()
                 } else {
-                    Style::default().fg(theme.text)
+                    surface_style
                 };
-                let label = format!(
-                    "{marker}[{validity}] {} {} {}r",
-                    entry.method, entry.load_model, entry.requests
+                let path = short_target_path(&entry.url);
+                let target_col: String = format!("{} {path}", entry.method)
+                    .chars()
+                    .take(12)
+                    .collect();
+                let load_col = format!(
+                    "{} {}",
+                    entry.target,
+                    if entry.load_model == "users" {
+                        "VU"
+                    } else {
+                        "rps"
+                    }
+                );
+                let ok_pct = if entry.requests > 0 {
+                    entry.success as f64 / entry.requests as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let line_text = format!(
+                    "{marker}{validity}  {target_col:<12}  {load_col:<9} {ok_pct:>4.0}%  {:>4.0}ms",
+                    entry.p50_service_ms
                 );
                 let max_w = list_inner.width as usize;
-                let clipped: String = label.chars().take(max_w).collect();
+                let clipped: String = line_text.chars().take(max_w).collect();
                 let pad = max_w.saturating_sub(clipped.chars().count());
                 list_lines.push(Line::from(Span::styled(
                     format!("{clipped}{}", " ".repeat(pad)),
@@ -231,19 +274,25 @@ impl HistoryView {
                 )));
                 self.row_rects.push(Rect {
                     x: list_inner.x,
-                    y: list_inner.y + row as u16,
+                    y: list_inner.y + 1 + row as u16,
                     width: list_inner.width,
                     height: 1,
                 });
             }
         }
-        frame.render_widget(Paragraph::new(list_lines).block(list_block), cols[0]);
+        frame.render_widget(
+            Paragraph::new(list_lines)
+                .style(surface_style)
+                .block(list_block),
+            cols[0],
+        );
 
         let detail_block = Block::default()
-            .title(Span::styled(" INSPECT RUN ", theme.title_style()))
+            .title(Span::styled(" INSPECT REPORT ", theme.title_style()))
             .borders(Borders::ALL)
             .border_style(theme.border_style())
-            .style(Style::default().bg(theme.surface).fg(theme.text));
+            .style(surface_style);
+        let detail_inner = detail_block.inner(cols[1]);
 
         let detail_lines = if let Some(entry) = self.selected_entry() {
             let validity_span = if entry.measurement_valid {
@@ -251,69 +300,131 @@ impl HistoryView {
             } else {
                 Span::styled("MEASUREMENT INVALID", theme.invalid_badge_style())
             };
+            let ok_rate = if entry.requests > 0 {
+                entry.success as f64 / entry.requests as f64 * 100.0
+            } else {
+                0.0
+            };
             let mut lines = vec![
                 Line::from(vec![
-                    Span::styled("ID: ", theme.subtle_style()),
-                    Span::raw(entry.id.clone()),
-                    Span::raw("   "),
-                    validity_span,
-                ]),
-                Line::from(vec![
-                    Span::styled("Target: ", theme.subtle_style()),
+                    Span::styled("Target:   ", theme.subtle_style()),
                     Span::styled(
                         format!("{} {}", entry.method, entry.url),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Load: ", theme.subtle_style()),
+                    Span::styled("Schedule: ", theme.subtle_style()),
+                    Span::raw(if entry.load_model == "users" {
+                        format!(
+                            "Closed-loop {} VUs | {}s | think {}ms",
+                            entry.target, entry.duration_secs, entry.think_time_ms
+                        )
+                    } else {
+                        format!(
+                            "Open-loop {} RPS | {}s ({}↑ {}═ {}↓)",
+                            entry.target,
+                            entry.duration_secs,
+                            entry.ramp_up_secs,
+                            entry.steady_dur_secs,
+                            entry.ramp_down_secs
+                        )
+                    }),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Summary:  ", theme.subtle_style()),
                     Span::raw(format!(
-                        "{} target={} duration={}s",
-                        entry.load_model, entry.target, entry.duration_secs
+                        "{} req | {:.1}% ok | {} fail | {} B",
+                        entry.requests, ok_rate, entry.fail, entry.bytes
                     )),
                 ]),
                 Line::from(vec![
-                    Span::styled("Totals: ", theme.subtle_style()),
+                    Span::styled("Service:  ", theme.subtle_style()),
                     Span::raw(format!(
-                        "req={} ok={} fail={} bytes={} shed={}",
-                        entry.requests,
-                        entry.success,
-                        entry.fail,
-                        entry.bytes,
-                        entry.dropped_scheduled
-                    )),
-                ]),
-                Line::from(vec![
-                    Span::styled("Service ms: ", theme.subtle_style()),
-                    Span::raw(format!(
-                        "p50={:.1} p90={:.1} p95={:.1} p99={:.1} max={:.1} mean={:.1}",
+                        "p50 {:.0} | p90 {:.0} | p95 {:.0} | p99 {:.0} | max {:.0} ms",
                         entry.p50_service_ms,
                         entry.p90_service_ms,
                         entry.p95_service_ms,
                         entry.p99_service_ms,
-                        entry.max_service_ms,
-                        entry.mean_service_ms
+                        entry.max_service_ms
                     )),
                 ]),
                 Line::from(vec![
-                    Span::styled("Queue wait: ", theme.subtle_style()),
-                    Span::raw(format!("{:.2} ms", entry.avg_queue_wait_ms)),
+                    Span::styled("Timing:   ", theme.subtle_style()),
+                    Span::raw(format!(
+                        "mean {:.1}ms | queue wait {:.2}ms",
+                        entry.mean_service_ms, entry.avg_queue_wait_ms
+                    )),
                 ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Service Time Distribution (ms):",
+                    theme.subtle_style(),
+                )),
             ];
+            let max_ms = entry.max_service_ms.max(entry.p99_service_ms).max(1.0);
+            let dist_bar_w = (detail_inner.width as usize)
+                .saturating_sub(20)
+                .clamp(8, 28);
+            for (lbl, val, color) in [
+                ("P50", entry.p50_service_ms, theme.success),
+                ("P90", entry.p90_service_ms, theme.secondary),
+                ("P95", entry.p95_service_ms, theme.warning),
+                ("P99", entry.p99_service_ms, theme.primary),
+                ("Max", entry.max_service_ms, theme.error),
+            ] {
+                let len = ((val / max_ms) * dist_bar_w as f64).round() as usize;
+                let bar = "█".repeat(len.min(dist_bar_w));
+                let empty = "░".repeat(dist_bar_w.saturating_sub(len.min(dist_bar_w)));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {lbl:<3} "), theme.subtle_style()),
+                    Span::styled(format!("{val:>7.1}ms "), Style::default().fg(theme.text)),
+                    Span::styled(bar, Style::default().fg(color)),
+                    Span::styled(empty, Style::default().fg(theme.border)),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Audit:    ", theme.subtle_style()),
+                validity_span,
+                Span::raw(format!("  (dropped_scheduled={})", entry.dropped_scheduled)),
+            ]));
             if let Some(rss) = entry.rss_breach_mb {
                 lines.push(Line::from(Span::styled(
-                    format!("RSS breach: {rss} MiB"),
+                    format!("          RSS watchdog breached at {rss} MiB"),
                     theme.error_style(),
                 )));
             }
             if !entry.status_codes.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Response Codes:",
+                    theme.subtle_style(),
+                )));
+                let total = entry.requests.max(1);
                 let mut codes: Vec<_> = entry.status_codes.iter().collect();
                 codes.sort_by_key(|(c, _)| **c);
-                let summary: Vec<String> = codes.iter().map(|(c, n)| format!("{c}:{n}")).collect();
-                lines.push(Line::from(vec![
-                    Span::styled("Codes: ", theme.subtle_style()),
-                    Span::raw(summary.join(" ")),
-                ]));
+                let max_bar = (detail_inner.width as usize).saturating_sub(24).min(24);
+                for (code, count) in codes.into_iter().take(6) {
+                    let pct = (*count as f64 / total as f64) * 100.0;
+                    let bar_len = ((pct / 100.0) * max_bar as f64).round() as usize;
+                    let code_style = if *code >= 200 && *code < 300 {
+                        Style::default().fg(theme.success)
+                    } else if *code >= 400 {
+                        Style::default().fg(theme.error)
+                    } else {
+                        Style::default().fg(theme.warning)
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {code:>3} "), code_style),
+                        Span::raw(format!("{count:>6} ({pct:>5.1}%) ")),
+                        Span::styled(
+                            "█".repeat(bar_len.min(max_bar)),
+                            Style::default().fg(theme.secondary),
+                        ),
+                    ]));
+                }
             }
             if let Some(notice) = &self.notice {
                 lines.push(Line::from(""));
@@ -324,7 +435,7 @@ impl HistoryView {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Enter/r: load into Setup | e: export JSON | d/Del: delete",
+                "[Click/Enter] Inspect  [r] Load  [e] Export  [d] Delete",
                 theme.subtle_style(),
             )));
             lines
@@ -343,6 +454,7 @@ impl HistoryView {
 
         frame.render_widget(
             Paragraph::new(detail_lines)
+                .style(surface_style)
                 .block(detail_block)
                 .wrap(Wrap { trim: false }),
             cols[1],
