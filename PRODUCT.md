@@ -19,7 +19,7 @@
 | **Deployment Target** | Desktop/local binary + crates.io library (`cargo install rustress`) | No servers, no Docker. Build-host safety via `scripts/safe-cargo.sh`. |
 | **Service Identifier** | `rustress` | Binary name, crate name, config/report naming. |
 
-Versioning note: semver is `0.1.x` (latest `0.1.3`, Phase 1 hardening). Production *ceremony* with 0.x *freedom*: breaking flag/API renames are permitted in a minor bump only with visible aliases, deprecation notes, and an ADR (ADR-0002).
+Versioning note: semver is `0.2.0` (hardened platform release; local until approved for push/publish). Production *ceremony* with 0.x *freedom*: breaking flag/API renames are permitted in a minor bump only with visible aliases, deprecation notes, and an ADR (ADR-0002).
 
 ## 3. Target Users & Jobs-to-be-Done (JTBD)
 

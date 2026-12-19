@@ -195,3 +195,10 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Verification (architect-run, sequential, shim PATH; systemd cap unavailable in sandbox):** lint 12/12, fmt, clippy `-D warnings`, `test --all-targets` (18 suites, 149+ lib incl. theme/commands/dialogs units), `test --doc`, `build --examples`, `doc --no-deps`, hot_path ceilings — all exit 0 at `3d29ddd`.
 - **Final campaign on revamp binary** (`b1cbf69`): smoke PASS, full PASS (230 trials) — S14 dropped=0 5/5, slope +9.7% one-sided (margin 0.3pp over allocator variance 27–52MB, flagged), S06 PTY exit 130 + terminal restored identical to pre-revamp. Plain `publish --dry-run` exit 0, 123 files. crates.io 0.1.3 HTTP 404 → version kept `0.1.3`.
 - **Open/unverified:** S18 HTTPS ceiling (no TLS oracle); slope margin thin (variance-dominated medians); no visual/manual TUI pass (TestBackend evidence only — user eyeball pending); leader timeout refresh only on next event; residual review yellows (dispatch_key bind literals duplicated from registry, dashboard scroll_offset state unclamped). Publish: see release step following this entry.
+
+## 2026-12-19 — 0.1.4 → 0.2.0 overhaul (local commits only, pending owner push/publish)
+
+- **Commits:** `eddbfe7` (0.1.4 specs/ADRs/`DESIGN.md`/glossary), `6c019c1` (0.1.5 CLI/flags/thresholds/`--json`/TLS + 0.1.6 native sandbox/watchdog + lint gates 13–15), `e39f6c1` (0.1.7 3-view TUI revamp + bounded history store + lint gate 16), `6cf250f` (0.1.8 latency hist/`Notify` drain/compact `CachedLines`/multi-stage ramps + lint gate 17), `ec6ab39` (0.1.9 eval harness overhaul + S17 diagnosis).
+- **Retro gates added:** 13 (single-owner `measurement_valid`), 14 (banned `RLIMIT_AS`/`RLIMIT_RSS`), 15 (`let _ =` in `sandbox.rs`/`dashboard.rs`/`apply_dialog_outcome`), 16 (bounded reads in `src/history/`), 17 (`Notify::notified()` calls `.enable()`).
+- **Release bump:** `Cargo.toml`, `PRODUCT.md`, `CHANGELOG.md` bumped to `0.2.0`.
+- **Open items:** live competitor compare run requires `k6`/`oha`/`vegeta`/`wrk2` installed; `S17` `route_noop` body drain fix deferred as eval follow-up.

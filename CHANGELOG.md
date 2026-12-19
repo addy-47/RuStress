@@ -5,6 +5,85 @@ All notable changes to RuStress are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0]
+
+Major pre-1.0 platform release consolidating 0.1.4–0.1.9: industry-standard
+CLI/glossary, native OS sandbox & RSS watchdog, 3-view austere TUI revamp with
+bounded run history, hot-path/telemetry optimizations, multi-stage ramps, and
+eval harness fixes.
+
+### Added
+
+- **Industry-standard CLI & config (ADR-0002):**
+  - Canonical `--vus` (visible deprecated alias `--users`/`-n`) and
+    `--arrival-rate` (visible deprecated alias `--rate`/`-r`). Passing both
+    canonical + alias or mixing open/closed models exits `2`.
+  - Go-style duration parser (`30s`, `2m`, `1h30m`, `500ms`) with bare-number
+    back-compat.
+  - `RUSTRESS_*` environment-variable precedence tier (`CLI > env > file > defaults`).
+  - Repeatable `--threshold <metric><op><value>` SLO gates evaluated purely on
+    post-drain `StatsSnapshot` (exit `1` on breach, `2` on malformed).
+  - `--json` stdout summary mode (`--quiet --json` prints JSON only) with
+    threshold results and `rss_breach_mb`/`invalid_reason`.
+  - Opt-in `--insecure`, `--cacert <PATH>`, and `--http2` (TLS now verifies
+    certificates by default).
+  - Multi-stage open-loop ramps via repeatable `--stage <dur>:<target>`
+    (`MAX_RAMP_STAGES = 64`, pure interpolation, ≤50 ms ramp slicing).
+- **Native OS sandbox & resource ceilings (ADR-0001):**
+  - `--max-rss-mb`, `--max-cpu-secs`, `--cpus`, and `--sandbox=auto|strict|off`.
+  - Linux supervisor runs child worker via `systemd-run --user --scope`
+    (`MemoryMax`/`CPUQuota`) + `ulimit -t` (`RLIMIT_CPU`); `RLIMIT_AS` and
+    `RLIMIT_RSS` are never used. Falls back to in-process RSS watchdog + Tokio
+    `worker_threads` cap under `auto`; exits `2` under `strict`.
+- **3-view TUI revamp & bounded history store (ADR-0009, `DESIGN.md`):**
+  - `[1] Setup` (request spec, load model, presets, ASCII ramp curve, working
+    help/error box, full `base_config` preservation, cursor-aware edits).
+  - `[2] Live Dashboard` (instantaneous RPS, `Service Time (P99 ms)` chart,
+    resizable Response Codes/Errors panel, reserved shed-notice row, paused
+    elapsed timer when idle/finished/failed, clamped scrolling, bytes/queue-wait
+    visibility).
+  - `[3] History & Reports` backed by bounded local store under
+    `$XDG_DATA_HOME/rustress/runs/` (`MAX_HISTORY_ENTRIES = 500`,
+    `MAX_HISTORY_TOTAL_BYTES = 50 MiB`, `MAX_HISTORY_ENTRY_BYTES = 1 MiB`,
+    strict `validate_id`, regular-file checks, atomic rename writes).
+  - Quick Guide modal triggered by `?` (outside text inputs), `F1`, `Ctrl+B h`,
+    or Command Palette (`Ctrl+P`). No auto-popping tour, zero emojis.
+  - Opaque WCAG AA-checked `rustress` dark slate and `rustress-light` themes,
+    transparent ANSI `terminal`, and `REVERSED`/`BOLD` `mono` (`NO_COLOR`).
+- **Telemetry & performance:**
+  - Sharded end-to-end `latency` histogram (`queue_wait + service_time`) plus
+    `min`/`p99.9` alongside `service_time` percentiles in `StatsSnapshot`.
+  - `Notify`-based drain barrier (with `.enable()` before condition check),
+    lazy error-body capture on `< 400`, retention-off fast path, streaming
+    CSV/JSON export, zero-clone `ResultLog::drain_vec()`, `.zstd(true)` aligned
+    with `Cargo.toml`, and compact `CachedLines` (`Arc<str>` + offset table).
+- **Eval harness & lint gates:**
+  - Fixed `CeilingValid` ship gate (blocks on failed `overall_pass`), oracle
+    `observed_arrival_rate` ring calculation, added `S30` (`/chunked`), `S31`
+    (`/error-mix`), `S32` (`/infinite-fast`), connection-reuse grading,
+    competitor adapter parity notes/flags, and A/B delta filtering.
+  - Added mechanical lint gates 13–17 in `scripts/lint-gates.sh`.
+
+### Fixed
+
+- Banner ASCII art typo `RUSTRES` → `RUSTRESS`.
+- Single-owner `measurement_valid` (moved `rss_breach_mb` onto `StatsCollector`).
+- Unified headless and TUI `print_summary`.
+- `report_from_json` and `report_from_csv` now require `success && error.is_none()`.
+- `duration_serde` symmetric `u64` serialization/deserialization.
+- Command Palette mouse click now propagates quit; `Esc` dismisses `status_msg`
+  before quitting; error overlays use `theme.error`.
+- `DashboardView::max_scroll` updates on render; `RunnerView::toggle_load_mode`
+  preserves focus and horizontal scroll cursor offset.
+
+### Known Issues
+
+- Eval `S17` (`ceiling-templated-5mib-body`) sends 5 MiB POST to `route_noop`,
+  which never drains the request body; hyper closes keep-alive connections
+  mid-upload causing broken-pipe failures on both baseline and current.
+- Competitor binaries (`oha`, `vegeta`, `wrk2`, `k6`) are not installed in this
+  local host environment, so live competitor compare runs remain pending.
+
 ## [0.1.3]
 
 Phase 1 hardening release: the 0.1.2 codebase audited against its own rules
