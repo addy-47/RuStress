@@ -535,63 +535,41 @@ impl DialogState {
             ("Ctrl+C / Ctrl+Q", "Quit"),
         ] {
             bindings.push(Line::from(vec![
-                Span::styled(format!("{key:<14}"), Style::default().fg(theme.primary)),
+                Span::styled(format!("{key:<17}"), Style::default().fg(theme.primary)),
                 Span::raw(desc),
             ]));
         }
 
         let card_style = Style::default().bg(theme.surface).fg(theme.text);
-        let advanced_lines = vec![
+        // One padded column width for every template so the description
+        // never touches the longest entry (26 chars) with zero gap.
+        const TEMPLATE_COL: usize = 30;
+        let advanced_lines: Vec<Line> = [
+            ("{{ uuid() }}", "Random UUID v4 per request"),
+            (
+                "{{ random_int(1, 100) }}",
+                "Random integer in inclusive range",
+            ),
+            (
+                "{{ random_choice(\"a\",\"b\") }}",
+                "Pick one literal value per request",
+            ),
+            ("@path/to/file.json", "Load request body from file"),
+            ("cURL paste", "Paste `curl ...` in Setup (outside Body)"),
+            ("--stage <dur>:<target>", "Multi-stage RPS ramp profile"),
+            ("--command <shell>", "Run a target shell command under load"),
+        ]
+        .into_iter()
+        .map(|(template, desc)| {
             Line::from(vec![
                 Span::styled(
-                    "{{ uuid() }}                ",
+                    format!("{template:<TEMPLATE_COL$}"),
                     Style::default().fg(theme.primary),
                 ),
-                Span::raw("Random UUID v4 per request"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "{{ random_int(1, 100) }}    ",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Random integer in inclusive range"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "{{ random_choice(\"a\",\"b\") }}",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Pick one literal value per request"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "@path/to/file.json          ",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Load request body from file"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "cURL paste                  ",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Paste `curl ...` in Setup (outside Body)"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "--stage <dur>:<target>      ",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Multi-stage RPS ramp profile"),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "--command <shell>           ",
-                    Style::default().fg(theme.primary),
-                ),
-                Span::raw("Run a target shell command under load"),
-            ]),
-        ];
+                Span::raw(desc),
+            ])
+        })
+        .collect();
 
         if self.show_advanced {
             let mut adv = vec![
@@ -1013,5 +991,17 @@ mod tests {
         assert!(expanded.contains("@path/to/file.json"), "{expanded}");
         assert!(expanded.contains("--stage"), "{expanded}");
         assert!(expanded.contains("--command"), "{expanded}");
+
+        // The longest template sits in a padded column: never flush against
+        // its description.
+        assert!(
+            expanded.contains("{{ random_choice(\"a\",\"b\") }}  Pick one"),
+            "template column must keep at least two spaces of gap: {expanded}"
+        );
+        // The longest keybinding keeps the same guarantee.
+        assert!(
+            text.contains("Ctrl+C / Ctrl+Q  Quit"),
+            "key column must keep at least two spaces before Quit: {text}"
+        );
     }
 }

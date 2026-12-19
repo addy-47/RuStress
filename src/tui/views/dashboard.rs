@@ -100,7 +100,11 @@ fn http_reason(code: u16) -> &'static str {
 pub struct LatencyHistory {
     pub p50: Vec<u64>,
     pub p90: Vec<u64>,
+    /// P99 in whole milliseconds (kept for export/tests).
     pub p99: Vec<u64>,
+    /// P99 in microseconds: sub-ms endpoints stay visible on the sparkline
+    /// instead of truncating to a flat zero.
+    pub p99_us: Vec<u64>,
     pub rps: Vec<u64>,
     pub max_len: usize,
     prev_requests: u64,
@@ -113,6 +117,7 @@ impl LatencyHistory {
             p50: Vec::with_capacity(max_len),
             p90: Vec::with_capacity(max_len),
             p99: Vec::with_capacity(max_len),
+            p99_us: Vec::with_capacity(max_len),
             rps: Vec::with_capacity(max_len),
             max_len,
             prev_requests: 0,
@@ -134,6 +139,8 @@ impl LatencyHistory {
         self.p50.push(snap.p50_service_ms as u64);
         self.p90.push(snap.p90_service_ms as u64);
         self.p99.push(snap.p99_service_ms as u64);
+        self.p99_us
+            .push((snap.p99_service_ms * 1000.0).round() as u64);
         self.rps.push(inst_rps);
 
         while self.p50.len() > self.max_len {
@@ -144,6 +151,9 @@ impl LatencyHistory {
         }
         while self.p99.len() > self.max_len {
             self.p99.remove(0);
+        }
+        while self.p99_us.len() > self.max_len {
+            self.p99_us.remove(0);
         }
         while self.rps.len() > self.max_len {
             self.rps.remove(0);
@@ -286,7 +296,9 @@ impl DashboardView {
     pub fn update_stats(&mut self, snap: StatsSnapshot) {
         let elapsed = self.start_time.elapsed().as_secs_f64();
         let last_sample = self.last_sample_time.elapsed().as_secs_f64();
-        if self.latency_history.p99.is_empty() || last_sample >= 1.0 {
+        // Sample at most every 100 ms: a 60-slot ring then spans 6 s, dense
+        // enough that a sparkline is readable a few seconds into a run.
+        if self.latency_history.p99.is_empty() || last_sample >= 0.1 {
             self.latency_history.push(&snap, elapsed);
             self.last_sample_time = Instant::now();
         }
@@ -318,7 +330,8 @@ impl DashboardView {
             return;
         }
 
-        let spacious = area.width >= 120 && area.height >= 34;
+        let frame_area = frame.area();
+        let spacious = frame_area.width >= 120 && frame_area.height >= 34;
 
         let elapsed = self.effective_elapsed();
         let pct = if self.status == "IDLE" {
@@ -343,12 +356,14 @@ impl DashboardView {
 
         let card_h = if area.height >= 26 { 4 } else { 3 };
         let show_invalid_strip = !s.measurement_valid;
+        // Spacious frames get one extra row so 200/429/500 all fit.
+        let bottom_h = if area.height >= 28 { 5 } else { 4 };
         let mut constraints = vec![
-            Constraint::Length(1),      // Context strip
-            Constraint::Length(card_h), // KPI Row 1
-            Constraint::Length(card_h), // KPI Row 2
-            Constraint::Min(5),         // Charts
-            Constraint::Length(4),      // Progress + Response Codes
+            Constraint::Length(1),        // Context strip
+            Constraint::Length(card_h),   // KPI Row 1
+            Constraint::Length(card_h),   // KPI Row 2
+            Constraint::Min(5),           // Charts
+            Constraint::Length(bottom_h), // Progress + Response Codes
         ];
         if show_invalid_strip {
             constraints.push(Constraint::Length(1));
@@ -562,6 +577,19 @@ fn format_ms(ms: f64) -> String {
     }
 }
 
+/// Service-time axis label: microseconds under 1 ms, milliseconds above.
+fn format_us_axis(value_us: u64, max_us: u64) -> String {
+    if max_us < 1000 {
+        format!("{value_us}µs")
+    } else if value_us == 0 {
+        "0ms".to_string()
+    } else if max_us < 10_000 {
+        format!("{:.1}ms", value_us as f64 / 1000.0)
+    } else {
+        format!("{:.0}ms", (value_us as f64 / 1000.0).round())
+    }
+}
+
 fn render_service_card(frame: &mut Frame<'_>, area: Rect, title: &str, ms: f64, theme: &Theme) {
     let color = if ms < 100.0 {
         theme.success
@@ -601,13 +629,14 @@ fn render_service_sparkline(
     }
 
     let rows = vertical_chunks(inner, vec![Constraint::Min(1), Constraint::Length(1)]);
-    let max_service = history
-        .p99
-        .iter()
-        .copied()
-        .max()
-        .filter(|&v| v > 0)
-        .unwrap_or(100);
+    // Auto-scale to the observed microsecond max. An all-zero history keeps a
+    // 1 ms floor so the axis stays meaningful; any real sample scales to it.
+    let observed_max = history.p99_us.iter().copied().max().unwrap_or(0);
+    let max_us = if observed_max == 0 {
+        1000
+    } else {
+        observed_max.max(10)
+    };
 
     if is_idle_empty {
         let pad = rows[0].height / 2;
@@ -630,21 +659,24 @@ fn render_service_sparkline(
         let mut y_lines = Vec::with_capacity(y_h);
         for i in 0..y_h {
             let label = if i == 0 {
-                format!("{max_service:>5}ms")
+                format_us_axis(max_us, max_us)
             } else if i + 1 == y_h {
-                "    0ms".to_string()
+                format_us_axis(0, max_us)
             } else if i == y_h / 2 {
-                format!("{:>5}ms", max_service / 2)
+                format_us_axis(max_us / 2, max_us)
             } else {
                 String::new()
             };
-            y_lines.push(Line::from(Span::styled(label, theme.subtle_style())));
+            y_lines.push(Line::from(Span::styled(
+                format!("{label:>7}"),
+                theme.subtle_style(),
+            )));
         }
         frame.render_widget(Paragraph::new(y_lines).style(surface_style), plot_cols[0]);
 
         let spark = Sparkline::default()
-            .data(&history.p99)
-            .max(max_service)
+            .data(&history.p99_us)
+            .max(max_us)
             .style(Style::default().fg(theme.primary).bg(theme.surface))
             .bar_set(ratatui::symbols::bar::NINE_LEVELS);
         frame.render_widget(spark, plot_cols[1]);
@@ -951,5 +983,72 @@ mod tests {
             !text.contains("Latency (P99 ms)"),
             "must never mislabel as Latency: {text}"
         );
+    }
+
+    #[test]
+    fn sub_ms_p99_survives_in_microseconds_on_the_sparkline() {
+        let mut history = LatencyHistory::new(10);
+        let snap = StatsSnapshot {
+            p99_service_ms: 0.6,
+            ..StatsSnapshot::default()
+        };
+        history.push(&snap, 1.0);
+        assert_eq!(history.p99, vec![0], "the ms ring keeps legacy truncation");
+        assert_eq!(history.p99_us, vec![600], "sub-ms p99 stays visible in µs");
+
+        let mut view = DashboardView::new(0, 60, 0, 100, "rps".to_string());
+        view.latency_history = history;
+        view.status = "RUNNING".to_string();
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            text.contains("600µs"),
+            "axis must label sub-ms maxima in µs: {text}"
+        );
+    }
+
+    #[test]
+    fn three_common_status_codes_fit_at_120x34() {
+        let mut view = DashboardView::new(0, 60, 0, 100, "rps".to_string());
+        view.stats.requests = 110;
+        view.stats.status_codes.insert(200, 100);
+        view.stats.status_codes.insert(429, 8);
+        view.stats.status_codes.insert(500, 2);
+        let theme = Theme::rustress();
+        let backend = ratatui::backend::TestBackend::new(120, 34);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                view.render(frame, area, &theme);
+            })
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for row in ["200 OK", "429 Too Many", "500 ServerErr"] {
+            assert!(
+                text.contains(row),
+                "{row} is clipped at 120x34 (bottom row too short): {text}"
+            );
+        }
     }
 }

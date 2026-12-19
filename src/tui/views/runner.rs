@@ -66,7 +66,7 @@ impl FormField {
             FormField::Body => "Payload for POST/PUT/PATCH, or @path/to/file.json",
             FormField::LoadMode => "Press Space to switch between Open-Loop and Closed-Loop",
             FormField::Target => "Target arrival rate (RPS) or concurrent virtual users (VUs)",
-            FormField::Duration => "Steady-state duration in seconds",
+            FormField::Duration => "Duration of the steady phase in seconds",
             FormField::RampUp => "Linear ramp-up duration before steady state (RPS and VUs)",
             FormField::RampDown => "Linear cool-down duration after steady state (RPS and VUs)",
             FormField::ThinkTime => "Pause between requests per virtual user (Closed-Loop only)",
@@ -382,7 +382,7 @@ impl StageEditor {
     }
 }
 
-/// Build a multi-row Unicode block profile chart for the current schedule.
+/// Build a multi-row Unicode line-curve profile for the current schedule.
 /// Returns `rows` strings of equal display width `cols` (top row first).
 /// Both Open-Loop (RPS) and Closed-Loop (VUs) honor ramp-up and ramp-down.
 pub fn schedule_chart_rows(
@@ -455,27 +455,42 @@ pub fn stage_chart_rows(stages: &[Stage], rows: usize, cols: usize) -> Vec<Strin
     block_rows(&heights, rows)
 }
 
-/// Render normalized heights (`0.0..=1.0`) as block-character rows.
+/// Render normalized heights (`0.0..=1.0`) as a thin Unicode line curve.
+///
+/// Only the curve is painted: `─` on a flat stretch, `╱` rising, `╲`
+/// falling, and `│` connects rows between adjacent columns. Everything
+/// below the curve stays blank, so a constant profile reads as one crisp
+/// top line instead of a hatched wall.
 fn block_rows(heights: &[f64], rows: usize) -> Vec<String> {
     let h = rows.max(1);
-    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let positions: Vec<usize> = heights
+        .iter()
+        .map(|&val| {
+            let scaled = val.clamp(0.0, 1.0) * h as f64;
+            (scaled.ceil() as usize).saturating_sub(1)
+        })
+        .collect();
     let mut out = Vec::with_capacity(h);
     for row_idx in 0..h {
-        let level_from_bottom = (h - 1 - row_idx) as f64;
-        let mut line = String::with_capacity(heights.len() * 3);
-        for &val in heights {
-            let scaled = val * h as f64;
-            let frac = (scaled - level_from_bottom).clamp(0.0, 1.0);
-            if frac <= 0.0 {
-                line.push(' ');
-            } else if frac >= 1.0 {
-                // A solid cap on the top row, light fill below: a flat
-                // profile reads as a thin topped column, not a bright block.
-                line.push(if row_idx == 0 { '█' } else { '░' });
+        let level = h - 1 - row_idx;
+        let mut line = String::with_capacity(positions.len());
+        for (i, &pos) in positions.iter().enumerate() {
+            let prev = if i == 0 { pos } else { positions[i - 1] };
+            let next = positions.get(i + 1).copied().unwrap_or(pos);
+            let ch = if level == pos {
+                if next > pos || (next == pos && prev < pos) {
+                    '╱'
+                } else if next < pos || prev > pos {
+                    '╲'
+                } else {
+                    '─'
+                }
+            } else if (level > pos && level < prev) || (level < pos && level > prev) {
+                '│'
             } else {
-                let idx = ((frac * 8.0).round() as usize).clamp(1, 8) - 1;
-                line.push(BLOCKS[idx]);
-            }
+                ' '
+            };
+            line.push(ch);
         }
         out.push(line);
     }
@@ -1796,7 +1811,7 @@ impl RunnerView {
             None
         };
 
-        let panel_pad = if area.width >= 120 && area.height >= 34 {
+        let panel_pad = if spacious {
             ratatui::widgets::Padding::new(2, 2, 1, 1)
         } else {
             ratatui::widgets::Padding::horizontal(1)
@@ -1841,8 +1856,6 @@ impl RunnerView {
             let vu_label = if is_rps { "( ) VUs" } else { "(*) VUs" };
             let run_label = "[▶ Run]";
             let target_lbl = if is_rps { "RPS:" } else { "VUs:" };
-            let target_txt = format!(" {target_lbl} {} ", self.inputs[5].1.value());
-            let dur_txt = format!(" Duration (s): {} ", self.inputs[6].1.value());
 
             let strip_rect = Rect {
                 x: req_inner.x,
@@ -1916,8 +1929,30 @@ impl RunnerView {
             let run_w = run_label.chars().count() as u16;
             let run_x = max_x.saturating_sub(run_w);
 
+            let target_full = format!(" {target_lbl} {} ", self.inputs[5].1.value());
+            let dur_full = format!(" Duration (s): {} ", self.inputs[6].1.value());
+            let target_full_w = target_full.chars().count() as u16;
+            let dur_full_w = dur_full.chars().count() as u16;
+            // Narrow panes fall back to compact labels instead of dropping the
+            // Duration control off the strip.
+            let compact = sx
+                .saturating_add(target_full_w)
+                .saturating_add(1)
+                .saturating_add(dur_full_w)
+                > run_x;
+            let target_txt = if compact {
+                format!("{target_lbl}{} ", self.inputs[5].1.value())
+            } else {
+                target_full
+            };
+            let dur_txt = if compact {
+                format!("Dur {}s ", self.inputs[6].1.value())
+            } else {
+                dur_full
+            };
+
             let target_w = target_txt.chars().count() as u16;
-            if sx + target_w < run_x {
+            if sx + target_w <= run_x {
                 let target_style = if focused_kind == FormField::Target {
                     theme.focused_field_style()
                 } else {
@@ -1940,7 +1975,7 @@ impl RunnerView {
                 }
             }
             let dur_w = dur_txt.chars().count() as u16;
-            if sx + dur_w < run_x {
+            if sx + dur_w <= run_x {
                 let dur_style = if focused_kind == FormField::Duration {
                     theme.focused_field_style()
                 } else {
@@ -2207,7 +2242,7 @@ impl RunnerView {
         let (focus_label, focus_hint) = if self.collections_focused {
             (
                 "Collections",
-                "Space fold · Enter load · s save · n folder · d delete · r rename",
+                "Space fold · Enter load · s save · n new · d delete · r rename",
             )
         } else if self.stages_focused {
             (
@@ -2391,9 +2426,11 @@ impl RunnerView {
         }
         if self.load_mode == "users" {
             format!(
-                "VUs: {} · {}s · think {}ms",
+                "VUs: {} · {}s · ↑{} ↓{} · think {}ms",
                 self.inputs[5].1.value(),
                 self.inputs[6].1.value(),
+                self.inputs[7].1.value(),
+                self.inputs[8].1.value(),
                 self.inputs[9].1.value()
             )
         } else {
@@ -2813,9 +2850,24 @@ impl RunnerView {
                 y += 1 + u16::from(spacious && inner.height >= 16);
             }
 
-            // Responsive multi-row Unicode block ramp/concurrency chart preview
-            let chart_avail = bottom.saturating_sub(y + 2);
+            // Planned load profile: a labelled thin line curve (never a
+            // filled area), so the shape is unambiguous at a glance.
+            let chart_avail = bottom.saturating_sub(y + 3);
             if chart_avail >= 2 && inner.width >= 16 {
+                y += 1;
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "Planned Load (over time)",
+                        theme.subtle_style(),
+                    ))
+                    .style(surface),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
                 y += 1;
                 let chart_h = (chart_avail as usize).clamp(2, 8);
                 let target_val: u32 = self.inputs[5].1.value().parse().unwrap_or(0);
@@ -2847,20 +2899,14 @@ impl RunnerView {
                         Span::styled(row_text, Style::default().fg(theme.secondary)),
                     ]));
                 }
-                let x_axis = if is_rps {
+                let total = ramp_up.saturating_add(steady).saturating_add(ramp_down);
+                let x_axis = {
                     let full =
-                        format!("        {ramp_up}s Ramp | {steady}s Steady | {ramp_down}s Cool");
+                        format!("        0s → {ramp_up}s↑ {steady}s═ {ramp_down}s↓ → {total}s");
                     if full.chars().count() <= inner.width as usize {
                         full
                     } else {
-                        format!("        {ramp_up}↑ {steady}═ {ramp_down}↓")
-                    }
-                } else {
-                    let full = format!("        Flat {target_val} VUs for {steady}s");
-                    if full.chars().count() <= inner.width as usize {
-                        full
-                    } else {
-                        format!("        {target_val} VUs {steady}s")
+                        format!("        {ramp_up}s↑ {steady}s═ {ramp_down}s↓")
                     }
                 };
                 chart_lines.push(Line::from(Span::styled(x_axis, theme.subtle_style())));
@@ -3131,7 +3177,11 @@ mod tests {
 
         let rows = schedule_chart_rows("rps", 10, 60, 10, 4, 20);
         assert_eq!(rows.len(), 4);
-        assert!(rows.iter().any(|r| r.contains('█')));
+        assert!(
+            rows.iter()
+                .any(|r| r.chars().any(|c| matches!(c, '─' | '╱' | '╲' | '│'))),
+            "the schedule chart must draw a line curve: {rows:?}"
+        );
     }
 
     fn render_text(view: &mut RunnerView, width: u16, height: u16) -> String {
@@ -3401,19 +3451,23 @@ mod tests {
     }
 
     #[test]
-    fn flat_rate_chart_keeps_a_light_fill_and_a_thin_cap() {
+    fn flat_rate_chart_is_one_crisp_line_with_no_hatched_fill() {
         let rows = schedule_chart_rows("rps", 0, 30, 0, 6, 20);
         assert!(
-            rows[0].chars().all(|c| c == '█'),
-            "top row is the thin cap: {}",
+            rows[0].chars().all(|c| c == '─'),
+            "a constant profile is a flat top line: {}",
             rows[0]
         );
         for row in &rows[1..] {
             assert!(
-                row.chars().all(|c| c == '░'),
-                "fill below the cap is light: {row}"
+                row.chars().all(|c| c == ' '),
+                "nothing is painted below the line (no ░ wall): {row}"
             );
         }
+        assert!(
+            rows.iter().all(|r| !r.contains('░')),
+            "the hatched fill must be gone: {rows:?}"
+        );
     }
 
     #[test]
