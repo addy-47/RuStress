@@ -202,3 +202,4 @@ Detail moved verbatim from the old AGENTS.md Section 5 on 2026-12-12 during the 
 - **Retro gates added:** 13 (single-owner `measurement_valid`), 14 (banned `RLIMIT_AS`/`RLIMIT_RSS`), 15 (`let _ =` in `sandbox.rs`/`dashboard.rs`/`apply_dialog_outcome`), 16 (bounded reads in `src/history/`), 17 (`Notify::notified()` calls `.enable()`).
 - **Release bump:** `Cargo.toml`, `PRODUCT.md`, `CHANGELOG.md` bumped to `0.2.0`.
 - **Open items:** live competitor compare run requires `k6`/`oha`/`vegeta`/`wrk2` installed; `S17` `route_noop` body drain fix deferred as eval follow-up.
+- **Handoff (2026-12-19):** Added `docs/handoff.md`, removed extra light/Tokyo Night screenshots and integrated 3 dark screenshots inline into `README.md`; stopped work per owner request for fresh agent takeover.
