@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// Result of a single request execution.
@@ -29,8 +30,8 @@ pub struct ExperimentResult {
     /// Response body size in bytes.
     pub bytes: i64,
 
-    /// Virtual user ID.
-    pub user_id: String,
+    /// Virtual user ID. `Cow` keeps the common literal labels allocation-free.
+    pub user_id: Cow<'static, str>,
 
     /// Origin label of this request (CSV `origin` column).
     ///
@@ -38,7 +39,7 @@ pub struct ExperimentResult {
     /// name so the in-tree test suite and embedders compile; `query` is
     /// accepted on deserialization as the legacy alias.
     #[serde(rename = "origin", alias = "query", default = "default_query")]
-    pub query: String,
+    pub query: Cow<'static, str>,
 
     /// Error message (if any).
     pub error: Option<String>,
@@ -47,8 +48,8 @@ pub struct ExperimentResult {
     pub response_body: Option<String>,
 }
 
-fn default_query() -> String {
-    "custom".to_string()
+fn default_query() -> Cow<'static, str> {
+    Cow::Borrowed("custom")
 }
 
 /// Serde serialization for Duration as microseconds (u64).

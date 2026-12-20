@@ -506,8 +506,8 @@ fn sample_result(status: u16, success: bool, error: Option<&str>) -> ExperimentR
         status,
         success,
         bytes: 0,
-        user_id: "seam".to_string(),
-        query: "custom".to_string(),
+        user_id: "seam".into(),
+        query: "custom".into(),
         error: error.map(str::to_string),
         response_body: None,
     }

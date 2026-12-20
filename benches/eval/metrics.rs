@@ -297,6 +297,9 @@ fn wait4_once(pid: u32, nohang: bool) -> Wait4 {
         Wait4::Exited(code, cpu)
     } else if rc == 0 {
         Wait4::Running
+    } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        // A signal interrupted the wait; the child is not lost. Retry.
+        wait4_once(pid, nohang)
     } else {
         Wait4::Lost
     }
@@ -468,7 +471,8 @@ pub fn pty_signal_run(
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut buf) = screen.lock() {
-                                buf.extend_from_slice(&chunk[..n]);
+                                let room = OUTPUT_CAP_BYTES.saturating_sub(buf.len());
+                                buf.extend_from_slice(&chunk[..n.min(room)]);
                             }
                         }
                     }

@@ -1,5 +1,5 @@
 use indicatif::{ProgressBar, ProgressStyle};
-use rustress::core::config::{Config, Mode};
+use rustress::core::config::{Config, Mode, redact_url_userinfo};
 use rustress::core::constants::{PROGRESS_UPDATE_INTERVAL_MS, STATS_CHANNEL_CAPACITY};
 use rustress::core::snapshot::StatsSnapshot;
 use rustress::core::threshold::{Threshold, ThresholdResult, evaluate_thresholds};
@@ -52,7 +52,7 @@ pub async fn run_headless(
             eprintln!("{}", crate::cli::args::strip_ansi(&banner));
         }
         if cfg.command.is_none() {
-            eprintln!("  URL:          {}", cfg.url);
+            eprintln!("  URL:          {}", redact_url_userinfo(&cfg.url));
             eprintln!("  Method:       {}", cfg.method);
         } else if let Some(ref cmd) = cfg.command {
             eprintln!("  Command:      {}", cmd);

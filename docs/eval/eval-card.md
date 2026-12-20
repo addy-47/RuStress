@@ -114,7 +114,7 @@ under test. It is ground truth for counts, status mix and body bytes.
 | Queue wait | average ≤ 10 ms (drop-not-queue) |
 | Ceiling p99 | ≤ 1000 ms |
 | Ceiling completion vs offered | within 1% |
-| Infinite-stream drain cap | ≤ 8 MiB per request, zero successes |
+| Infinite-stream drain cap | ≤ 8 MiB + 128 KiB chunk allowance per request, zero successes |
 | Memory plateau | peak VmHWM ≤ 96 MiB per slope leg |
 | Memory slope | high median ≤ low median × 1.10 (one-sided) and both ≤ plateau |
 | Baseline regression | CPU µs/success and peak RSS ≤ baseline median +15% |
@@ -147,3 +147,9 @@ trials for the current side.
   per-request drain cap instead.
 - The TLS front is harness overhead shared by every HTTPS side, not the
   product's TLS path.
+- `S24` closed-loop accuracy compares client-observed p99 against the
+  handler-side oracle, which excludes socket write and loopback RTT. On one
+  core with 20 VUs that gap straddles the `max(2%, 2ms)` floor for every tool
+  (2026-12-20 compare: RuStress 1.70–2.37 ms, 0.1.3 2.11–3.14 ms, vegeta
+  1.62–1.94 ms, oha 1.44–2.53 ms, k6 2.42–2.94 ms), so one tool's failure is
+  not evidence of a RuStress defect.

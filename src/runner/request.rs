@@ -21,8 +21,8 @@ use crate::templates::{CompiledTemplate, TemplateContext, TemplateEngine};
 #[derive(Debug)]
 pub struct PreparedRequest {
     method: reqwest::Method,
-    /// Verbatim URL, kept only for the static case (empty when templated).
-    static_url: String,
+    /// The static URL, parsed once at construction (empty template case).
+    static_url: Option<reqwest::Url>,
     url_template: Option<CompiledTemplate>,
     /// Zero-copy body: cloning the plan's body into a request is a refcount.
     static_body: Option<Bytes>,
@@ -65,8 +65,16 @@ impl PreparedRequest {
             false => None,
         };
         let static_url = match &url_template {
-            Some(_) => String::new(),
-            None => cfg.url.clone(),
+            Some(_) => None,
+            // Script mode runs with no URL; `build` never runs there.
+            None if cfg.url.is_empty() => None,
+            // Parse once here: per-request `Url::parse` was 932 ns and 3
+            // allocs on the hottest path in hot_path_bench.
+            None => Some(
+                reqwest::Url::parse(&cfg.url).map_err(|e| RunnerError::InvalidUrl {
+                    message: e.to_string(),
+                })?,
+            ),
         };
 
         let (static_body, body_template) =
@@ -166,16 +174,18 @@ impl PreparedRequest {
         // Borrow the static URL in place: a rendered `String` exists only
         // for a templated URL, so the static path clones nothing.
         let rendered_url;
-        let url: &str = match &self.url_template {
+        let url: reqwest::Url = match &self.url_template {
             Some(tpl) => {
                 rendered_url = render(tpl, engine, ctx)?;
-                &rendered_url
+                if rendered_url.is_empty() {
+                    return Err(RunnerError::EmptyUrl);
+                }
+                reqwest::Url::parse(&rendered_url).map_err(|e| RunnerError::InvalidUrl {
+                    message: e.to_string(),
+                })?
             }
-            None => self.static_url.as_str(),
+            None => self.static_url.clone().ok_or(RunnerError::EmptyUrl)?,
         };
-        if url.is_empty() {
-            return Err(RunnerError::EmptyUrl);
-        }
 
         let mut request = client.request(self.method.clone(), url);
 

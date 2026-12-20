@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use reqwest::Response;
+use std::borrow::Cow;
 use std::process::Stdio;
 
 use tokio::io::AsyncReadExt;
@@ -55,6 +56,7 @@ pub async fn execute_http(
                 0,
                 e.to_string(),
                 None,
+                stats.retains_results(),
             ));
             return;
         }
@@ -104,14 +106,14 @@ pub async fn execute_http(
         success,
         bytes: outcome.bytes as i64,
         user_id: if retain {
-            ctx.user_id.clone()
+            ctx.user_id.clone().into()
         } else {
-            String::new()
+            Cow::Borrowed("")
         },
         query: if retain {
-            prepared.label.clone()
+            Cow::Owned(prepared.label.clone())
         } else {
-            String::new()
+            Cow::Borrowed("")
         },
         error: outcome.error,
         response_body: outcome.captured_body,
@@ -288,17 +290,30 @@ pub async fn execute_script(
         .then(|| output.stderr.clone())
         .filter(|s| !s.is_empty());
 
+    let retain = stats.retains_results();
     let finished = Instant::now();
     stats.record(ExperimentResult {
-        timestamp: chrono::Utc::now(),
+        timestamp: if retain {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::UNIX_EPOCH
+        },
         latency: finished.saturating_duration_since(scheduled),
         service_time: finished.saturating_duration_since(actual_start),
         queue_wait,
         status,
         success,
         bytes: output.stdout_bytes as i64,
-        user_id: ctx.user_id.clone(),
-        query: "script".to_string(),
+        user_id: if retain {
+            ctx.user_id.clone().into()
+        } else {
+            Cow::Borrowed("")
+        },
+        query: if retain {
+            Cow::Borrowed("script")
+        } else {
+            Cow::Borrowed("")
+        },
         error,
         response_body: captured,
     });
@@ -346,7 +361,10 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
         .take()
         .ok_or_else(|| std::io::Error::other("script stderr was not piped"))?;
 
-    let stdout_task = tokio::spawn(async move {
+    // Drain both pipes inline, in this future: dropping the future on
+    // timeout/cancel cancels both readers with it. A detached spawn here
+    // outlived the request whenever a grandchild kept the pipe open.
+    let stdout_fut = async move {
         let mut buf = [0u8; 8 * 1024];
         let mut total = 0u64;
         loop {
@@ -360,37 +378,38 @@ async fn run_script_capped(command: &str) -> std::io::Result<ScriptOutput> {
             }
         }
         total
-    });
+    };
 
-    let mut retained: Vec<u8> = Vec::new();
-    let mut truncated = false;
-    let mut stderr_buf = [0u8; 8 * 1024];
-    loop {
-        match stderr.read(&mut stderr_buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if retained.len() < MAX_CAPTURED_BODY_BYTES {
-                    let room = MAX_CAPTURED_BODY_BYTES - retained.len();
-                    let take = room.min(n);
-                    retained.extend_from_slice(&stderr_buf[..take]);
-                    if take < n {
+    let stderr_fut = async move {
+        let mut retained: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut stderr_buf = [0u8; 8 * 1024];
+        loop {
+            match stderr.read(&mut stderr_buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if retained.len() < MAX_CAPTURED_BODY_BYTES {
+                        let room = MAX_CAPTURED_BODY_BYTES - retained.len();
+                        let take = room.min(n);
+                        retained.extend_from_slice(&stderr_buf[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
                         truncated = true;
                     }
-                } else {
-                    truncated = true;
+                }
+                Err(e) => {
+                    tracing::warn!("script stderr read failed: {e}");
+                    break;
                 }
             }
-            Err(e) => {
-                tracing::warn!("script stderr read failed: {e}");
-                break;
-            }
         }
-    }
+        (retained, truncated)
+    };
 
-    let stdout_result = stdout_task.await;
+    let (stdout_bytes, (retained, truncated)) = tokio::join!(stdout_fut, stderr_fut);
     let status = child.wait().await?;
-    let stdout_bytes = stdout_result
-        .map_err(|e| std::io::Error::other(format!("script stdout task failed: {e}")))?;
 
     let stderr = truncate_capture(&String::from_utf8_lossy(&retained), truncated);
 
@@ -417,6 +436,7 @@ fn record_script_failure(
         0,
         reason,
         Some("shell".to_string()),
+        stats.retains_results(),
     ));
 }
 
@@ -428,18 +448,31 @@ fn failed_outcome(
     status: u16,
     error: String,
     query: Option<String>,
+    retain: bool,
 ) -> ExperimentResult {
     let finished = Instant::now();
     ExperimentResult {
-        timestamp: chrono::Utc::now(),
+        timestamp: if retain {
+            chrono::Utc::now()
+        } else {
+            chrono::DateTime::UNIX_EPOCH
+        },
         latency: finished.saturating_duration_since(scheduled),
         service_time: finished.saturating_duration_since(actual_start),
         queue_wait: actual_start.saturating_duration_since(scheduled),
         status,
         success: false,
         bytes: 0,
-        user_id: ctx.user_id.clone(),
-        query: query.unwrap_or_else(|| "custom".to_string()),
+        user_id: if retain {
+            ctx.user_id.clone().into()
+        } else {
+            Cow::Borrowed("")
+        },
+        query: if retain {
+            Cow::Owned(query.unwrap_or_else(|| "custom".to_string()))
+        } else {
+            Cow::Borrowed("")
+        },
         error: Some(error),
         response_body: None,
     }

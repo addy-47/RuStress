@@ -234,15 +234,24 @@ impl FileCache {
                         current_has_content = true;
                     }
                     current.extend_from_slice(tail);
-                    if current_has_content {
-                        let projected = charge.saturating_add(Self::line_charge_len(current.len()));
-                        if projected > remaining {
-                            return Err(TemplateError::CacheByteLimit {
-                                cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
-                                path: path.to_string(),
-                                bytes: projected,
-                            });
-                        }
+                    // Bound every chunk (RULES §6.7). Until the line proves it
+                    // has content it may still be discarded, so only the
+                    // in-flight bytes are bounded; once content appears the
+                    // full per-line charge applies.
+                    let projected = if current_has_content {
+                        charge.saturating_add(Self::line_charge_len(current.len()))
+                    } else {
+                        // Include what this file already kept: `remaining` is
+                        // the budget before the file, so ignoring `charge`
+                        // would allow a second full budget in flight.
+                        charge.saturating_add(current.len() as u64)
+                    };
+                    if projected > remaining {
+                        return Err(TemplateError::CacheByteLimit {
+                            cap: MAX_TEMPLATE_CACHE_TOTAL_BYTES,
+                            path: path.to_string(),
+                            bytes: projected,
+                        });
                     }
                     buf.len()
                 }
@@ -522,15 +531,30 @@ mod tests {
     }
 
     #[test]
-    fn a_whitespace_only_in_progress_line_is_not_charged_per_chunk() {
+    fn a_whitespace_only_in_progress_line_is_still_charged_per_chunk() {
+        // RULES §6.7: the byte budget applies to every chunk. A line can only
+        // be discarded once it ends, so a 20k-space prefix must trip the cap
+        // while it streams instead of growing the in-flight buffer.
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("blank-then-kept.txt");
         fs::write(&path, format!("{} \nkept\n", " ".repeat(20_000))).expect("write fixture");
-        let lines = FileCache::load_lines(
+        let err = FileCache::load_lines(
             path.to_str().expect("utf8 path"),
             FileCache::line_charge("kept") + std::mem::size_of::<usize>() as u64,
         )
-        .expect("a whitespace-only line must not trip the per-chunk budget");
+        .expect_err("a giant whitespace-only line must trip the per-chunk budget");
+        let TemplateError::CacheByteLimit { .. } = err else {
+            panic!("expected a byte-limit refusal, got: {err}");
+        };
+
+        // A normal blank line still costs nothing at the line boundary.
+        let short_path = dir.path().join("short-blank.txt");
+        fs::write(&short_path, " \nkept\n").expect("write fixture");
+        let lines = FileCache::load_lines(
+            short_path.to_str().expect("utf8 path"),
+            FileCache::line_charge("kept") + std::mem::size_of::<usize>() as u64,
+        )
+        .expect("a short blank line must fit");
         assert_eq!(lines.to_vec(), vec!["kept".to_string()]);
 
         let mixed_path = dir.path().join("blank-then-content.txt");

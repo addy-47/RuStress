@@ -36,6 +36,7 @@ crates.io is `0.1.3`).
 
 ### Fixed
 
+- **Review hardening (2026-12-20):** static URL parsed once at construction; `ResultLog::drain_vec` moves the deque buffer (no second export allocation); `ExperimentResult` labels are `Cow<'static, str>`; script pipe readers drain inline and honour `retains_results`; template cache charges every chunk (RULES §6.7); Bruno YAML anchor/alias import is rejected before parsing; private temp files are created `0600`; `systemd-run` OOM diagnostics are mapped from the unit's `Result=oom-kill`; eval pool parity, `wait4` `EINTR` retry, and a PTY output cap; cURL toast and CLI URL errors redact credentials. Lint gates `24-26`.
 - **Sandbox × TUI `SIGKILL` terminal restoration (`ADR-0001`):** supervisor captures `stty -g` in a `Drop` guard and emits `\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h` on child death (verified by real PTY `SIGKILL` test).
 - **Bracketed paste & locked minimal footer (`ADR-0006`, `ADR-0009`):** `EnableBracketedPaste` owned solely by `TerminalGuard`; `Event::Paste` keeps focus; bottom-left `Ctrl+R Run` / `Shift+←/→ Views`, bottom-right clickable `? Help`, `F1` always active.
 - **`--command` + `--url` conflict:** now exits `2` across ALL merged config tiers (prevents `config.toml` `command` hijacking CLI `--url`).

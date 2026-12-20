@@ -199,8 +199,12 @@ fn run_supervised_child(cfg: &Config) -> i32 {
         }
     };
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let scope_args =
+    // Deterministic unit name: after a cgroup OOM kill systemd-run normalizes
+    // the exit status to 1, so the supervisor must ask systemd what happened.
+    let unit = format!("rustress-worker-{}", std::process::id());
+    let mut scope_args =
         build_systemd_scope_args(&exe, &raw_args, cfg.max_rss_mb, cfg.max_cpu_secs, cfg.cpus);
+    scope_args.insert(0, format!("--unit={unit}"));
 
     // Capture the host terminal BEFORE the worker can take it raw. A worker
     // killed by a resource limit (SIGKILL/SIGXCPU) never runs its own Drop
@@ -267,7 +271,14 @@ fn run_supervised_child(cfg: &Config) -> i32 {
         drop(terminal);
 
         match status {
-            Ok(st) => map_child_exit(st, cfg),
+            Ok(st) => {
+                let unit_result = if st.code() == Some(0) {
+                    None
+                } else {
+                    query_unit_result(&unit)
+                };
+                map_child_exit_with_unit(st, cfg, unit_result.as_deref())
+            }
             Err(e) => {
                 eprintln!("error: failed waiting for sandboxed worker: {e}");
                 1
@@ -374,8 +385,58 @@ fn forward_signal(pid: Option<u32>, signal: &str) {
     }
 }
 
+/// Whether this exit is a memory-ceiling kill. `systemd-run` normalizes a
+/// cgroup OOM to exit 1, so the exit code alone is not enough.
+fn rss_ceiling_hit(code: i32, unit_result: Option<&str>) -> bool {
+    code == 137 || unit_result == Some("oom-kill")
+}
+
+/// `systemctl --user show -p Result --value <unit>` for a finished scope.
+///
+/// A cgroup OOM kill reaches the supervisor as exit `1`, not `137`, so the
+/// normalized ceiling diagnostic depends on this answer.
+fn query_unit_result(unit: &str) -> Option<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show", "-p", "Result", "--value", unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let result = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!result.is_empty()).then_some(result)
+}
+
+#[cfg(test)]
 fn map_child_exit(status: std::process::ExitStatus, cfg: &Config) -> i32 {
+    map_child_exit_with_unit(status, cfg, None)
+}
+
+fn map_child_exit_with_unit(
+    status: std::process::ExitStatus,
+    cfg: &Config,
+    unit_result: Option<&str>,
+) -> i32 {
     if let Some(code) = status.code() {
+        // `systemd-run --scope` reports a signalled worker as 128+signal
+        // (137 = SIGKILL, 152 = SIGXCPU) and normalizes a cgroup OOM kill to
+        // exit 1 (`Result=oom-kill`). Map both shapes to the same actionable
+        // ceiling diagnostic instead of returning them silently.
+        if cfg.max_rss_mb > 0 && rss_ceiling_hit(code, unit_result) {
+            eprintln!(
+                "resource ceiling reached: worker killed (SIGKILL) at --max-rss-mb {}; \
+                 lower --max-concurrency/--arrival-rate or raise --max-rss-mb",
+                cfg.max_rss_mb
+            );
+            return 1;
+        }
+        if cfg.max_cpu_secs > 0 && code == 152 {
+            eprintln!(
+                "resource ceiling reached: worker exceeded --max-cpu-secs {}s (SIGXCPU); \
+                 lower --duration/--arrival-rate or raise --max-cpu-secs",
+                cfg.max_cpu_secs
+            );
+            return 1;
+        }
         return code;
     }
     #[cfg(unix)]
@@ -447,6 +508,34 @@ mod tests {
             select_sandbox_plan(SandboxMode::Strict, 0, 0, 0, false, "no systemd"),
             SandboxPlan::Unavailable("no systemd".into())
         );
+    }
+
+    #[test]
+    fn systemd_normalized_ceiling_codes_map_to_exit_one() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let cfg = Config {
+            max_rss_mb: 80,
+            ..Default::default()
+        };
+        assert_eq!(map_child_exit(ExitStatus::from_raw(137 << 8), &cfg), 1);
+        // The real GCP OOM shape: systemd-run normalizes the kill to exit 1,
+        // so only the unit's Result= reveals it.
+        assert!(rss_ceiling_hit(1, Some("oom-kill")));
+        assert!(rss_ceiling_hit(137, None));
+        assert!(!rss_ceiling_hit(1, Some("exit-code")));
+        assert!(!rss_ceiling_hit(1, None));
+        let cpu_cfg = Config {
+            max_cpu_secs: 5,
+            ..Default::default()
+        };
+        assert_eq!(map_child_exit(ExitStatus::from_raw(152 << 8), &cpu_cfg), 1);
+        // An ordinary failure is not relabelled as a ceiling breach.
+        assert_eq!(
+            map_child_exit(ExitStatus::from_raw(137 << 8), &Config::default()),
+            137
+        );
+        assert_eq!(map_child_exit(ExitStatus::from_raw(1 << 8), &cfg), 1);
     }
 
     #[test]

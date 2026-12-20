@@ -119,7 +119,7 @@ impl LoadEngine {
         // backstop is the same teardown guarantee open-loop mode gives: a
         // stuck request can never hold the run (and the terminal) hostage.
         let drain = async {
-            for handle in handles {
+            for handle in handles.iter_mut() {
                 if let Err(e) = handle.await {
                     if e.is_panic() {
                         self.stats.record_task_panic();
@@ -132,6 +132,11 @@ impl LoadEngine {
             .await
             .is_err()
         {
+            // The grace backstop fired: a stuck VU must not outlive the run in
+            // library-embedder mode, so abort what the join never reached.
+            for handle in &handles {
+                handle.abort();
+            }
             self.abandon_outstanding();
         }
     }

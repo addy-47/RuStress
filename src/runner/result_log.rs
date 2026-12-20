@@ -67,7 +67,11 @@ impl ResultLog {
     pub fn drain_vec(&self) -> Vec<ExperimentResult> {
         let mut inner = self.inner.lock();
         inner.total_pushed = 0;
-        inner.buf.drain(..).collect()
+        // `From<VecDeque<T>> for Vec<T>` is guaranteed not to reallocate
+        // (std 1.10+): it moves the buffer, instead of pinning the deque's
+        // capacity and allocating a second buffer for the export.
+        let buf = std::mem::take(&mut inner.buf);
+        Vec::from(buf)
     }
 
     /// Number of results currently retained.
@@ -146,6 +150,22 @@ mod tests {
         }
         assert_eq!(log.len(), 4);
         assert_eq!(log.dropped_from_front(), 0);
+    }
+
+    #[test]
+    fn drain_reuses_the_ring_allocation() {
+        let log = ResultLog::new(4);
+        for i in 0..4 {
+            log.push(result(200 + i as u16));
+        }
+        let ptr = log.inner.lock().buf.as_slices().0.as_ptr();
+        let out = log.drain_vec();
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out.as_ptr(),
+            ptr,
+            "drain must move the deque buffer, not pin it and allocate a second"
+        );
     }
 
     #[test]

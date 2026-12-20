@@ -61,16 +61,16 @@ Terminal 2 — drive load at it (headless):
 
 ```bash
 rustress --url http://127.0.0.1:8080/fast \
-  --rate 100 --duration 30 --quiet --out rehearsal
+  --arrival-rate 100 --duration 30 --quiet --out rehearsal
 ```
 
 This schedules 100 requests per second for 30 seconds and writes `rehearsal_<timestamp>.csv`, `.json`, and `_summary.json` reports to the current directory.
 
 Running `rustress` with no URL opens the interactive configurator instead; press `Ctrl+R` there to start a run and watch the dashboard.
 
-![RuStress Setup view](public/screenshots/setup-dark.png)
+![RuStress Setup view](public/screenshots/setup-120x34.png)
 
-![RuStress Live Dashboard](public/screenshots/live-dashboard.png)
+![RuStress Live Dashboard](public/screenshots/dashboard-120x34.png)
 
 ## Load models
 
@@ -124,9 +124,10 @@ The TUI has 3 views — **`[1] Setup`**, **`[2] Live Dashboard`**, and **`[3] Hi
 - `Shift+Left` / `Shift+Right` cycle views backward and forward; `Ctrl+B` leader jumps directly (`Ctrl+B 1/2/3`, `Ctrl+B t` theme picker, `Ctrl+B h` Quick Guide, `Ctrl+B q` quit).
 - `Ctrl+P` opens the fuzzy Command Palette from anywhere.
 - In **`[1] Setup`**, Open-Loop (RPS) and Closed-Loop (VUs) show only the knobs that affect the active model, with clickable presets and a live profile preview.
+- Collections: the left sidebar imports a **Bruno OpenCollection** directory (`[Import]` button or `i`) into the bounded XDG store, and `Ctrl+P` also offers cURL import.
 - In **`[3] History`**, past runs are stored in a bounded local store (`$XDG_DATA_HOME/rustress/runs/`, max 500 entries / 50 MiB, overridable via `RUSTRESS_DATA_DIR`). Click or press `Enter` to inspect in place; `r` loads config back into Setup; `e` exports JSON; `d` deletes.
 
-![RuStress History & Reports](public/screenshots/history.png)
+![RuStress History & Reports](public/screenshots/history-120x34.png)
 - Mouse: click header tabs, method pills, presets, form fields, history rows, or dialog rows; wheel scrolls lists and dialogs.
 
 Built-in themes (all opaque WCAG AA checked except transparent `terminal` and `NO_COLOR` `mono`): `rustress` (default), `rustress-light`, `one-dark`, `monokai`, `everforest`, `tokyo-night`, `nord`, `dracula`, `catppuccin`, `terminal`, and `mono`. Pick one via `Ctrl+B t` or `Ctrl+P`, or cycle with `Ctrl+T`. Precedence: `NO_COLOR` > picker-persisted `persisted_theme` > `RUSTRESS_THEME` > `theme.name` in `tui.toml` > `COLORFGBG` > `rustress`. Recommended terminal font: JetBrains Mono or Cascadia Mono (no Nerd Font required).
@@ -149,7 +150,7 @@ rustress --url http://127.0.0.1:8080/fast \
   --method POST \
   --body '{"id": "{{ uuid() }}", "n": {{ random_int(1, 100) }}}' \
   --header "Authorization: Bearer {{ random_line('tokens.txt') }}" \
-  --rate 50 --duration 60
+  --arrival-rate 50 --duration 60
 ```
 
 ## Reports

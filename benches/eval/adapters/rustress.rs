@@ -66,6 +66,14 @@ impl LoadToolAdapter for RustressAdapter {
         if let Some(mc) = ctx.max_concurrency {
             args.push("--max-concurrency".to_string());
             args.push(mc.to_string());
+            // Workload parity: keep idle sockets at the concurrency window.
+            // The 64-idle default closes and re-dials whenever a scenario
+            // runs wider (S15: 512), which competitors do not do. Guard on
+            // the binary so an older baseline without the flag still runs.
+            if super::supports_flag(&ctx.binary, "--pool-max-idle-per-host") {
+                args.push("--pool-max-idle-per-host".to_string());
+                args.push(mc.to_string());
+            }
         }
         if let Some(t) = ctx.request_timeout_secs {
             args.push("--timeout".to_string());

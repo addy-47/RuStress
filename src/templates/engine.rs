@@ -1069,13 +1069,10 @@ where
     if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
         return load();
     }
-    tokio::task::block_in_place(|| {
-        handle.block_on(async move {
-            tokio::task::spawn_blocking(load)
-                .await
-                .map_err(|e| TemplateError::Render(format!("template file load aborted: {e}")))?
-        })
-    })
+    // `block_in_place` already hands this worker's work to another thread and
+    // turns the current one into a blocking thread: running `load` directly
+    // avoids parking a second thread in `spawn_blocking`.
+    tokio::task::block_in_place(load)
 }
 
 #[cfg(test)]

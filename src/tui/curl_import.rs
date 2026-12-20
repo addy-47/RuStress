@@ -226,10 +226,15 @@ pub fn summarize(request: &CurlRequest) -> String {
     let redacted = redact_url_userinfo(&request.url);
     let path = match redacted.split_once("://") {
         Some((_scheme, rest)) => match rest.find('/') {
-            Some(slash) => &rest[slash..],
+            // Query and fragment can carry credentials (`?api_key=...`):
+            // the toast shows the path only.
+            Some(slash) => rest[slash..].split(['?', '#']).next().unwrap_or("/"),
             None => "/",
         },
-        None => redacted.as_str(),
+        None => redacted
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(redacted.as_str()),
     };
     let count = request.headers.len();
     let noun = if count == 1 { "header" } else { "headers" };
@@ -351,10 +356,20 @@ mod tests {
         )
         .expect("valid");
         let summary = summarize(&request);
-        assert_eq!(summary, "Imported cURL: POST /v1/orders?q=1 · 1 header");
+        assert_eq!(summary, "Imported cURL: POST /v1/orders · 1 header");
         assert!(!summary.contains("SECRET"));
         assert!(!summary.contains("user"));
         assert!(!summary.contains("pass"));
+        assert!(
+            !summary.contains("q=1"),
+            "query strings can carry credentials"
+        );
+
+        let query_secret =
+            parse_curl("curl 'https://example.test/x?api_key=TOPSECRET'").expect("valid");
+        let summary = summarize(&query_secret);
+        assert_eq!(summary, "Imported cURL: GET /x · 0 headers");
+        assert!(!summary.contains("TOPSECRET"));
     }
 
     #[test]

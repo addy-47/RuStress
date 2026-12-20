@@ -118,6 +118,9 @@ pub enum RunnerError {
     /// Rendering a templated request part failed.
     #[error("template render failed: {source}")]
     Render { source: TemplateError },
+    /// The request URL could not be parsed.
+    #[error("invalid request url: {message}")]
+    InvalidUrl { message: String },
     /// The request URL is empty.
     #[error("request url is empty")]
     EmptyUrl,

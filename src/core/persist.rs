@@ -88,14 +88,18 @@ fn create_dir(dir: &Path, private_mode: bool) -> io::Result<()> {
 
 /// Write `bytes` into a fresh temporary file and sync it.
 fn write_synced(tmp: &Path, bytes: &[u8], private_mode: bool) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Create at the final mode: opening under the umask and chmod-ing
+        // afterwards leaves a window where a credential file is readable.
+        opts.mode(0o600);
     }
     #[cfg(not(unix))]
     let _ = private_mode;
+    let mut file = opts.open(tmp)?;
     file.write_all(bytes)?;
     file.sync_all()
 }

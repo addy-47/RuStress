@@ -591,4 +591,32 @@ else
   check "target/release/rustress version matches Cargo.toml (absent, skipped)" 0 ""
 fi
 
+# 24. Private temp files are created at their final mode. Opening under the
+#     umask and chmod-ing afterwards leaves a readable window on credential
+#     files (ADR-0011). Fix: OpenOptionsExt::mode(0o600).
+mode_hits=$(grep -n 'mode(0o600)' src/core/persist.rs 2>/dev/null || true)
+chmod_hits=$(grep -n 'set_permissions' src/core/persist.rs 2>/dev/null || true)
+[ -n "$mode_hits" ] && [ -z "$chmod_hits" ]
+check "private temp files are created 0600, never chmod'd after open" $? \
+  "missing mode(0o600): ${mode_hits:-none}; chmod-after-open: ${chmod_hits:-none}"
+
+# 25. Eval workload parity: whenever the rustress adapter raises the
+#     concurrency cap it must also raise the idle pool, or sockets churn
+#     against the 64-idle default (S15, 512 in flight).
+if grep -q -- '--max-concurrency' benches/eval/adapters/rustress.rs 2>/dev/null \
+  && ! grep -q -- '--pool-max-idle-per-host' benches/eval/adapters/rustress.rs 2>/dev/null; then
+  check "eval adapter pairs max-concurrency with pool-max-idle-per-host" 1 \
+    "benches/eval/adapters/rustress.rs: --max-concurrency without --pool-max-idle-per-host"
+else
+  check "eval adapter pairs max-concurrency with pool-max-idle-per-host" 0 ""
+fi
+
+# 26. Bruno YAML alias guard runs before the parser: alias expansion is
+#     exponential and serde_yaml_ng resolves it during parse.
+guard_line=$(grep -n 'first_yaml_alias(text)' src/collections/bruno.rs 2>/dev/null | head -n1 | cut -d: -f1)
+parse_line=$(grep -n 'serde_yaml_ng::from_str' src/collections/bruno.rs 2>/dev/null | head -n1 | cut -d: -f1)
+[ -n "$guard_line" ] && [ -n "$parse_line" ] && [ "$guard_line" -lt "$parse_line" ]
+check "Bruno YAML alias guard runs before parsing" $? \
+  "guard=${guard_line:-none} parse=${parse_line:-none}"
+
 exit $fail

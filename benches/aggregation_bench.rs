@@ -195,8 +195,15 @@ fn report(stage: &str, ns: f64, allocs: f64, ceiling: Option<f64>) {
     let ceiling_cell = ceiling
         .map(|c| format!("{c:.0}"))
         .unwrap_or_else(|| "-".to_string());
+    // Stages without a construction baseline have no comparable allocation
+    // count; print `-` instead of `NaN` so the table never reads as a failure.
+    let allocs_cell = if allocs.is_finite() {
+        format!("{allocs:.2}")
+    } else {
+        "-".to_string()
+    };
     println!(
-        "{stage:<44} {ns:>12.1} {allocs:>12.2} {:>12} {:>10} {ceiling_cell:>10}",
+        "{stage:<44} {ns:>12.1} {allocs_cell:>12} {:>12} {:>10} {ceiling_cell:>10}",
         "-", "-"
     );
     if let Some(ceiling) = ceiling {
@@ -427,7 +434,7 @@ fn main() {
     // --- report writing --------------------------------------------------------
     let results: Vec<ExperimentResult> = (0..export_n)
         .map(|i| ExperimentResult {
-            user_id: format!("user-{i}"),
+            user_id: format!("user-{i}").into(),
             ..result(200, true, None)
         })
         .collect();

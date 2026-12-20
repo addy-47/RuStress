@@ -72,10 +72,10 @@ pub fn export_csv(results: &[ExperimentResult], path: &str) -> Result<(), Export
         wtr.write_record([
             ts_buf.as_str(),
             service_buf.as_str(),
-            r.query.as_str(),
+            r.query.as_ref(),
             status_buf.as_str(),
             response_message,
-            r.user_id.as_str(),
+            r.user_id.as_ref(),
             success_str,
             failure_message,
             bytes_buf.as_str(),

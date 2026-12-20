@@ -331,12 +331,15 @@ impl Default for StatsCollector {
 
 /// Truncate a captured body to a diagnostic-sized sample, marking truncation.
 fn sample_of(body: &str) -> String {
-    if body.chars().count() <= MAX_SAMPLE_CHARS {
-        return body.to_string();
+    match body.char_indices().nth(MAX_SAMPLE_CHARS) {
+        None => body.to_string(),
+        Some((cut, _)) => {
+            let mut sample = String::with_capacity(cut + TRUNCATION_MARKER.len());
+            sample.push_str(&body[..cut]);
+            sample.push_str(TRUNCATION_MARKER);
+            sample
+        }
     }
-    let mut sample: String = body.chars().take(MAX_SAMPLE_CHARS).collect();
-    sample.push_str(TRUNCATION_MARKER);
-    sample
 }
 
 /// Map an error message onto a bounded key space.

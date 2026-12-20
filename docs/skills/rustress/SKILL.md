@@ -6,7 +6,7 @@ description: Load-test HTTP endpoints with the RuStress CLI. Use when asked to b
 # RuStress
 
 RuStress is a terminal-native load generator written in Rust. It ships as
-one crate with a library and a binary (`rustress`), version **0.1.3**
+one crate with a library and a binary (`rustress`), version **0.3.0**
 (the released version on crates.io; this skill describes released
 binaries only, never an unreleased source tree).
 It drives HTTP traffic with `tokio`, shows live percentiles in a `ratatui`
@@ -21,14 +21,14 @@ violates either as invalid, not merely slow.
 
 Choose one load model before starting:
 
-- **RPS (open loop)** — `--rate N`. The generator schedules against
+- **RPS (open loop)** — `--arrival-rate N` (deprecated alias `--rate`). The generator schedules against
   wall-clock time. Use for throughput, breaking points, and queueing
   behaviour.
-- **Users (closed loop)** — `--users N`. Each worker sends, waits, thinks,
+- **Users (closed loop)** — `--vus N` (deprecated alias `--users`). Each worker sends, waits, thinks,
   and repeats. Use for concurrency limits, sessions, and realistic user
   behaviour.
 
-`--rate` and `--users` conflict; passing both is a parser error (exit 2).
+`--arrival-rate` and `--vus` conflict; passing both is a parser error (exit 2).
 
 Confirm the URL, duration, and whether the target is one you control. For
 a local rehearsal, start the built-in target: `rustress dummy --port 9090`.
@@ -37,12 +37,12 @@ Completion: model, URL, and duration are stated before any run starts.
 
 ## Step 1 — Install the released version
 
-This skill describes the **released** version only (0.1.3, on crates.io).
+This skill describes the **released** version only (0.3.0, on crates.io).
 Install that binary; do not build from any source checkout.
 
 ```bash
 cargo install rustress --locked --force
-rustress --version                        # must print rustress 0.1.3
+rustress --version                        # must print rustress 0.3.0
 ```
 
 If `--version` prints anything else, you are running the wrong binary —
@@ -56,7 +56,7 @@ or link the binary into a directory that already is on `PATH`:
 ln -sf ~/.cargo/bin/rustress ~/.local/bin/rustress
 ```
 
-Completion: `command -v rustress` resolves and reports 0.1.3.
+Completion: `command -v rustress` resolves and reports 0.3.0.
 
 ## Step 2 — Run
 
@@ -98,10 +98,14 @@ interpretation (defaults and maximums from `src/cli/args.rs` help text):
 
 | Flag | Effect |
 |---|---|
-| `-r, --rate N` | Target RPS, open loop. Default 100, maximum 1,000,000. Conflicts with `--users`. |
-| `-n, --users N` | Virtual users, closed loop. Default 10, maximum 100,000. Conflicts with `--rate`. |
+| `--arrival-rate N` (alias `-r, --rate`) | Target RPS, open loop. Default 100, maximum 1,000,000. Conflicts with `--vus`. |
+| `--vus N` (alias `-n, --users`) | Virtual users, closed loop. Default 10, maximum 100,000. Conflicts with `--arrival-rate`. |
 | `-d, --duration S` | Steady-phase seconds. Default 30, maximum 604,800. |
 | `--ramp-up S` / `--ramp-down S` | Linear ramp seconds around the steady phase. Default 0, maximum 604,800 each. |
+| `--stage DUR:TARGET` | Repeatable multi-stage open-loop profile; conflicts with `--duration`/`--ramp-up`/`--ramp-down` and `--vus`. |
+| `--threshold EXPR` | Repeatable SLO gate (`p95<500ms`, `errors<1%`, `dropped=0`); breach exits 1, malformed exits 2. |
+| `--json` | Emit the final summary as one JSON document on stdout (`--quiet --json` = JSON only). |
+| `--http2` | Enable HTTP/2 negotiation and adaptive flow control. |
 | `--think-time MS` | Pause between closed-loop iterations. Default 0, maximum 300,000. This is a real CLI flag, not config-only. |
 | `--timeout S` | Whole-request timeout, 1–300s, default 30s. Cancellation is prompt. |
 | `--max-concurrency N` | Ceiling on in-flight requests, open-loop mode only. Default 128, maximum 100,000. The dominant memory term; lower it for large bodies. |
@@ -237,13 +241,13 @@ from `content_length()`, so chunked responses are accounted correctly.
 Baseline throughput:
 
 ```bash
-rustress -u http://127.0.0.1:9090/fast -r 200 -d 30 --quiet
+rustress -u http://127.0.0.1:9090/fast --arrival-rate 200 -d 30 --quiet
 ```
 
 Ramp profile with a report:
 
 ```bash
-rustress -u http://api.internal/search -r 1000 \
+rustress -u http://api.internal/search --arrival-rate 1000 \
   --ramp-up 120 --duration 300 --ramp-down 60 --out spike
 ```
 
@@ -259,7 +263,7 @@ Dynamic POST body:
 ```bash
 rustress -u http://api.example.com/update -m POST \
   -b '{"id":"{{ uuid() }}","group":{{ random_int(1,5) }}}' \
-  -r 50 -d 60
+  --arrival-rate 50 -d 60
 ```
 
 Interactive dashboard:

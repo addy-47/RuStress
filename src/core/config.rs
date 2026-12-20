@@ -432,12 +432,12 @@ impl Config {
         } else if !self.url.is_empty() && !has_http_scheme(&self.url) {
             errors.push(format!(
                 "url must be absolute and start with http:// or https:// (got {})",
-                self.url
+                redact_url_userinfo(&self.url)
             ));
         } else if !self.url.is_empty() && !has_http_host(&self.url) {
             errors.push(format!(
                 "url must have a non-empty host after the scheme (got {})",
-                self.url
+                redact_url_userinfo(&self.url)
             ));
         }
 
@@ -1232,6 +1232,17 @@ mod tests {
             !messages.contains("mutually exclusive"),
             "blank command is a blank-command error, not a target conflict: {messages}"
         );
+    }
+
+    #[test]
+    fn url_validation_errors_never_echo_userinfo() {
+        let cfg = Config {
+            url: "ftp://user:secret@example.com/x".into(),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(!err.contains("secret"), "userinfo leaked: {err}");
+        assert!(err.contains("example.com"), "host should stay: {err}");
     }
 
     #[test]

@@ -551,7 +551,10 @@ pub static SCENARIOS: &[Scenario] = &[
         think_time_ms: None,
         headers: &[],
         duration_secs: 20,
-        max_concurrency: None,
+        // Same concurrency as S19: the slope gate compares the two legs, so
+        // a default-vs-explicit difference would grade pool behaviour, not
+        // post-plateau ring growth (R11).
+        max_concurrency: Some(256),
         request_timeout_secs: Some(10),
         body_bytes: None,
         template_body: false,

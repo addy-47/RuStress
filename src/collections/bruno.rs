@@ -119,6 +119,53 @@ pub fn import_bruno_dir(
     Ok(report)
 }
 
+/// Return the first YAML anchor/alias token (`&name` / `*name`) outside
+/// quotes and comments.
+///
+/// serde_yaml_ng resolves aliases during parsing and has no expansion budget,
+/// so a small billion-laughs document can exhaust host memory. Bruno files do
+/// not need anchors. A plain scalar such as `http://x?a=1&b=2` is not a token
+/// start and stays accepted; an unquoted scalar that begins with `*` or `&`
+/// is rejected (documented false positive, re-quote it).
+fn first_yaml_alias(text: &str) -> Option<char> {
+    for line in text.lines() {
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for (i, c) in line.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '#' if line[..i].chars().last().is_none_or(char::is_whitespace) => break,
+                '&' | '*' => {
+                    // Immediately preceding char, not the last non-space
+                    // one: a tag (`!!str *a`) sits between space and alias.
+                    let token_start = line[..i]
+                        .chars()
+                        .last()
+                        .is_none_or(|p| matches!(p, ' ' | '\t' | '[' | '{' | ',' | ':' | '-'));
+                    let next = line[i + c.len_utf8()..].chars().next();
+                    if token_start
+                        && next.is_some_and(|n| !n.is_whitespace() && n != '&' && n != '*')
+                    {
+                        return Some(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Import one parsed request file; every rejection is counted and warned.
 fn import_file(
     root: &Path,
@@ -136,6 +183,15 @@ fn import_file(
             .push(format!("skipped non-UTF-8 file: {relative_path}"));
         return Ok(());
     };
+    // Anchor expansion is exponential in input size (billion laughs), and
+    // serde_yaml_ng resolves aliases while parsing: the cap must run first.
+    if let Some(token) = first_yaml_alias(text) {
+        report.skipped += 1;
+        report.warnings.push(format!(
+            "skipped YAML with an anchor/alias ('{token}'): {relative_path}"
+        ));
+        return Ok(());
+    }
     let Ok(file) = serde_yaml_ng::from_str::<BrunoFile>(text) else {
         report.skipped += 1;
         report
@@ -835,5 +891,64 @@ http:
         let dir = tempfile::tempdir().expect("temp dir");
         let err = import_bruno_dir(dir.path(), &store(dir.path())).expect_err("no marker");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn yaml_anchors_and_aliases_are_rejected_before_parsing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("bruno");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        marker(&root);
+        write(
+            &root.join("bomb.yml"),
+            r#"
+info:
+  name: bomb
+  type: http
+http:
+  method: GET
+  url: 'http://example.test/x'
+  headers:
+  - name: X-A
+    value: !!str &a v
+  - name: X-B
+    value: !!str *a
+"#,
+        );
+        let store = store(&root);
+        let report = import_bruno_dir(&root, &store).expect("import");
+        assert_eq!(report.imported, 0);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("anchor/alias")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn an_ampersand_in_a_url_query_is_not_an_alias() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("bruno");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        marker(&root);
+        write(
+            &root.join("query.yml"),
+            r#"
+info:
+  name: query-url
+  type: http
+http:
+  method: GET
+  url: http://example.test/x?a=1&b=2
+"#,
+        );
+        let store = store(&root);
+        let report = import_bruno_dir(&root, &store).expect("import");
+        assert_eq!(report.imported, 1, "{:?}", report.warnings);
+        assert_eq!(
+            find(&store.list(), "query-url").url,
+            "http://example.test/x?a=1&b=2"
+        );
     }
 }
